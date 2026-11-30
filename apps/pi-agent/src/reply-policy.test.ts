@@ -41,16 +41,16 @@ it('localizes the Spanish footer and keeps the supported handoff keyword', () =>
   expect(footer).toContain('20:00 a 5:00 (EST');
 });
 it('fails closed on missing, rejected or unsupported review decisions', () => {
-  expect(() => validateReplyReview('Evidence checked.', true)).toThrow(/decision is missing/);
-  expect(() => validateReplyReview('{"approved":false}', true)).toThrow(/did not pass/);
+  expect(() => validateReplyReview('Evidence checked.', new Set())).toThrow(/decision is missing/);
+  expect(() => validateReplyReview('{"approved":false}', new Set())).toThrow(/did not pass/);
   expect(() => validateReplyReview(JSON.stringify({ approved: true, claimMode: 'verified', answersLatestQuestion: true,
-    requestsOnlyMissingDetails: true, usesApplicableEvidence: true }), false)).toThrow(/no successful business evidence/);
+    requestsOnlyMissingDetails: true, usesApplicableEvidence: true }), new Set())).toThrow(/no reviewed business evidence/);
   expect(() => validateReplyReview(JSON.stringify({ approved: true, claimMode: 'qualified', answersLatestQuestion: true,
-    requestsOnlyMissingDetails: true, usesApplicableEvidence: true, avoidsRepeatingAttempted: false }), true)).toThrow(/did not pass/);
+    requestsOnlyMissingDetails: true, usesApplicableEvidence: true, avoidsRepeatingAttempted: false }), new Set())).toThrow(/did not pass/);
   expect(() => validateReplyReview(JSON.stringify({ approved: true, claimMode: 'qualified', answersLatestQuestion: true,
-    requestsOnlyMissingDetails: true, usesApplicableEvidence: true, providesActionableNextStep: false }), true)).toThrow(/did not pass/);
+    requestsOnlyMissingDetails: true, usesApplicableEvidence: true, providesActionableNextStep: false }), new Set())).toThrow(/did not pass/);
   expect(validateReplyReview(JSON.stringify({ approved: true, claimMode: 'qualified', answersLatestQuestion: true,
-    requestsOnlyMissingDetails: true, usesApplicableEvidence: true, avoidsRepeatingAttempted: true, providesActionableNextStep: true }) + '\nSome note', true)).toBe('Some note');
+    requestsOnlyMissingDetails: true, usesApplicableEvidence: true, avoidsRepeatingAttempted: true, providesActionableNextStep: true }) + '\nSome note', new Set())).toBe('Some note');
 });
 it('reviews mentions as an operator answer plus English draft and public replies in the Worker-chosen language', () => {
   const mention = replyReviewPrompt('No reads', false);
@@ -63,9 +63,9 @@ it('reviews mentions as an operator answer plus English draft and public replies
 });
 it('tells the reviewer to state documented rules plainly and keep one uncertainty sentence at most', () => {
   const prompt = replyReviewPrompt('No reads', true);
-  expect(prompt).toContain('do not call them unverified');
+  expect(prompt).toContain('applicable current authoritative page');
   expect(prompt).toContain('at most one short sentence');
-  expect(prompt).toContain('Hand off to a human only when the fix needs a human action');
+  expect(prompt).toContain('For a self-hosted case');
 });
 it('asks for a fix of only the observed output problems', () => {
   const prompt = finalOutputFixPrompt(['The CUSTOMER REPLY is not written in Japanese.']);

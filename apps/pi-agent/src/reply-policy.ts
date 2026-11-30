@@ -159,16 +159,16 @@ export function replyReviewPrompt(evidence: string, publicReplyAllowed: boolean,
     : "OPERATOR ANSWER answers the operator's question in their language, starting with the direct answer, then 2–5 short evidence points and any needed next step; no raw SQL, tool call IDs or secrets. The CUSTOMER REPLY is an English customer-sendable draft.";
   return `Final reply quality review. Review and revise the latest draft against the prepared conversation and actual tool results. This is a review instruction, not customer content.
 Return fresh ${sections} sections; do not repeat an earlier draft without reviewing it.
-Begin the response with the === INTERNAL NOTE === marker line. The line directly after that marker (never above it) must be one JSON object with exactly these review fields: {"approved":true,"claimMode":"qualified","answersLatestQuestion":true,"requestsOnlyMissingDetails":true,"usesApplicableEvidence":true}. Use claimMode "conversation" for acknowledgement/clarification without account or product claims, "verified" when the answer rests on reads from this run, or "qualified" when it rests on a known policy without a read or a material gap remains. Set any check to false if it fails; approved may be true only when all checks pass. Put any factual internal notes after that JSON line.
+Begin with === INTERNAL NOTE === and a single JSON line such as {"approved":true,"claimMode":"verified","answersLatestQuestion":true,"requestsOnlyMissingDetails":true,"usesApplicableEvidence":true,"claimEvidence":[{"claim":"<customer-facing statement>","observationIds":["<actual ID from this run>"]}]}. Use verified whenever the reply states an external fact about an account, policy, product, cause, workaround or recovery, even when other questions remain open. Link each such statement to directly supporting observation IDs from verified investigation_check entries. Complete any missing review before using those IDs. Use conversation for acknowledgements or clarifications based on the supplied thread. Use qualified for a progress or missing-evidence reply containing only ticket facts, gaps and questions. For ticket facts identify the matching customer message in the internal notes. Set approved to true only after reviewing every customer-facing claim. Keep the verification details inside INTERNAL NOTE.
 Check the draft in this order:
 1. The first sentence answers the latest actual question in its context. When the evidence or a documented rule answers it, say so plainly. Do not turn a thank-you, greeting, or request to speak a language into account troubleshooting or a search for human staffing policy.
 2. ${languageCheck}
-3. Every account fact (this customer's plan, workspace, credits, usage, runs, payments, errors) is backed by a record read in this run; discovery, snippets, empty results and failed calls establish none. Remove account facts without that backing. Product rules and policies may be stated plainly from a known policy in a skill reference or a current official page; do not call them unverified.
+3. Every account fact (this customer's plan, workspace, credits, usage, runs, payments, errors) is backed by a record read in this run; discovery, snippets, empty results and failed calls establish none. Remove unsupported account facts. For product and policy claims read the applicable current authoritative page. Skill examples and prior answers are search leads. For causes and recovery require evidence from the matching customer path. Remove or revise every unsupported claim before approval.
 4. Uncertainty: keep at most one short sentence about what is still unknown, and only if it changes the reader's next step. Delete the other "cannot confirm / not verified" sentences. Do not make a correct answer more cautious than the evidence requires.
-5. Hand off to a human only when the fix needs a human action (refund or credit restore, billing or plan correction, exception, owner-only system). Never claim a handoff, fix, refund, activation or investigation occurred without an observed result.
+5. For a self-hosted case direct the requester to the appropriate support route. Otherwise recommend human assistance when a fix needs a human action (refund or credit restore, billing or plan correction, exception, owner-only system). Never claim a handoff, fix, refund, activation or investigation occurred without an observed result.
 6. Use the known Dify Cloud web interface when that is the customer's interface; a CLI page alone does not answer a web-UI question. Do not ask again for details or attachments already present; an attachment that could not be read is an internal reading gap. Request only information the customer can supply, never a generic list of workspace ID/time/error ID.
 7. Exclude customer's already-attempted actions: never suggest an action the customer explicitly stated they already tried and reported as failed.
-8. Actionability: the customer reply must provide concrete, actionable next steps or viable workarounds. Never deflect to a third party without explaining the Dify-side mechanism and offering a constructive Dify workaround.
+8. Give an applicable next step when supported. If a mechanism or workaround is unverified, keep it internal and ask for the smallest missing diagnostic detail when needed.
 Do not call tools merely to satisfy a check for a conversational reply. Never invent a conclusion.
 Run evidence status:\n${evidence || 'No business evidence has been verified.'}`;
 }
@@ -180,7 +180,7 @@ ${issues.map(issue => `- ${issue}`).join('\n')}
 Return all final sections again with only these problems fixed. Keep the same facts and the same review JSON line as the first line of INTERNAL NOTE.`;
 }
 
-export function validateReplyReview(internalNote: string | undefined, hasBusinessEvidence: boolean): string | undefined {
+export function validateReplyReview(internalNote: string | undefined, evidenceIds: ReadonlySet<string>): string | undefined {
   const [decisionLine, ...notes] = (internalNote || '').split('\n');
   let decision: any;
   try { decision = JSON.parse(decisionLine); }
@@ -193,8 +193,15 @@ export function validateReplyReview(internalNote: string | undefined, hasBusines
   if (decision.avoidsRepeatingAttempted === false || decision.providesActionableNextStep === false) {
     throw new Error('Customer delivery blocked: reply quality review did not pass');
   }
-  if (decision.claimMode === 'verified' && !hasBusinessEvidence) {
-    throw new Error('Customer delivery blocked: verified reply has no successful business evidence');
+  if (decision.claimMode === 'verified') {
+    if (!evidenceIds.size) throw new Error('Customer delivery blocked: verified reply has no reviewed business evidence');
+    const claims = decision.claimEvidence;
+    if (!Array.isArray(claims) || !claims.length || claims.some(entry =>
+      typeof entry?.claim !== 'string' || !entry.claim.trim() || !Array.isArray(entry.observationIds) ||
+      !entry.observationIds.length || entry.observationIds.some((id: unknown) => typeof id !== 'string' || !evidenceIds.has(id)),
+    )) throw new Error('Customer delivery blocked: verified claims require matching evidence IDs');
+    return [...claims.map(entry => `${entry.claim} [${entry.observationIds.join(', ')}]`), ...notes].join('\n').trim();
   }
+  if (decision.claimEvidence?.length) throw new Error('Customer delivery blocked: evidence-backed claims require verified review');
   return notes.join('\n').trim() || undefined;
 }

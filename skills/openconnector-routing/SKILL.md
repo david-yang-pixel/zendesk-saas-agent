@@ -12,7 +12,7 @@ OpenConnector is the only investigation gateway. The Agent receives `list_read_t
 - Investigation is read-only. Never send `confirmOperation`, and never call a tool or action whose live `operationType` is not `read`.
 - Gmail is out of scope. Do not list its connection, search its actions, read mail, or mention it as an investigation option.
 - Public replies are not OpenConnector actions. The Worker sends the final customer reply through Zendesk Browser Reply.
-- In production, `cloudflare_mcp` does NOT expose read-only edge/firewall/challenge logs (`execute` is classified `write` and blocked). Never attempt to query Cloudflare security events or WAF logs via `cloudflare_mcp`.
+- Use only the company `dify` connection for Feishu and Cloudflare. For Cloudflare, check the selected action’s live read classification and permission. Prefer `docs` for public behavior. For an allowed `execute`, scope reads to the company account identified from the `dify.ai` zone, using GET or a read-only GraphQL query. Record any permission gap and use applicable gateway telemetry.
 - Never add a Zendesk internal note, update a ticket, create or comment on an issue, send a message, edit a document, refresh a repository, deploy, purge, or change external state.
 
 ## Discovery and execution
@@ -49,7 +49,7 @@ For Custom MCP:
 To maximize accuracy and eliminate trial-and-error:
 
 1. **`custom_mcp / dify-docs`**:
-   - `official_docs_search`: `input: { "toolName": "official_docs_search", "arguments": { "query": "<focused technical terms>", "limit": 5 } }`
+   - `official_docs_search`: `input: { "toolName": "official_docs_search", "arguments": { "source": "official_docs_community", "edition": "cloud", "query": "<focused technical terms>", "limit": 5 } }`
      - **Search formulation**: Use 2–3 precise technical keywords (e.g. `"Cloudflare human verification"`, `"OAuth callback"`, `"API trigger execution"`). Never submit long conversational sentences or entire ticket text.
    - `official_docs_read`: `input: { "toolName": "official_docs_read", "arguments": { "url": "https://docs.dify.ai/en/..." } }`
 
@@ -59,7 +59,8 @@ To maximize accuracy and eliminate trial-and-error:
      - **Filter formulation**: Combine user identifier with technical error indicators (e.g. status code `403`, `429`, endpoint `/api/v1/auth`, `WAF`, `challenge`) instead of loose email-only searches that drown in routine notification logs.
 
 3. **`custom_mcp / dify-db`**:
-   - `db_gateway_query`: `input: { "toolName": "db_gateway_query", "arguments": { "database": "prod", "sql": "SELECT ... FROM ... WHERE tenant_id = '...' LIMIT 10;" } }`
+   - `db_gateway_schema`: `{"database":"prod","tables":["workflow_runs"]}` for columns and indexes.
+   - `db_gateway_query`: `input: { "toolName": "db_gateway_query", "arguments": { "database": "prod", "sql": "SELECT id FROM workflow_runs WHERE tenant_id = '<tenant>' AND app_id = '<app>' ORDER BY created_at DESC, id", "limit": 10, "explain": true } }`. Review the plan before executing a bounded read.
      - Query indexed keys (`tenant_id`, `app_id`, `run_id`, `account_id`) directly. Never perform unindexed full-table scans.
 
 4. **`custom_mcp / github-mcp`**:
@@ -78,10 +79,10 @@ Discovery is not execution. After choosing a source, use its actual read action,
 | Logs, traces, metrics, queues | `custom_mcp / dify-signoz` |
 | Deployed source and runtime refs | `custom_mcp / dify-source` |
 | GitHub Issue, PR, and code evidence | `custom_mcp / github-mcp` |
-| Internal knowledge and discussions | `feishu / default` |
+| Internal knowledge and discussions | `feishu / dify` |
 | Engineering issue status | `linear / default` |
 | Sanitized diagnostic experience | `notion / default` |
-| Edge/API evidence when relevant | `cloudflare_mcp / default` |
+| Edge/API evidence when relevant | `cloudflare_mcp / dify` |
 
 GitHub tools, including `github_search_prs`, `github_get_pr`, `github_search_issues`, `github_get_issue`, and `github_code_search`, are examples rather than a fixed allowlist. Every selected remote tool must be classified as `read` by live discovery. If live discovery reports `write` or unclassified, stop that route and report the configuration gap; do not bypass it with confirmation.
 

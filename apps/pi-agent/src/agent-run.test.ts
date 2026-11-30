@@ -272,7 +272,24 @@ describe('Pi Agent evidence continuation and delivery', () => {
   });
   it('blocks a supposedly verified reply when no business read succeeded', async () => {
     mocked.reviewDecision.claimMode = 'verified';
-    await expect(runPiSupportAgent(options)).rejects.toThrow('verified reply has no successful business evidence');
+    await expect(runPiSupportAgent(options)).rejects.toThrow('verified reply has no reviewed business evidence');
+  });
+  it.each([['policy-body', true], ['unrelated-id', false]] as const)('checks the claim evidence ID %s before delivery', async (id, valid) => {
+    mocked.initial = async () => {
+      await update('plan', [check('policy', 'dify-docs')]);
+      await read('policy-body', 'dify-docs', 'official_docs_read');
+      await update('review', [{ id: 'policy', status: 'verified', callIds: ['policy-body'], explanation: 'Read the applicable policy.' }]);
+    };
+    mocked.reviewDecision.claimMode = 'verified';
+    mocked.reviewDecision.claimEvidence = [{ claim: 'Current policy', observationIds: [id] }];
+    const run = runPiSupportAgent(options);
+    if (valid) {
+      const result = await run;
+      expect(result.internalNote).toContain('Current policy [policy-body]');
+      expect(result.customerReply).not.toContain('policy-body');
+    } else {
+      await expect(run).rejects.toThrow('matching evidence IDs');
+    }
   });
   it('blocks a review that still asks for already supplied details', async () => {
     mocked.reviewDecision.requestsOnlyMissingDetails = false;

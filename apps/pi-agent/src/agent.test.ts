@@ -127,7 +127,7 @@ describe('extractDualTrackOutputs', () => {
     const res = extractDualTrackOutputs(output);
     expect(res.internalNote).toBe(`${decision}\n- No business reads.`);
     expect(res.customerReply).toBe('Hi Kim,');
-    expect(validateReplyReview(res.internalNote, false)).toBe('- No business reads.');
+    expect(validateReplyReview(res.internalNote, new Set())).toBe('- No business reads.');
   });
 
   it('does not add a preamble decision when the note already starts with one', () => {
@@ -231,7 +231,7 @@ Hello! Currently Dify does not provide this setting.
   });
 
   it('keeps customer delivery and internal trace boundaries in the prompt', () => {
-    expect(DIFY_SUPPORT_SYSTEM_PROMPT).toContain('current evidence');
+    expect(DIFY_SUPPORT_SYSTEM_PROMPT).toContain('applicable evidence read in this run');
     expect(DIFY_SUPPORT_SYSTEM_PROMPT).toContain('Internal analysis stays in the trace');
     expect(DIFY_SUPPORT_SYSTEM_PROMPT).toContain('operator mentions receive an internal note with your answer to the operator and an English customer-reply draft');
     expect(DIFY_SUPPORT_SYSTEM_PROMPT).toContain('=== CUSTOMER REPLY ===');

@@ -4,11 +4,11 @@ Adapted from the local dify-support evidence-source and OpenConnector routes. Us
 
 ## Formal Feishu knowledge
 
-The formal product source is `SaaS知识库`, known entry token `MGC0fbkWwloYg3dmI6pc5oWLnVe`, through `feishu / default`. Verify what kind of resource it is (Wiki node, Drive folder, or document) before selecting a tool. A Wiki token is not necessarily a document ID or space ID. Resolve the node/folder, obtain its document/child tokens, and read relevant bodies. If the known entry moved, search its title and verify the returned resource.
+On `feishu / dify`, search `SaaS知识库` with `feishu.search_documents`. Select the exact-title `FOLDER`, follow the relevant category folders with `feishu.list_drive_files`, then read the document body with `feishu.fetch_document`. Choose the applicable dated section. For a Wiki result resolve the node first. A zero-result folder-token search can miss existing documents.
 
 Discover capabilities with scoped `list_read_tools` and queries such as `wiki`, `document`, or `message`. The directory is alphabetically paginated: the first 50 entries are not the complete Feishu capability list. `query` filters all permitted entries before pagination. Use live `get_action_guide` for exact parameters. `feishu.search_documents` searches documents and Wiki resources; it does not search chats. Use `get_document_content`/`fetch_document` or other discovered read tools to open relevant bodies.
 
-Search short distinctive terms before compound sentences. The education offer is already covered by the known policy in [Billing and credits](billing-and-credits.md); search Feishu for it only when account records contradict that policy, with short terms such as `教育`, `教育优惠`, `学生`, `积分`, or `education`. These are examples, not a universal fixed query set. For another problem use its feature name, error string, issue ID, or product component. Inspect relevant dates and follow promising document links.
+Search short distinctive terms such as `教育优惠` or the relevant feature, error or issue ID. Read the current education terms on the official Cloud page. Use formal Feishu knowledge when public terms leave a material policy gap.
 
 A zero result for `教育版 积分 刷新` proves only that this query returned no match. Shorten or change the term, check the canonical knowledge-base entry, and use a relevant alternative search surface before declaring a gap. Do not scan every document or every page of a broad query; refine around the ticket's actual question.
 
@@ -20,7 +20,7 @@ Record `unresolved` when visible material still cannot establish the current pol
 
 ## Official documents and website
 
-Use `custom_mcp / dify-docs`. Discover its live descriptors, then call `official_docs_search` with `source=official_docs_community` for SaaS. Read the selected page using `official_docs_read`. For pricing, education offers, or other website material, use the available `official_site_list`, `official_site_search`, and `official_site_read` tools. Follow the returned `next_offset` when the needed statement is later in the page.
+Use `custom_mcp / dify-docs`. Call `official_docs_search` with `source=official_docs_community` and `edition=cloud`, then use `official_docs_read` for the matching page. For website material use `official_site_list`, `official_site_search` and `official_site_read`. Follow `next_offset` to the applicable passage.
 
 Keep internal policy and public promises as separate planned checks. A successful DB query cannot satisfy either check; a document search title/snippet cannot satisfy a body read. Verify URL, SaaS versus Enterprise, language, update/effective date, and applicability. Cite the original `docs.dify.ai` or `dify.ai` URL in the customer draft when useful. Do not replace this route with Zendesk Help Center or third-party copies.
 

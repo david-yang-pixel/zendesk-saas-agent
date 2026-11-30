@@ -88,9 +88,9 @@ try {
     accountRecord: sourceRead('dify-db', /db_gateway_query$/),
     engineeringBody: sourceRead('linear', /get_linear_issue/) || sourceRead('github-mcp', /^github_get_(issue|pr)$/),
   };
-  // Education policy is a known skill reference; the account question needs records.
+  // Education entitlement requires both current policy and workspace evidence.
   const passed = acceptance.englishDraft && acceptance.operatorAnswer && acceptance.noPublicReply && acceptance.planned && acceptance.reviewed &&
-    (scenario === 'education' ? acceptance.accountRecord : scenario === 'product' ? acceptance.officialBody : acceptance.engineeringBody);
+    (scenario === 'education' ? acceptance.officialBody && acceptance.accountRecord : scenario === 'product' ? acceptance.officialBody : acceptance.engineeringBody);
   report({ phase: 'summary', scenario, model: result.trace.model, passed, acceptance,
     durationMs: result.trace.totalDurationMs, rounds: result.trace.rounds.length, actions,
     checks: finalProgress.checks?.map(c => ({ id: c.id, source: c.source, phase: c.phase, requestedStatus: c.status,

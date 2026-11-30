@@ -76,9 +76,9 @@ async function executeRead(service, connectionName, actionId, input, toolName) {
 const custom = (connectionName, toolName, input) =>
   executeRead('custom_mcp', connectionName, 'custom_mcp.call_tool', input, toolName);
 
-await custom('dify-db', 'db_gateway_query', { database: 'prod', ticket_id: String(ticketId), sql: 'SELECT 1 AS healthcheck' });
-await custom('dify-db', 'db_gateway_query', { database: 'billing', ticket_id: String(ticketId), sql: 'SELECT 1 AS healthcheck' });
-await custom('dify-docs', 'official_docs_search', { query: 'education credits', limit: 1 });
+await custom('dify-db', 'db_gateway_query', { database: 'prod', sql: 'SELECT 1 AS healthcheck' });
+await custom('dify-db', 'db_gateway_query', { database: 'billing', sql: 'SELECT 1 AS healthcheck' });
+await custom('dify-docs', 'official_docs_search', { source: 'official_docs_community', edition: 'cloud', query: 'education credits', limit: 1 });
 await custom('dify-signoz', 'signoz_list_services', { limit: 1 });
 await custom('dify-source', 'repo_status', {});
 const repo = 'langgenius/dify';
@@ -90,10 +90,10 @@ const issues = await custom('github-mcp', 'github_search_issues', { repo, query:
 if (issues?.items?.[0]?.number) await custom('github-mcp', 'github_get_issue', { repo, issue_number: issues.items[0].number });
 else { executionFailures++; console.log(JSON.stringify({ phase: 'execute', service: 'custom_mcp', connectionName: 'github-mcp', tool: 'github_get_issue', status: 'not-tested-no-search-result' })); }
 await custom('zendesk', 'get_ticket', { ticket_id: ticketId, include_comments: false, include_conversation_log: false });
-await executeRead('feishu', 'default', 'feishu.search_documents', { query: 'education credits', pageSize: 1 });
+await executeRead('feishu', 'dify', 'feishu.search_documents', { query: 'education credits', pageSize: 1 });
 await executeRead('linear', 'default', 'linear.list_linear_teams', {});
 await executeRead('notion', 'default', 'notion.search', { query: 'Dify', pageSize: 1 });
-await executeRead('cloudflare_mcp', 'default', 'cloudflare_mcp.docs', { query: 'Workers 1102 resource limits' });
+await executeRead('cloudflare_mcp', 'dify', 'cloudflare_mcp.docs', { query: 'Workers 1102 resource limits' });
 
 console.log(JSON.stringify({ phase: 'summary', connections: connections.length,
   directoryFailures, executionFailures, noDelivery: true }));

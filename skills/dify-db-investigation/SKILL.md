@@ -7,8 +7,8 @@ description: Use the read-only Dify database route to verify customer-specific w
 
 ## Database boundaries
 
-- Access the database only through OpenConnector `custom_mcp/dify-db` and the discovered `db_gateway_query` read tool.
-- Query `information_schema` before relying on uncertain tables or columns. Use bounded, tenant-scoped selects; never attempt a mutation.
+- Use the live read-only schema and query tools through OpenConnector `custom_mcp/dify-db`. Choose `prod`, `billing`, `plugin` or `knowledgefs` per call.
+- Inspect unfamiliar tables with `db_gateway_schema` (`database`, `tables`). For large tables inspect indexes and use `explain: true` before execution. Keep SQL tenant-scoped. Pass `limit` and `offset` as tool arguments and follow `next_offset` with stable ordering. Omit `ticket_id`. See [Database routing](../dify-saas-support/references/database-routing.md) for query scope and KnowledgeFS data handling.
 - Preserve the database name, identifiers, UTC time window, query purpose, and returned evidence in the internal trace. Do not expose SQL or private values to the customer.
 
 ## Common schema anchors
@@ -23,7 +23,7 @@ description: Use the read-only Dify database route to verify customer-specific w
 2. **plugin database**:
    - Installed plugins: `plugin_installations` (`tenant_id`, `plugin_id`, `plugin_unique_identifier`, `runtime_type`, `source`, `created_at`, `updated_at`)
    - Query plugins installed in a workspace (ordered by recent updates):
-     `SELECT plugin_id, plugin_unique_identifier, runtime_type, source, created_at, updated_at FROM plugin_installations WHERE tenant_id = '<tenant_id>' ORDER BY updated_at DESC LIMIT 10;`
+     `SELECT plugin_id, plugin_unique_identifier, runtime_type, source, created_at, updated_at FROM plugin_installations WHERE tenant_id = '<tenant_id>' ORDER BY updated_at DESC, plugin_id` with gateway argument `limit: 10`.
    - Pay close attention to `updated_at`—if a plugin was updated right around the time the user started experiencing errors, inspect that plugin version.
 
 3. **billing database**:
