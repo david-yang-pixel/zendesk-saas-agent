@@ -344,15 +344,22 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
       await admit('d', { enqueue: false });
     };
     await startWorker();
-    await waitFor(async () => expect(outbound).toHaveLength(2), 30_000);
+    await waitFor(async () => expect((await job(first)).status).toBe('completed'));
+    // Confirming the first delivery also commits the successor for the late message.
+    const { rows: successors } = await db.query<{ job_id: string }>(
+      'SELECT job_id FROM case_jobs WHERE ticket_id = $1 AND expected_event_id = $2', [TICKET, 'messaging:d'],
+    );
+    expect(successors).toHaveLength(1);
+    const successor = successors[0].job_id;
+    expect(successor).not.toBe(first);
+    await waitFor(async () => expect((await job(successor)).status).toBe('completed'), 30_000);
+
+    expect(outbound).toHaveLength(2);
     expect(outbound[0].body).toContain('FACT-A');
     expect(outbound[0].body).not.toContain('FACT-D');
     expect(outbound[1].body).toContain('FACT-D');
     expect(outbound[1].body).not.toContain('FACT-A');
-    const answered = await answeredBy();
-    expect(answered['messaging:a']).toBe(first);
-    expect(answered['messaging:d']).toEqual(expect.any(String));
-    expect(answered['messaging:d']).not.toBe(first);
+    expect(await answeredBy()).toEqual({ 'messaging:a': first, 'messaging:d': successor });
   }, 50_000);
 
   describe('investigation checkpoints', () => {
