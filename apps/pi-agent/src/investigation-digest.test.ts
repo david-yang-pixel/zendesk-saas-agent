@@ -37,6 +37,27 @@ describe('investigation digest', () => {
     expect(evidenceExcerpt({ rows: [{ password: 'hunter2', used: 1 }] })).not.toContain('hunter2');
   });
 
+  it('keeps OpenConnector evidence in restored and compacted prompts while filtering private fields', () => {
+    const fact = 'Professional includes 5000 credits.';
+    const payload = { ok: true, data: {
+      content: fact,
+      rows: [{ used: 4100, apiKey: 'private-key' }],
+      attachments: [{ type: 'image', data: 'aW1n' }, { resource: { blob: 'Ymlu' } }],
+      thinking: 'private reasoning',
+    } };
+    const block = { type: 'text', text: JSON.stringify(payload) };
+    const results = [payload, { details: { content: [block, { type: 'text', text: 'End of result.' }] } }, { structuredContent: payload }];
+    for (const result of results) {
+      const excerpt = evidenceExcerpt(result)!;
+      expect(excerpt).toContain(fact);
+      expect(excerpt).toContain('4100');
+      expect(excerpt).not.toMatch(/private-key|private reasoning|aW1n|Ymlu/);
+      const digest = buildInvestigationDigest(trackerWithEvidence(), new Map([['doc-1', excerpt]]));
+      expect(renderRestoredInvestigation(digest, true)).toContain(fact);
+      expect(renderCompactionSummary({ ...digest, customerInputs: [], attachments: [], phases: new Map(), gaps: [] })).toContain(fact);
+    }
+  });
+
   it('round-trips through the strict reader and stays within its byte budget', () => {
     const tracker = trackerWithEvidence();
     const excerpts = new Map(Array.from({ length: 40 }, (_, i) => [`x-${i}`, 'y'.repeat(1_500)] as const));

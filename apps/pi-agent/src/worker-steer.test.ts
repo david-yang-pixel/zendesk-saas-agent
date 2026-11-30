@@ -389,9 +389,12 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
     }
 
     beforeEach(() => {
-      zendesk.read = (args: any) => ({ content: [{ type: 'text', text: args.connectionName === 'dify-docs'
-        ? JSON.stringify({ content: 'Plan page: Professional includes 5000 message credits per month.' })
-        : JSON.stringify({ rows: [{ used: 4100 }] }) }] });
+      zendesk.read = (args: any) => {
+        const data = args.connectionName === 'dify-docs'
+          ? { content: 'Plan page: Professional includes 5000 message credits per month.' }
+          : { rows: [{ used: 4100 }] };
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, data }) }] };
+      };
     });
 
     const checkpoint = async () => (await db.query('SELECT job_id, version, digest FROM investigation_checkpoints WHERE ticket_id = $1', [TICKET])).rows[0];

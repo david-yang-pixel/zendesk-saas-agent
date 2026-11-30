@@ -22,26 +22,34 @@ const SECRET_KEY = /(?:token|secret|password|passwd|api[_-]?key|authorization|co
 
 /** Text an observed tool result showed the model, minimized for storage. */
 export function evidenceExcerpt(result: unknown, limit = MAX_EXCERPT): string | undefined {
-  const value = result && typeof result === 'object' && 'details' in (result as any) ? (result as any).details ?? result : result;
-  const content = value && typeof value === 'object' && Array.isArray((value as any).content) ? (value as any).content : undefined;
-  const text = content
-    ? content.filter((part: any) => part?.type === 'text' && typeof part.text === 'string').map((part: any) => part.text).join('\n')
-    : typeof value === 'string' ? value : JSON.stringify(redact(value)) ?? '';
-  let material = text;
-  if (/^\s*[{[]/.test(text)) {
-    try { material = JSON.stringify(redact(JSON.parse(text))); } catch { /* Plain text with a JSON prefix. */ }
-  }
-  const cleaned = minimize(material);
-  return cleaned ? cleaned.slice(0, limit) : undefined;
+  const details = result && typeof result === 'object' && 'details' in result ? result.details ?? result : result;
+  const value = details && typeof details === 'object' && 'structuredContent' in details ? details.structuredContent ?? details : details;
+  const parts = value && typeof value === 'object' && 'content' in value && Array.isArray(value.content)
+    ? value.content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text)
+    : [value];
+  const text = parts.map(part => {
+    const clean = redact(part);
+    return typeof clean === 'string' ? clean : JSON.stringify(clean);
+  }).join('\n').trim();
+  return text ? text.slice(0, limit) : undefined;
 }
 
 function redact(value: unknown, depth = 0): unknown {
-  if (value == null || typeof value !== 'object') return value;
   if (depth > 6) return '[nested content omitted]';
+  if (typeof value === 'string') {
+    // MCP text blocks may themselves contain a serialized connector response.
+    if (/^\s*[{[]/.test(value)) {
+      try { return redact(JSON.parse(value), depth); } catch { /* Plain text with a JSON prefix. */ }
+    }
+    return minimize(value);
+  }
+  if (value == null || typeof value !== 'object') return value;
   if (['image', 'thinking', 'file', 'input_file', 'document'].includes((value as { type?: string }).type ?? '')) return '[content omitted]';
   if (Array.isArray(value)) return value.slice(0, 50).map(item => redact(item, depth + 1));
+  // OpenConnector puts the action result in data. Attachment data stays private.
+  if ('ok' in value && value.ok === true && 'data' in value) return redact(value.data, depth + 1);
   return Object.fromEntries(Object.entries(value as Record<string, unknown>)
-    .filter(([key]) => !['data', 'file_data', 'thinking', 'signature'].includes(key))
+    .filter(([key]) => !['data', 'blob', 'base64', 'file_data', 'thinking', 'signature'].includes(key))
     .map(([key, item]) => [key, SECRET_KEY.test(key) ? '[redacted]' : redact(item, depth + 1)]));
 }
 
