@@ -2,7 +2,9 @@
 
 Read only when a ticket's answer depends on customer-specific persisted state. This is a route map, not a current schema or proof that a value is effective in the UI/runtime. Select only the rows relevant to the customer's question.
 
-Use OpenConnector `custom_mcp` connection `dify-db`, remote tool `db_gateway_query`, with separate `database` (`prod`, `billing`, or `plugin`) and `sql` fields. Query only with bounded read-only `SELECT`/`WITH`; pass the ticket ID for audit when available. Confirm the live tool schema and use `information_schema` before relying on unfamiliar tables or columns. Do not assume `prod.table_name` selects a database: choose the `database` input explicitly.
+Use `custom_mcp / dify-db` and the live read-only descriptors. Choose `database` explicitly (`prod`, `billing`, `plugin`, or `knowledgefs`) for each query. Resolve joins across databases as separate reads using matched identifiers. `db_gateway_schema` takes `database` and a `tables` array and returns columns and indexes. Use it before querying unfamiliar records.
+
+For `db_gateway_query`, send bounded `SELECT`/`WITH` SQL and omit `ticket_id`. Before executing a large-table query pass `explain: true` with the same SQL to inspect its index use. Scope workflow runs by tenant, app and a narrow time window, then look up nodes by `workflow_run_id`. After a timeout inspect the returned indexes and revise the plan. Use gateway `limit` and `offset` arguments with a deterministic SQL `ORDER BY` for paging. Continue while `has_more` using `next_offset`. A null `total_rows` means the count is unknown. Use `count_total: true` only if needed.
 
 | Question | Database and candidate tables | What to verify |
 | --- | --- | --- |
@@ -10,7 +12,8 @@ Use OpenConnector `custom_mcp` connection `dify-db`, remote tool `db_gateway_que
 | Current subscription or education promotion? | `billing`: `tenant_subscription_settings`, `tenant_stripe_status`, `education_identities`, `education_promotion_logs` | Match tenant/account and effective dates. A plan or historical promotion row is not proof of a current paid subscription, renewal state, or credit balance; use Stripe evidence only when available and relevant. |
 | Credit grant, balance, or consumption? | `billing`: `tenant_feature_usages`, `quota_usage_histories`, `tenant_message_credit_logs`; `prod`: `tenant_credit_pools` | Separate the persisted quota/usage counter, successful consumption, grant history, and auxiliary pool record. Follow the credit reconciliation below before stating a numeric balance. |
 | App/workflow execution? | `prod`: `apps`, `workflow_runs`, `workflow_node_executions` and other schema-confirmed records for the affected object | Match tenant, app/run/node IDs and time. A persisted run status does not prove a customer-visible result or the cause of a runtime failure; use matching traces/logs when necessary. |
-| Installed plugin/provider package? | `plugin`: `plugin_installations` for the tenant's installed identifier/version; other tables only after schema discovery | Distinguish installed package from Marketplace latest and runtime behavior. Check the matching `dify-signoz`/source path when explaining an invocation failure. |
+| Installed plugin/provider package? | `plugin`: `plugin_installations` | Match tenant and installed identifier/version at failure time. Use [Runtime and recovery](runtime-and-recovery.md) for the actual invocation. |
+| KnowledgeFS document lifecycle or compilation failure? | `knowledgefs`: inspect schema for `knowledge_spaces`, `logical_documents`, `document_compilation_attempts` | Verify the workspace/space mapping first. Read status, error and timestamps only. Exclude document bodies, retrieval questions and answers. |
 
 ## Credit reconciliation when a customer reports zero, missing refresh, or unexpected use
 

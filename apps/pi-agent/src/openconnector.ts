@@ -41,7 +41,10 @@ export const OPENCONNECTOR_AGENT_TOOLS = [
 
 const OPENCONNECTOR_TOOL_SET = new Set<string>(OPENCONNECTOR_AGENT_TOOLS);
 const READ_TOOL_DIRECTORY_NAME = 'list_read_tools';
-const BLOCKED_SERVICES = new Set(['gmail']);
+const BLOCKED_SERVICES = new Set([
+  'gmail', 'ssh', 'supabase', 'vercel', 'docker_hub', 'cloudflare_dns', 'cloudflare_r2', 'cloudflare_worker',
+]);
+const EXCLUDED_CUSTOM_CONNECTIONS = new Set(['binance-mcp', 'zendesk-kg-mcp', 'helm-watchdog', 'flux']);
 const CUSTOM_MCP_TOOL_CACHE_TTL_MS = 60_000;
 const READ_TOOL_DIRECTORY_TTL_MS = 5 * 60_000;
 // Refresh before the TTL ends so no investigation waits on a cold directory.
@@ -118,8 +121,19 @@ function assertServiceAllowed(service: string): void {
   }
 }
 
-function assertConnectionAllowed(connectionName: string): void {
-  if (connectionName.toLowerCase().includes('gmail')) {
+function connectionAllowed(service: string | undefined, connectionName: string): boolean {
+  const name = connectionName.trim().toLowerCase();
+  if (name.includes('gmail')) return false;
+  switch (service?.trim().toLowerCase()) {
+    case 'custom_mcp': return !EXCLUDED_CUSTOM_CONNECTIONS.has(name);
+    case 'cloudflare_mcp':
+    case 'feishu': return connectionName === 'dify';
+    default: return true;
+  }
+}
+
+function assertConnectionAllowed(service: string | undefined, connectionName: string): void {
+  if (!connectionAllowed(service, connectionName)) {
     throw new Error(`OpenConnector connection ${connectionName} is disabled for Zendesk Agent investigations`);
   }
 }
@@ -137,13 +151,15 @@ export function validateOpenConnectorControlCall(
     return;
   }
   if (toolName === 'search_actions') {
-    assertServiceAllowed(requiredString(params.service, 'service filter'));
+    const service = requiredString(params.service, 'service filter');
+    assertServiceAllowed(service);
+    if (params.connectionName != null) assertConnectionAllowed(service, requiredString(params.connectionName, 'connectionName'));
     return;
   }
 
   const actionId = requiredString(params.actionId, 'actionId');
   assertServiceAllowed(actionService(actionId));
-  assertConnectionAllowed(requiredString(params.connectionName, 'connectionName'));
+  assertConnectionAllowed(actionService(actionId), requiredString(params.connectionName, 'connectionName'));
 }
 
 function parseJsonTextResult(result: any): Record<string, any> {
@@ -205,7 +221,9 @@ async function assertNativeActionIsReadOnly(
     boundedSignal,
     config.protocolVersion,
   ), signal);
-  const operationType = payloadData(guide).capability?.operationType;
+  const capability = payloadData(guide).capability;
+  if (capability?.policy?.allowed === false) throw new Error(`OpenConnector action ${actionId} is denied for ${connectionName}`);
+  const operationType = capability?.operationType;
   if (operationType !== 'read') {
     throw new Error(`OpenConnector action ${actionId} is ${String(operationType || 'unclassified')}; only read actions are allowed`);
   }
@@ -408,21 +426,24 @@ export async function callOpenConnectorTool(
   }
   if (toolName !== 'list_connections' && toolName !== 'search_actions') return result;
   const payload = parseJsonTextResult(result);
-  if (payload.ok !== true || !Array.isArray(payload.data)) return result;
+  if (payload.ok !== true) return result;
   if (toolName === 'list_connections') {
+    const connections = Array.isArray(payload.data) ? payload.data : payload.data?.connections;
+    if (!Array.isArray(connections)) throw new Error('OpenConnector did not return a connection list');
     return agentVisibleResult(result, {
       ok: true,
-      data: payload.data.filter((connection: any) =>
+      data: connections.filter((connection: any) =>
         typeof connection?.service === 'string' &&
         typeof connection?.connectionName === 'string' &&
         !BLOCKED_SERVICES.has(connection.service.toLowerCase()) &&
-        !connection.connectionName.toLowerCase().includes('gmail'),
+        connectionAllowed(connection.service, connection.connectionName),
       ).map((connection: any) => ({
         service: connection.service,
         connectionName: connection.connectionName,
       })),
     });
   }
+  if (!Array.isArray(payload.data)) return result;
   return agentVisibleResult(result, {
     ok: true,
     data: payload.data.map((action: any) => ({
@@ -618,13 +639,7 @@ async function fetchReadToolDirectory(
   const connectionResult = await callOpenConnectorTool(config, 'list_connections', service ? { service } : {}, signal);
   const connections = parseOpenConnectorResult(connectionResult).data;
   if (!Array.isArray(connections)) throw new Error('OpenConnector did not return a connection list');
-  const allowedConnections = connections.filter((connection: any) =>
-    typeof connection?.service === 'string' &&
-    typeof connection?.connectionName === 'string' &&
-    (!connectionName || connection.connectionName === connectionName) &&
-    !connection.connectionName.toLowerCase().includes('gmail') &&
-    !BLOCKED_SERVICES.has(connection.service.toLowerCase()),
-  );
+  const allowedConnections = connections.filter(connection => !connectionName || connection.connectionName === connectionName);
   const customConnections: string[] = [];
   const nativeServices = new Map<string, string[]>();
   for (const connection of allowedConnections) {
@@ -717,7 +732,7 @@ function createReadToolDirectoryTool(config: McpServiceConfig): CustomTool {
         const service = input.service === undefined ? undefined : requiredString(input.service, 'service filter');
         if (service) assertServiceAllowed(service);
         const connectionName = input.connectionName === undefined ? undefined : requiredString(input.connectionName, 'connectionName');
-        if (connectionName) assertConnectionAllowed(connectionName);
+        if (connectionName) assertConnectionAllowed(service, connectionName);
         const query = input.query === undefined ? '' : requiredString(input.query, 'query');
         const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
         const offset = input.offset === undefined ? 0 : input.offset;

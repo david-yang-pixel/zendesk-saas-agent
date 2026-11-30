@@ -4,26 +4,27 @@ Use `investigation_check` to keep important unanswered questions visible through
 
 ## Plan with the first independent reads
 
-Send the plan in the same turn as the first independent reads when the sources are already clear; it does not need a round of its own. Usually identify 1–3 material questions. Plan only the checks that can change the answer. Example: for education credits, the policy is already known (see Billing and credits), so check which workspace is on the promotion and its refresh history. A product question answered by one official page needs one document check. A known-bug question instead needs matching engineering records and, when claiming recovery, deployed/customer-path evidence.
+Plan only checks that can change the answer, alongside the first independent reads. For education credit entitlement, verify the applicable current Cloud policy and workspace records. For a general product question one official page can suffice. For a known defect check engineering records and the customer path before claiming recovery.
 
 ```json
 {"checks":[
+  {"id":"policy","question":"What credit terms apply to education workspaces?","source":"dify-docs","kind":"document","status":"pending"},
   {"id":"account","question":"Which workspace matches this customer, and is it on the education promotion?","source":"dify-db","kind":"record","status":"pending"},
   {"id":"refresh","question":"What do its credit grants, usage, and monthly reload records show?","source":"dify-db","kind":"record","status":"pending"}
 ]}
 ```
 
-`source` is the Custom MCP connection name (`dify-docs`, `github-mcp`, etc.) or native provider for its default connection (`feishu`, `linear`, `notion`). Use `provider/connectionName` for a non-default native connection. `kind` is `record`, `document`, or `discussion`. Prefer document/discussion when a search title is insufficient. IDs are short stable labels, not customer identifiers.
+`source` is the Custom MCP connection name (e.g. `dify-docs`), the native provider for a default connection (`linear`, `notion`), or `provider/connectionName` such as `feishu/dify`. `kind` is `record`, `document` or `discussion`. Use a body read for document and discussion claims. IDs are short stable labels.
 
 ## Execute and review
 
 Business tool responses include `observationId`, `source`, `action`, and the real data. Inspect the data, then upsert the same check with those IDs:
 
 ```json
-{"checks":[{"id":"account","status":"verified","callIds":["<actual observationId from a record read>"],"explanation":"The requester's workspace has an active education promotion until 2027-03-01, so the known education credit policy applies."}]}
+{"checks":[{"id":"account","status":"verified","callIds":["<actual observationId from a record read>"],"explanation":"The matching workspace has an active education promotion through the recorded end date."}]}
 ```
 
-Omitted checks remain in the plan. Update existing check IDs rather than creating replacement checks and leaving the original questions pending. The equivalent source forms `feishu/default` and `custom_mcp/dify-docs` are accepted and normalized to `feishu` and `dify-docs`; non-default native connections remain distinct. `verified` means a matching real read was reviewed, not that the runtime proved the claim. Explain applicability and any limitations. Keep facts, inference, missing evidence, and contradictions separate. A DB schema lookup or another customer's record does not establish this customer's entitlement.
+Omitted checks remain in the plan. Reuse existing IDs and link results from the same provider and named connection. A verified check records the review of evidence. Explain applicability, limitations and contradictions. Schema metadata alone cannot establish entitlement.
 
 `investigation_check` with `checks: []` shows progress:
 

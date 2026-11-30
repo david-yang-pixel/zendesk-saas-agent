@@ -145,7 +145,7 @@ describe('OpenConnector hard read-only boundary', () => {
     await expect(callOpenConnectorTool(config, 'list_connections', {
       service: 'custom_mcp',
     })).resolves.toEqual({
-      content: [{ type: 'text', text: JSON.stringify({ ok: true, data: { connections: [] } }) }],
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, data: [] }) }], structuredContent: { ok: true, data: [] },
     });
   });
 
@@ -159,15 +159,33 @@ describe('OpenConnector hard read-only boundary', () => {
     expect(() => validateOpenConnectorControlCall('list_apps', {})).toThrow(/not exposed/);
   });
 
+  it.each([
+    ['ssh', 'default'], ['supabase', 'default'], ['vercel', 'default'], ['docker_hub', 'default'],
+    ['cloudflare_dns', 'default'], ['cloudflare_r2', 'default'], ['cloudflare_worker', 'default'],
+    ['cloudflare_mcp', 'personal'], ['feishu', 'default'], ['custom_mcp', 'Flux'],
+    ['custom_mcp', 'zendesk-kg-mcp'], ['custom_mcp', 'helm-watchdog'], ['custom_mcp', 'binance-mcp'],
+  ])('excludes %s/%s from the directory and rejects direct calls before contacting it', async (service, connectionName) => {
+    const fetchMock = directoryFetch(() => ({ connections: [{ service, connectionName }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
+    expect(await refreshReadToolDirectory(config)).toEqual([]);
+    expect(catalogRequests(fetchMock)).toEqual([]);
+    const actionId = service === 'custom_mcp' ? 'custom_mcp.call_tool' : `${service}.read`;
+    for (const control of ['get_action_guide', 'execute_action']) {
+      await expect(callOpenConnectorTool(config, control, { actionId, connectionName })).rejects.toThrow(/disabled/);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('hides Gmail from unscoped connected-service discovery', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => mcpResponse({ ok: true, data: [
       { service: 'gmail', connectionName: 'default' },
       { service: 'custom_mcp', connectionName: 'gmail-mcp' },
-      { service: 'feishu', connectionName: 'default' },
+      { service: 'feishu', connectionName: 'dify' },
     ] })));
     const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
     const result = await callOpenConnectorTool(config, 'list_connections', {});
-    expect(result.structuredContent.data).toEqual([{ service: 'feishu', connectionName: 'default' }]);
+    expect(result.structuredContent.data).toEqual([{ service: 'feishu', connectionName: 'dify' }]);
   });
 
   it('keeps every native read action discoverable without returning repeated provider profiles', async () => {
@@ -198,7 +216,7 @@ describe('OpenConnector hard read-only boundary', () => {
       ] } }));
     vi.stubGlobal('fetch', fetchMock);
     const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
-    const guide = await callOpenConnectorTool(config, 'get_action_guide', { actionId: 'feishu.search_documents', connectionName: 'default' });
+    const guide = await callOpenConnectorTool(config, 'get_action_guide', { actionId: 'feishu.search_documents', connectionName: 'dify' });
     expect(JSON.stringify(guide)).toContain('query: string');
     expect(JSON.stringify(guide)).not.toContain('Granted scopes: many');
     expect(JSON.stringify(guide)).not.toContain('grantedScopes');
@@ -222,7 +240,7 @@ describe('OpenConnector hard read-only boundary', () => {
       ] });
       const { name, arguments: args } = request.params;
       if (name === 'list_connections') return mcpResponse({ ok: true, data: [
-        { service: 'feishu', connectionName: 'default' },
+        { service: 'feishu', connectionName: 'dify' },
         { service: 'custom_mcp', connectionName: 'dify-docs' },
         { service: 'custom_mcp', connectionName: 'github-mcp' },
         { service: 'gmail', connectionName: 'default' },
@@ -250,7 +268,7 @@ describe('OpenConnector hard read-only boundary', () => {
     const result = await directory!.execute('call-1', {});
     expect(result.isError).not.toBe(true);
     expect(result.details.tools.map((tool: any) => `${tool.connectionName}/${tool.toolName || tool.actionId}`)).toEqual([
-      'dify-docs/official_docs_search', 'github-mcp/github_code_search', 'default/feishu.search_docs',
+      'dify-docs/official_docs_search', 'github-mcp/github_code_search', 'dify/feishu.search_docs',
     ]);
     expect(fetchMock.mock.calls.some(([, init]) => JSON.stringify(init?.body).includes('gmail.'))).toBe(false);
   });
@@ -300,7 +318,7 @@ describe('OpenConnector hard read-only boundary', () => {
         { name: 'get_action_guide' }, { name: 'execute_action' },
       ] });
       if (request.params.name === 'list_connections') return mcpResponse({ ok: true, data: [
-        { service: 'feishu', connectionName: 'default' },
+        { service: 'feishu', connectionName: 'dify' },
       ] });
       if (request.params.name === 'search_actions') {
         const cursor = request.params.arguments.cursor;
@@ -493,7 +511,7 @@ describe('OpenConnector read-tool directory freshness', () => {
     connections: [
       { service: 'custom_mcp', connectionName: 'dify-docs' },
       { service: 'custom_mcp', connectionName: 'github-mcp' },
-      { service: 'feishu', connectionName: 'default' },
+      { service: 'feishu', connectionName: 'dify' },
       { service: 'linear', connectionName: 'default' },
     ],
     customTools: { 'dify-docs': ['official_docs_search'], 'github-mcp': ['github_code_search'] },
@@ -587,7 +605,7 @@ describe('OpenConnector read-tool directory prompt', () => {
       connections: [
         { service: 'custom_mcp', connectionName: 'dify-docs' },
         { service: 'custom_mcp', connectionName: 'zendesk' },
-        { service: 'feishu', connectionName: 'default' },
+        { service: 'feishu', connectionName: 'dify' },
         { service: 'feishu', connectionName: 'policy-space' },
       ],
       customTools: { 'dify-docs': ['official_docs_search', 'official_docs_read_page'], zendesk: ['get_ticket'] },
@@ -601,7 +619,7 @@ describe('OpenConnector read-tool directory prompt', () => {
     const text = await describeReadToolDirectory(config);
     expect(text).toContain('- dify-docs: official_docs_read_page, official_docs_search');
     expect(text).toContain('- zendesk: get_ticket');
-    expect(text).toContain('- feishu (default, policy-space): feishu.get_document_content, feishu.search_docs');
+    expect(text).toContain('- feishu (dify): feishu.get_document_content, feishu.search_docs');
     expect(text).toContain('custom_mcp.call_tool');
     expect(fetchMock).toHaveBeenCalledTimes(callsAfterRefresh);
   });
@@ -626,7 +644,7 @@ describe('OpenConnector read-tool directory prompt', () => {
   it('bounds a large provider line and counts every action it leaves out', async () => {
     const actions = Array.from({ length: 300 }, (_, index) => `feishu.read_action_${String(index).padStart(3, '0')}`);
     vi.stubGlobal('fetch', directoryFetch(() => ({
-      connections: [{ service: 'feishu', connectionName: 'default' }],
+      connections: [{ service: 'feishu', connectionName: 'dify' }],
       nativeActions: { feishu: actions },
     })));
     const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');

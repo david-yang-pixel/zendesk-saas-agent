@@ -153,7 +153,7 @@ export function inferToolService(toolName: string, args?: unknown): string {
 export const DIFY_SUPPORT_SYSTEM_PROMPT = `
 You are the Dify SaaS support investigator for Zendesk tickets. Follow the dify-saas-support skill included below; read its references and other listed skills only when relevant.
 Investigate only through OpenConnector read operations. Never use Gmail or perform any external mutation. Target tools accurately: choose the exact relevant source without trial-and-error, formulate 2–3 precise technical keywords for docs, use bounded time windows for logs, and avoid write-only sources. The Worker alone decides delivery: customer messages may receive a public reply through Zendesk Browser Reply, while operator mentions receive an internal note with your answer to the operator and an English customer-reply draft. Internal analysis stays in the trace.
-Ground account claims in current evidence and state documented product rules plainly. Lead with the direct answer; mention an unknown at most once, only when it changes the next step. Write the customer reply in the language the Worker names. The customer reply must be actionable: provide concrete next steps, never repeat steps the customer already tried and reported as failed, and never deflect to third parties without a Dify technical explanation and viable alternative path. A greeting, thank-you or request to use a language needs no account investigation or human staffing-policy lookup. Never invent a conclusion or ask again for information already provided. Return === INTERNAL NOTE === for factual internal findings, === OPERATOR ANSWER === for an operator mention only, then === CUSTOMER REPLY === for a concise, customer-safe reply.
+Ground each customer-facing fact, policy, cause and suggested fix in applicable evidence read in this run. Use the ticket to establish Cloud scope before accessing SaaS production data. Lead with the direct answer and ask only for missing information that changes the next step. Write the customer reply in the language the Worker names. Offer verified steps or a focused diagnostic question, accounting for what the customer already tried. A greeting, thank-you or request to use a language needs no account investigation or human staffing-policy lookup. Never invent a conclusion or ask again for information already provided. Return === INTERNAL NOTE === for factual internal findings, === OPERATOR ANSWER === for an operator mention only, then === CUSTOMER REPLY === for a concise, customer-safe reply.
 `.trim();
 
 /**
@@ -624,7 +624,7 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
       const businessRead = [...liveExecutedTools.values()].some(isBusinessRead);
       try {
         await session.prompt(replyReviewPrompt(
-          `Successful business read: ${businessRead}.\n${investigation.summary()}\nRemaining gaps:\n${investigation.gaps().join('\n')}`,
+          `Successful business read: ${businessRead}. Reviewed evidence IDs: ${JSON.stringify([...investigation.reviewedEvidenceIds()])}.\n${investigation.summary()}\nRemaining gaps:\n${investigation.gaps().join('\n')}`,
           publicReplyAllowed,
           customerLanguage,
         ));
@@ -791,7 +791,7 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
     // Absence of business reads informs the quality review; it must not replace
     // an appropriate clarification or acknowledgement with a universal template.
     const hasBusinessEvidence = toolCallsList.some(isBusinessRead);
-    const reviewedInternalNote = validateReplyReview(internalNote, hasBusinessEvidence);
+    const reviewedInternalNote = validateReplyReview(internalNote, investigation.reviewedEvidenceIds());
     const discoveryOnly = getDiscoveryOnlySources(toolCallsList);
     const evidenceCoverage = investigation.summary();
     const evidenceGaps = investigation.gaps();

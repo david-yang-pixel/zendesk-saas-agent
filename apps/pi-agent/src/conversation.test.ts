@@ -13,7 +13,7 @@ afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('conversation read recovery', () => {
   it('uses the complete per-request MCP envelope instead of the legacy SSE route', async () => {
-    const fetcher = vi.fn(async () => reply({ ok: true, data: {} }));
+    const fetcher = vi.fn(async () => reply({ ok: true, data: [] }));
     vi.stubGlobal('fetch', fetcher);
     await callOpenConnectorTool(config(), 'list_connections', { service: 'zendesk' });
     const request = fetcher.mock.calls[0][1];

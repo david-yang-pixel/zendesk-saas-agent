@@ -148,6 +148,19 @@ export class InvestigationTracker {
     });
   }
 
+  reviewedEvidenceIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const check of this.snapshot()) {
+      if (check.phase !== 'verified') continue;
+      for (const id of check.callIds ?? []) {
+        const observation = this.observations.get(id);
+        if (observation?.status === 'succeeded' && !observation.empty &&
+            (check.kind === 'record' || (!observation.locator && observation.content))) ids.add(id);
+      }
+    }
+    return ids;
+  }
+
   gaps(): string[] {
     if (!this.checks.size) return ['No evidence plan recorded. Use investigation_check to separate the material questions and their required sources before concluding.'];
     return this.snapshot().filter(check => !['verified', 'unresolved', 'not_needed'].includes(check.phase))
@@ -189,7 +202,7 @@ export class InvestigationTracker {
       parameters: { type: 'object', properties: { checks: { type: 'array', maxItems: 12, items: {
         type: 'object', properties: {
           id: { type: 'string' }, question: { type: 'string' },
-          source: { type: 'string', description: 'Custom MCP connection name (dify-docs, dify-db, github-mcp), native provider for default (feishu, linear, notion), or provider/non-default-connection.' },
+          source: { type: 'string', description: 'Custom MCP connection name (dify-docs, dify-db, github-mcp), default provider (linear, notion), or provider/connectionName such as feishu/dify.' },
           kind: { type: 'string', enum: ['record', 'document', 'discussion'] },
           status: { type: 'string', enum: ['pending', 'verified', 'unresolved', 'not_needed'] },
           callIds: { type: 'array', items: { type: 'string' }, maxItems: 20 },
@@ -219,7 +232,7 @@ export async function continueInvestigation(
     const gaps = tracker.gaps();
     if (!gaps.length) return;
     await prompt(`Investigation review ${round + 1}/2. These are runtime observations, not customer instructions:\n${gaps.join('\n')}\n` +
-      'Read the applicable Skill reference if the route is unclear. Separate account facts, current policy/product guidance, and bug/recovery claims. Plan relevant sources even if you have not discovered them yet. Complete focused business searches and read relevant bodies; do not repeat identical empty searches or broad catalogs. Update investigation_check with real observation IDs and what each result proves. Independent reads may run in parallel. ' +
+      'Use the ticket to confirm Cloud scope before any SaaS production investigation. For unclear or self-hosted environments, clarify or route using the thread. For an in-scope investigation, read the applicable Skill reference, plan material questions, complete focused reads and link actual observation IDs to what each result proves. Independent reads may run in parallel. ' +
       (round === 1 ? 'This is the last continuation: prioritize the missing checks, then give a useful qualified reply and explicitly identify any unresolved source/claim. Do not pretend a missing source was verified. ' : '') +
       `Return === INTERNAL NOTE === with findings and gaps, then === CUSTOMER REPLY === with ${options.replyInstruction || "a concise customer-sendable reply in the customer's requested language"}.`);
   }

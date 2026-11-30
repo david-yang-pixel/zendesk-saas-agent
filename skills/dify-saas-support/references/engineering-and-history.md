@@ -4,7 +4,7 @@ Adapted from the local dify-support engineering-evidence and diagnostic-learning
 
 ## Bugs and fixes
 
-Use `linear / default` for matching issues, descriptions, latest comments, relationships, and status. Use `feishu / default` to read original dated discussions and follow-ups; search messages separately from documents. Use `custom_mcp / github-mcp` for the matching issue, PR, commit, release, and implementation. Discover the exact read actions and input schema; search titles locate candidates but do not establish fix status.
+Use `linear / default` for matching issues, comments and relationships, `feishu / dify` for original discussions and follow-ups, and `custom_mcp / github-mcp` for PRs, commits and releases. Read relevant bodies and match the reported component and version.
 
 Plan the actual claims, for example “is this the same defect?” and “has this fix reached the affected customer path?” Verify the component, product mode, version, reproduction, latest updates, linked issue/PR and rollout separately. A similar error string can have another cause.
 
@@ -12,7 +12,7 @@ Distinguish hypothesis, accepted issue, implementation in progress, merged PR, r
 
 ## Notion lessons
 
-After independent live investigation leaves a material gap, use `notion / default` and the `Dify SaaS 排障经验库`. Known database ID: `8a9d7058-a946-446f-a15e-d251e168a092`; data-source ID: `458faeb2-ef7c-405d-a71e-a51144156b77`. Verify the live connection and resource identity before querying; do not silently substitute another database if unavailable.
+After independent live investigation leaves a material gap, search `notion / default` for `Dify SaaS 排障经验库`. Select the matching `data_source` and use its returned ID for `query_data_source`. Verify the resource identity before querying.
 
 Discover `query_data_source` or its current equivalent and the actual schema. Select `状态=已发布` and `隐私状态=已脱敏`, then match the relevant component, symptom, failure boundary, or exact source reference. Open the selected page body with `retrieve_page_markdown` or another available read action. Follow pagination when needed for the selected evidence.
 
