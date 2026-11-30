@@ -241,3 +241,38 @@ it('keeps the conversation when ticket metadata cannot be read', async () => {
   expect(result.message).toBe('Why did my run fail?');
   expect(result.email).toBe('');
 });
+
+it('keeps corrections, error codes and tried steps from the truncated middle of a 51-message ticket, with provenance', async () => {
+  const base = Date.parse('2026-11-01T00:00:00Z');
+  const events: any[] = [];
+  for (let index = 1; index <= 51; index++) {
+    const created_at = new Date(base + index * 60_000).toISOString();
+    const customer = index % 2 === 1;
+    let text = customer ? `Customer note ${index}: the dashboard is slow today.` : `Support reply ${index}: we are looking into it.`;
+    if (index === 9) text = 'Correction: only PDF uploads fail. The exact error code is PDF_RENDER_428.';
+    if (index === 11) text = 'I already retried with a freshly exported PDF.';
+    if (index === 13) text = 'Screenshot attached.';
+    if (index === 51) text = 'Same error again today.';
+    events.push({ id: `event-${index}`, created_at, author: { type: customer ? 'end-user' : 'agent', id: customer ? 'customer' : 'staff-1' },
+      content: index === 13 ? { text, attachments: [{ id: 'shot', file_name: 'error.png', content_url: 'https://example.zendesk.com/error.png', content_type: 'image/png' }] } : { text } });
+  }
+  vi.mocked(loadConversation).mockResolvedValue(events);
+  const result = await getTicketDetails(3726, config);
+  expect(result.message).toBe('Same error again today.');
+  const context = result.conversationContext;
+  // The bounded window shows the first two and last 23 messages; the middle is summarized verbatim.
+  expect(context).toContain('older public messages omitted');
+  expect(context).toContain(`Customer [${events[8].created_at}]: Correction: only PDF uploads fail.`);
+  expect(context).toContain('The exact error code is PDF_RENDER_428.');
+  expect(context).toContain(`Customer [${events[10].created_at}]: I already retried with a freshly exported PDF.`);
+  expect(context).toContain(`Customer [${events[12].created_at}]: [Attachment: error.png (image/png), URL: https://example.zendesk.com/error.png]`);
+  expect(context.indexOf('[Key facts from earlier public messages')).toBe(0);
+  expect(context).not.toContain('Support reply 10: we are looking');
+});
+
+it('adds no key-facts block when the whole conversation fits', async () => {
+  vi.mocked(loadConversation).mockResolvedValue([
+    { id: '1', author: { type: 'end-user', id: 'c' }, content: { text: 'Correction: the error code is PDF_RENDER_428.' } },
+  ]);
+  expect((await getTicketDetails(3726, config)).conversationContext).not.toContain('Key facts');
+});

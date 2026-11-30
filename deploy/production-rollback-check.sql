@@ -14,7 +14,8 @@ BEGIN
         '0001_casework_persistence', '0002_positive_generation', '0003_config_revisions', '0004_job_session_id',
         '0005_run_telemetry', '0006_expected_event_id', '0007_queued_successor', '0008_run_log_exports',
         '0009_run_log_tool_exports', '0010_internal_draft_deliveries', '0011_human_handoffs',
-        '0012_message_coverage', '0013_endpoint_cooldown', '0014_public_delivery', '0015_handoff_resume'
+        '0012_message_coverage', '0013_endpoint_cooldown', '0014_public_delivery', '0015_handoff_resume',
+        '0016_investigation_checkpoints'
     ) THEN
         RAISE EXCEPTION 'Rollback blocked: unrecognized schema revision %', schema_revision;
     END IF;
@@ -32,7 +33,8 @@ BEGIN
         IF legacy_queue AND bad_queue THEN
             RAISE EXCEPTION 'Rollback blocked: queued operator mentions need the newer worker';
         END IF;
-    ELSIF schema_revision IN ('0012_message_coverage', '0013_endpoint_cooldown', '0014_public_delivery', '0015_handoff_resume') THEN
+    ELSIF schema_revision IN ('0012_message_coverage', '0013_endpoint_cooldown', '0014_public_delivery', '0015_handoff_resume',
+                              '0016_investigation_checkpoints') THEN
         RAISE EXCEPTION 'Rollback blocked: the expected queue schema is missing';
     END IF;
 
@@ -51,7 +53,7 @@ BEGIN
         IF unresolved THEN
             RAISE EXCEPTION 'Rollback blocked: unresolved public deliveries require reconciliation by the newer release';
         END IF;
-    ELSIF schema_revision IN ('0014_public_delivery', '0015_handoff_resume') THEN
+    ELSIF schema_revision IN ('0014_public_delivery', '0015_handoff_resume', '0016_investigation_checkpoints') THEN
         RAISE EXCEPTION 'Rollback blocked: could not verify the public delivery journal at revision %', schema_revision;
     END IF;
 END;

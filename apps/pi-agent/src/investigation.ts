@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { CustomTool } from './mcp.js';
 import { normalizeToolResult } from './tool-result.js';
 
@@ -12,7 +13,7 @@ export interface EvidenceCheck {
 }
 type CheckUpdate = Partial<EvidenceCheck> & { id: string };
 type ObservedCall = { toolCallId: string; toolName: string; arguments?: any; result?: any; status?: string };
-type Observation = {
+export type Observation = {
   id: string;
   source: string;
   action: string;
@@ -111,7 +112,7 @@ export class InvestigationTracker {
       empty: isEmpty(outcome.data),
       locator: /(?:^|_)(?:search|find)(?:_|$)|^(?:get_wiki_node|get_document)$/.test(target.action) ||
         (/(?:^|_)list(?:_|$)/.test(target.action) && !/(?:messages|comments|blocks|replies)/.test(target.action)),
-      content: hasContent(outcome.data), fingerprint: `${target.action}:${stableJson(target.input)}`,
+      content: hasContent(outcome.data), fingerprint: createHash('sha256').update(target.action).update('\0').update(stableJson(target.input)).digest('hex'),
       unavailable: outcome.status === 'failed' && /unauthori[sz]ed|forbidden|permission|denied|credential|scope|not configured|unavailable|quota exceeded|timed?\s*out|timeout/i.test(outcome.error ?? ''),
     };
     this.observations.set(observation.id, observation);
@@ -146,6 +147,35 @@ export class InvestigationTracker {
       if (check.kind !== 'record' && !answered(all).some(contentRead)) return state('candidate_unread', 'Open the relevant document, thread, or issue body; titles and search snippets do not complete this check.');
       return state('unreviewed', 'Review matching object/time/version and contradictions, then link the actual call IDs and explain the finding or remaining gap.' + referenceHint());
     });
+  }
+
+  /** Plan and observation metadata only (no tool payloads); see investigation-digest.ts. */
+  exportState(): { checks: EvidenceCheck[]; observations: Observation[] } {
+    return { checks: [...this.checks.values()].map(check => ({ ...check })), observations: [...this.observations.values()].map(value => ({ ...value })) };
+  }
+
+  /**
+   * Continue an earlier run. Records (account, usage, runtime state) can
+   * change: when the same messages are resumed their checks return to pending
+   * with the earlier finding as a lead; for new messages only reviewed
+   * documents carry over, and the rest stays a prompt lead.
+   */
+  restore(state: { checks: EvidenceCheck[]; observations: Observation[] }, options: { samePlan: boolean }): void {
+    const reusableIds = new Set<string>();
+    for (const check of state.checks) {
+      if (this.checks.has(check.id) || this.checks.size >= 12) continue;
+      if (check.kind === 'document' && check.status === 'verified') {
+        this.checks.set(check.id, { ...check });
+        for (const id of check.callIds ?? []) reusableIds.add(id);
+      } else if (options.samePlan) {
+        this.checks.set(check.id, { ...check, status: 'pending', callIds: undefined, explanation: undefined });
+      }
+    }
+    // Historic account/runtime reads stay in the prompt as leads. A model
+    // cannot turn a stale result back into fresh evidence by citing its old ID.
+    for (const observation of state.observations) {
+      if (reusableIds.has(observation.id)) this.observations.set(observation.id, { ...observation });
+    }
   }
 
   reviewedEvidenceIds(): Set<string> {

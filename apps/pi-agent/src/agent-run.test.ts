@@ -102,7 +102,7 @@ describe('Pi Agent evidence continuation and delivery', () => {
       .toEqual(['openconnector-routing']);
     expect(mocked.prompts[0]).not.toContain('/tmp/SKILL.md');
   });
-  it('uses the model-reviewed welcome for an unanswered contact form', async () => {
+  it('uses the model-reviewed reply for a contact form the worker sends to the model (not a first-contact welcome)', async () => {
     const welcome = 'Hi Alex, what would you like to work on in Dify?';
     mocked.reviewText = `=== INTERNAL NOTE ===\nReviewed the conversation.\n=== CUSTOMER REPLY ===\n${welcome}`;
     const form = 'Name: Alex\nEmail: alex@example.test\nWorkspace ID: example';

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 import type { ReadCustomerMessage } from './ticket-context.js';
 import type { RelaySendResult } from './relay.js';
+import { parseInvestigationDigest, type InvestigationDigest } from './investigation-digest.js';
 
 // PostgreSQL BIGINT is returned as a string by node-postgres. Remote Zendesk
 // tools require an integer, so normalize once at the queue boundary.
@@ -31,6 +32,19 @@ const NO_UNRESOLVED_DELIVERY = `NOT EXISTS (
     AND (delivery.job_id = job.job_id OR NOT job.is_operator_mention)
 )`;
 
+/**
+ * During a model cooldown only deterministic work may start: a new ticket whose
+ * unanswered input is persisted as contact-form-only gets the fixed welcome
+ * without a model request. Anything else waits for the endpoint.
+ */
+const FORM_ONLY_CANDIDATE = `(job.status = 'queued' AND NOT job.is_operator_mention
+  AND EXISTS (SELECT 1 FROM events AS e WHERE e.ticket_id = job.ticket_id AND e.customer_seq IS NOT NULL
+    AND e.answered_by_job_id IS NULL AND NOT e.answered_by_staff)
+  AND NOT EXISTS (SELECT 1 FROM events AS e WHERE e.ticket_id = job.ticket_id AND e.customer_seq IS NOT NULL
+    AND e.answered_by_job_id IS NULL AND NOT e.answered_by_staff AND e.event_type <> 'customer.form_only')
+  AND NOT EXISTS (SELECT 1 FROM public_deliveries AS prior WHERE prior.ticket_id = job.ticket_id
+    AND prior.status IN ('pending', 'uncertain', 'sent')))`;
+
 export async function claimNextJob(
   pool: pg.Pool, workerId: string, claimDelay?: (client: pg.PoolClient) => Promise<Date | null>,
 ): Promise<any | null> {
@@ -48,10 +62,8 @@ export async function claimNextJob(
       )
     `, [MAX_ATTEMPTS]);
     await client.query('BEGIN');
-    if (claimDelay && await claimDelay(client)) {
-      await client.query('COMMIT');
-      return null;
-    }
+    const modelRetryAt = claimDelay ? await claimDelay(client) : null;
+    const eligible = modelRetryAt ? FORM_ONLY_CANDIDATE : 'TRUE';
 
     // The ticket row is also the ingress, requeue and delivery lock. A queued
     // successor cannot start while any job for this ticket is still active.
@@ -60,7 +72,7 @@ export async function claimNextJob(
              is_operator_mention, status AS prev_status, attempts
       FROM case_jobs AS job
       JOIN ticket_states AS state ON state.ticket_id = job.ticket_id AND state.generation = job.generation
-      WHERE ${NO_UNRESOLVED_DELIVERY} AND (
+      WHERE ${NO_UNRESOLVED_DELIVERY} AND ${eligible} AND (
         (status = 'running' AND lease_expires_at <= NOW() AND attempts < $1)
         OR (status = 'queued' AND available_at <= NOW() AND NOT EXISTS (
           SELECT 1 FROM case_jobs AS active
@@ -82,7 +94,7 @@ export async function claimNextJob(
       UPDATE case_jobs AS job
       SET status = 'running', lease_owner = $1, lease_expires_at = NOW() + interval '180 seconds',
           attempts = attempts + 1, updated_at = NOW()
-      WHERE job_id = $2 AND ${NO_UNRESOLVED_DELIVERY} AND (
+      WHERE job_id = $2 AND ${NO_UNRESOLVED_DELIVERY} AND ${eligible} AND (
         (status = 'running' AND lease_expires_at <= NOW() AND attempts < $3)
         OR (status = 'queued' AND available_at <= NOW() AND NOT EXISTS (
           SELECT 1 FROM case_jobs AS active
@@ -95,6 +107,8 @@ export async function claimNextJob(
     if (!claimed.rows[0]) return null;
     job.attempts = claimed.rows[0].attempts;
     job.lease_owner = workerId;
+    // A cooldown claim must not reach the model; see postponeUntilModelReady.
+    if (modelRetryAt) job.model_retry_at = modelRetryAt;
     if (job.prev_status === 'running') {
       console.warn(`[Worker] Reclaimed expired job ${job.job_id} for ticket #${job.ticket_id} (attempt ${job.attempts}/${MAX_ATTEMPTS}).`);
     }
@@ -176,6 +190,33 @@ async function lockTicket(client: pg.PoolClient, ticketId: number) {
   return result.rows[0];
 }
 
+/**
+ * Return a job claimed during a model cooldown that turned out to need the
+ * model. It becomes claimable when the cooldown ends, so the cooldown claim
+ * path cannot pick it up again in a loop. A queued successor absorbs it.
+ */
+export async function postponeUntilModelReady(pool: pg.Pool, job: TicketJob, workerId: string, attempt: number,
+  retryAt: Date,
+): Promise<'requeued' | 'coalesced' | 'superseded'> {
+  return deliveryTransaction(pool, job.ticket_id, async (client, ticket) => {
+    if (!ticket) return 'superseded';
+    const successor = await client.query(`
+      UPDATE case_jobs SET available_at = GREATEST(available_at, $2::timestamptz), updated_at = NOW()
+      WHERE ticket_id = $1 AND status = 'queued' AND NOT is_operator_mention RETURNING job_id
+    `, [job.ticket_id, retryAt]);
+    const { rowCount } = await client.query(`
+      UPDATE case_jobs SET status = $5::text, available_at = GREATEST(NOW(), $4::timestamptz),
+          attempts = GREATEST(attempts - 1, 0), lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+          finished_at = CASE WHEN $5::text = 'cancelled' THEN NOW() END,
+          dead_letter_reason = CASE WHEN $5::text = 'cancelled' THEN 'coalesced_into_model_quota_successor'
+            ELSE 'waiting_for_model_endpoint' END, updated_at = NOW()
+      WHERE job_id = $1 AND status = 'running' AND lease_owner = $2 AND attempts = $3
+    `, [job.job_id, workerId, attempt, retryAt, successor.rowCount ? 'cancelled' : 'queued']);
+    if (!rowCount) return 'superseded';
+    return successor.rowCount ? 'coalesced' : 'requeued';
+  });
+}
+
 /** Retry the same leased job while a known message has yet to appear in history. */
 export async function deferUnconfirmedConversation(pool: pg.Pool, job: TicketJob, workerId: string, attempt: number,
   reason = 'waiting_for_conversation_snapshot',
@@ -189,7 +230,7 @@ export async function deferUnconfirmedConversation(pool: pg.Pool, job: TicketJob
           available_at = NOW() + CASE WHEN created_at < NOW() - interval '1 minute'
                                       THEN interval '5 minutes' ELSE interval '10 seconds' END,
           attempts = GREATEST(attempts - 1, 0), dead_letter_reason = $6,
-          snapshot_wait_since = CASE WHEN $6 <> 'waiting_for_conversation_snapshot' THEN NULL
+          snapshot_wait_since = CASE WHEN $6 NOT IN ('waiting_for_conversation_snapshot', 'waiting_for_ticket_state') THEN NULL
             WHEN dead_letter_reason = $6 THEN COALESCE(snapshot_wait_since, NOW()) ELSE NOW() END,
           snapshot_alert_after = CASE WHEN dead_letter_reason = $6 THEN snapshot_alert_after END,
           updated_at = NOW(), lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL
@@ -263,32 +304,12 @@ export async function requeueLatestConversation(
       return { outcome: 'coalesced', jobId: coalesced.rows[0].job_id };
     }
 
-    await client.query(`
-      INSERT INTO events (
-        event_id, ticket_id, occurred_at, source, customer_origin, event_type, payload, received_at
-      )
-      VALUES ($1, $2, NOW(), 'pi-agent', 'internal', 'requeue_after_interception', $3::json, NOW())
-      ON CONFLICT (event_id) DO NOTHING
-    `, [requeueEventId, opts.job.ticket_id, JSON.stringify({
-      intercepted_job_id: opts.job.job_id,
-      latest_zendesk_event_id: opts.latestZendeskEventId ?? null,
-      reason: opts.reason,
-    })]);
-
-    const newJobId = randomUUID();
-    await client.query(`
-      INSERT INTO case_jobs (
-        job_id, session_id, event_id, expected_event_id, ticket_id, generation,
-        status, attempts, available_at, created_at, updated_at,
-        config_revision, root_model_config_id, child_model_config_ids,
-        model_digest, skill_digest, tool_digest
-      )
-      SELECT $1, $2, $3, $4, ticket_id, generation,
-        'queued', 0, NOW() + $6::interval, NOW(), NOW(),
-        config_revision, root_model_config_id, child_model_config_ids, model_digest, skill_digest, tool_digest
-      FROM case_jobs WHERE job_id = $5
-    `, [newJobId, `session-${newJobId}`, requeueEventId,
-      cursors[0] || opts.latestZendeskEventId?.trim() || requeueEventId, opts.job.job_id, debounce]);
+    const newJobId = await insertSuccessor(client, opts.job, requeueEventId,
+      cursors[0] || opts.latestZendeskEventId?.trim() || requeueEventId, debounce, {
+        intercepted_job_id: opts.job.job_id,
+        latest_zendesk_event_id: opts.latestZendeskEventId ?? null,
+        reason: opts.reason,
+      });
     await client.query('COMMIT');
     return { outcome: 'created', jobId: newJobId };
   } catch (err) {
@@ -297,6 +318,120 @@ export async function requeueLatestConversation(
   } finally {
     client.release();
   }
+}
+
+/** Queue a customer job that copies the source job's frozen configuration. Ticket lock required. */
+async function insertSuccessor(client: pg.PoolClient, source: TicketJob, eventId: string, expected: string,
+  debounce: string, payload: Record<string, unknown>,
+): Promise<string> {
+  await client.query(`
+    INSERT INTO events (
+      event_id, ticket_id, occurred_at, source, customer_origin, event_type, payload, received_at
+    )
+    VALUES ($1, $2, NOW(), 'pi-agent', 'internal', 'requeue_after_interception', $3::json, NOW())
+    ON CONFLICT (event_id) DO NOTHING
+  `, [eventId, source.ticket_id, JSON.stringify(payload)]);
+  const newJobId = randomUUID();
+  await client.query(`
+    INSERT INTO case_jobs (
+      job_id, session_id, event_id, expected_event_id, ticket_id, generation,
+      status, attempts, available_at, created_at, updated_at,
+      config_revision, root_model_config_id, child_model_config_ids,
+      model_digest, skill_digest, tool_digest
+    )
+    SELECT $1, $2, $3, $4, job.ticket_id, state.generation,
+      'queued', 0, NOW() + $6::interval, NOW(), NOW(),
+      config_revision, root_model_config_id, child_model_config_ids, model_digest, skill_digest, tool_digest
+    FROM case_jobs AS job JOIN ticket_states AS state ON state.ticket_id = job.ticket_id
+    WHERE job.job_id = $5
+  `, [newJobId, `session-${newJobId}`, eventId, expected, source.job_id, debounce]);
+  return newJobId;
+}
+
+/**
+ * Keep a durable follow-up for customer messages that are still unanswered
+ * after a job ends (for example a message that arrived after the send permit,
+ * or one that was still missing from Zendesk history). Ticket lock required.
+ */
+async function ensurePendingSuccessor(client: pg.PoolClient, source: TicketJob, reason: string): Promise<string | null> {
+  const { rows } = await client.query<{ message_id: string | null }>(`
+    SELECT event.message_id FROM ticket_states AS state
+    JOIN events AS event ON event.ticket_id = state.ticket_id AND event.customer_seq IS NOT NULL
+      AND event.answered_by_job_id IS NULL AND NOT event.answered_by_staff
+    WHERE state.ticket_id = $1 AND state.human_cancelled_at IS NULL AND NOT EXISTS (
+      -- One queued customer job per ticket is a unique index, whatever its generation.
+      SELECT 1 FROM case_jobs AS queued WHERE queued.ticket_id = $1
+        AND queued.status IN ('queued', ${ACTIVE_STATUSES.slice(1, -1)}) AND NOT queued.is_operator_mention
+        AND queued.job_id <> $2
+    )
+    ORDER BY event.customer_seq LIMIT 1
+  `, [source.ticket_id, source.job_id]);
+  if (!rows[0]) return null;
+  const eventId = `requeue:${randomUUID()}`;
+  return insertSuccessor(client, source, eventId, rows[0].message_id || eventId, '10 seconds', {
+    source_job_id: source.job_id, reason,
+  });
+}
+
+/** Locked wrapper for job paths that end without a public reply. */
+export async function requeuePendingCustomerMessages(pool: pg.Pool, job: TicketJob, reason: string): Promise<string | null> {
+  return deliveryTransaction(pool, job.ticket_id, client => ensurePendingSuccessor(client, job, reason));
+}
+
+/**
+ * Store an investigation checkpoint for the job's ticket generation. Only the
+ * current lease holder of a public job writes; within a job a later
+ * checkpoint (attempt-major version) replaces an earlier one.
+ */
+export async function saveInvestigationCheckpoint(pool: pg.Pool, opts: {
+  job: TicketJob; workerId: string; attempt: number; sequence: number; digest: InvestigationDigest;
+}): Promise<boolean> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const owned = await client.query<{ generation: string }>(`
+      SELECT job.generation FROM case_jobs AS job
+      JOIN ticket_states AS state ON state.ticket_id = job.ticket_id AND state.generation = job.generation
+      WHERE job.job_id = $1 AND job.ticket_id = $2 AND job.status = 'running' AND job.lease_owner = $3
+        AND job.attempts = $4 AND job.lease_expires_at > clock_timestamp() AND NOT job.is_operator_mention
+        AND state.human_cancelled_at IS NULL
+      FOR UPDATE OF job
+    `, [opts.job.job_id, opts.job.ticket_id, opts.workerId, opts.attempt]);
+    const generation = owned.rows[0]?.generation;
+    let stored = false;
+    if (generation) {
+      const { rowCount } = await client.query(`
+        INSERT INTO investigation_checkpoints (ticket_id, generation, job_id, version, digest, lease_owner)
+        VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+        ON CONFLICT (ticket_id, generation) DO UPDATE SET job_id = EXCLUDED.job_id, version = EXCLUDED.version,
+          digest = EXCLUDED.digest, lease_owner = EXCLUDED.lease_owner, updated_at = clock_timestamp()
+        WHERE investigation_checkpoints.job_id <> EXCLUDED.job_id
+          OR investigation_checkpoints.lease_owner <> EXCLUDED.lease_owner
+          OR investigation_checkpoints.version < EXCLUDED.version
+      `, [opts.job.ticket_id, generation, opts.job.job_id, opts.attempt * 100_000 + opts.sequence, JSON.stringify(opts.digest), opts.workerId]);
+      await client.query('DELETE FROM investigation_checkpoints WHERE ticket_id = $1 AND generation < $2', [opts.job.ticket_id, generation]);
+      stored = Boolean(rowCount);
+    }
+    await client.query('COMMIT');
+    return stored;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/** The current generation's checkpoint, unless a takeover or resume boundary or a week has passed since. */
+export async function loadInvestigationCheckpoint(pool: Pick<pg.Pool, 'query'>, ticketId: number): Promise<InvestigationDigest | null> {
+  const { rows } = await pool.query(`
+    SELECT checkpoint.digest FROM investigation_checkpoints AS checkpoint
+    JOIN ticket_states AS state ON state.ticket_id = checkpoint.ticket_id AND state.generation = checkpoint.generation
+    WHERE checkpoint.ticket_id = $1 AND state.human_cancelled_at IS NULL
+      AND checkpoint.updated_at > COALESCE(state.human_resumed_at, '-infinity'::timestamptz)
+      AND checkpoint.updated_at > NOW() - interval '7 days'
+  `, [ticketId]);
+  return parseInvestigationDigest(rows[0]?.digest);
 }
 
 /** Record a substantive message that appeared in Zendesk before its webhook. Ticket lock required. */
@@ -319,8 +454,13 @@ async function recordObservedCustomer(client: pg.PoolClient, ticketId: number, e
 }
 
 type DeliveryOptions = {
-  job: TicketJob; workerId: string; attempt: number; startingSeq: bigint;
+  job: TicketJob; workerId: string; attempt: number;
+  /** Highest sequence admitted before the history read that settled this draft; bounds identity-less admissions. */
+  startingSeq: bigint;
+  /** The customer messages that were in the model context of this draft. */
   messages: ReadCustomerMessage[]; reply: string; signal?: AbortSignal;
+  /** The contact-form welcome: allowed only while the ticket has no other automated public reply. */
+  firstContactOnly?: boolean;
 };
 
 export type PublicDeliveryReceipt =
@@ -373,16 +513,28 @@ async function checkPublicDeliveryFence(client: pg.PoolClient, opts: DeliveryOpt
   if (!leased.rowCount) return 'superseded';
   if (!opts.messages.length || opts.messages.some(message => !message.cursors.length)) return 'unidentified_messages';
   const cursors = [...new Set(opts.messages.flatMap(message => message.cursors))];
+  // Every known unanswered message must be in this draft, whatever its
+  // sequence: a lower sequence can still be absent (out-of-order history).
+  // Only identity-less admissions fall back to the read boundary.
   const events = await client.query(`
     SELECT
-      EXISTS (SELECT 1 FROM events WHERE ticket_id = $1 AND customer_seq > $2
+      EXISTS (SELECT 1 FROM events WHERE ticket_id = $1 AND customer_seq IS NOT NULL
         AND answered_by_job_id IS NULL AND NOT answered_by_staff
-        AND (message_id IS NULL OR message_id <> ALL($3::text[]))) AS newer,
+        AND CASE WHEN message_id IS NULL THEN customer_seq > $2
+          ELSE message_id <> ALL($3::text[]) END) AS newer,
       EXISTS (SELECT 1 FROM events WHERE ticket_id = $1 AND message_id = ANY($3::text[])
         AND (answered_by_job_id IS NOT NULL OR answered_by_staff)) AS covered
   `, [opts.job.ticket_id, String(opts.startingSeq), cursors]);
   if (events.rows[0].newer) return 'new_customer_message';
-  return events.rows[0].covered ? 'already_covered' : null;
+  if (events.rows[0].covered) return 'already_covered';
+  if (opts.firstContactOnly) {
+    const prior = await client.query(`
+      SELECT 1 FROM public_deliveries WHERE ticket_id = $1 AND job_id <> $2
+        AND status IN ('pending', 'uncertain', 'sent') LIMIT 1
+    `, [opts.job.ticket_id, opts.job.job_id]);
+    if (prior.rowCount) return 'already_covered';
+  }
+  return null;
 }
 
 /** The final permit is committed before invoking the relay. No transaction spans external I/O. */
@@ -545,7 +697,9 @@ export async function confirmPublicDelivery(pool: pg.Pool, identity: DeliveryIde
       `, [identity.ticket_id, cursors, identity.job_id, `covered:${randomUUID()}`]);
     }
     await refreshTicketCoverage(client, identity.ticket_id);
-    return storePublicDeliveryOutcome(client, identity, 'sent', receipt, null);
+    const status = await storePublicDeliveryOutcome(client, identity, 'sent', receipt, null);
+    await ensurePendingSuccessor(client, identity, 'customer_messages_pending_after_delivery');
+    return status;
   });
 }
 

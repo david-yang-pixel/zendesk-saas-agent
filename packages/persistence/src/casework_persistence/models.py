@@ -221,6 +221,24 @@ class PublicDelivery(Base):
     alert_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class InvestigationCheckpoint(Base):
+    """Latest complete investigation digest for one ticket generation."""
+
+    __tablename__ = "investigation_checkpoints"
+    __table_args__ = (
+        CheckConstraint("generation > 0 AND version > 0", name="ck_investigation_checkpoints_positive"),
+    )
+
+    ticket_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    generation: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    job_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    lease_owner: Mapped[str] = mapped_column(String(255), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    digest: Mapped[dict[str, object]] = mapped_column(JSON().with_variant(JSONB(), "postgresql"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class OutboxMessage(Base):
     """Controller-owned customer reply with a generation cancellation fence."""
 

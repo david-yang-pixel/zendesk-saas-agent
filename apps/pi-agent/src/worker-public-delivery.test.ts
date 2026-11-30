@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { expect, it, vi } from 'vitest';
 import { publicDeliveryIdsInBody } from './relay.js';
+import { CONTACT_FORM_WELCOME } from './reply-policy.js';
 
 const external = vi.hoisted(() => ({
   events: [] as Record<string, unknown>[],
@@ -19,7 +20,7 @@ vi.mock('./openconnector.js', () => ({
   describeReadToolDirectory: async () => 'DIRECTORY-SNAPSHOT',
   discoverOpenConnectorTools: async () => [{ name: 'read' }],
   callOpenConnectorCustomMcpTool: async (_service: unknown, _connection: string, operation: string) => {
-    if (operation === 'get_ticket') return { data: { ticket: { subject: 'Test ticket' } } };
+    if (operation === 'get_ticket') return { data: { ticket: { subject: 'Test ticket', status: 'open', assignee_id: null } } };
     if (operation === 'get_ticket_conversation_log') return { data: { events: [...external.events], meta: { has_more: false } } };
     throw new Error(`Unexpected test read operation ${operation}`);
   },
@@ -36,7 +37,7 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
   const db = new pg.Pool({ connectionString: dbUrl.toString() });
   const ticketId = 5691;
   let stopWorker: (() => Promise<void>) | undefined;
-  const outbound: { ticket_id: number; body: string }[] = [];
+  const outbound: { ticket_id: number; body: string; append_footer?: boolean }[] = [];
   const alerts: unknown[] = [];
   let postedAt: string;
   const row = async (table: 'case_jobs' | 'public_deliveries' | 'run_records', jobId: string) =>
@@ -80,7 +81,7 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
 
   try {
     await admin.query(`CREATE SCHEMA ${schema}`);
-    for (const table of ['ticket_states', 'events', 'case_jobs', 'run_records', 'public_deliveries', 'model_endpoint_cooldowns', 'human_handoffs']) {
+    for (const table of ['ticket_states', 'events', 'case_jobs', 'run_records', 'public_deliveries', 'model_endpoint_cooldowns', 'human_handoffs', 'investigation_checkpoints']) {
       await db.query(`CREATE TABLE ${table} (LIKE public.${table} INCLUDING ALL)`);
     }
     await db.query(`ALTER TABLE case_jobs ADD FOREIGN KEY (event_id) REFERENCES events(event_id);
@@ -127,8 +128,6 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
     expect(outbound).toHaveLength(0);
 
     const submittedForm = 'Name: Alex\nEmail: alex@example.test\nWorkspace ID: example';
-    const modelReply = 'Welcome, Alex! What would you like a hand with?';
-    external.runAgent.mockResolvedValueOnce({ reply: modelReply, trace: { toolCalls: [], finalReply: modelReply } });
     external.events.push({ ...customer('original', '', new Date(Date.now() - 5_000)),
       content: { type: 'formResponse', fields: [], text_fallback: submittedForm } });
     await db.query('UPDATE case_jobs SET available_at = NOW() WHERE job_id = $1', [first]);
@@ -137,10 +136,10 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
       expect(await row('public_deliveries', first)).toMatchObject({ status: 'pending', started_at: expect.any(Date) });
     });
     const firstPermit = await row('public_deliveries', first);
-    expect(external.runAgent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      customerMessage: submittedForm, conversationContext: expect.stringContaining(submittedForm),
-    }));
-    expect(outbound[0].body).toContain(modelReply);
+    // A new contact-form-only ticket gets the fixed welcome without a model run or relay footer.
+    expect(external.runAgent).not.toHaveBeenCalled();
+    expect(outbound[0]).toMatchObject({ ticket_id: ticketId, append_footer: false });
+    expect(outbound[0].body.startsWith(CONTACT_FORM_WELCOME)).toBe(true);
     expect(publicDeliveryIdsInBody(outbound[0].body)).toEqual([firstPermit.delivery_id]);
     const followUp = await enqueue('messaging:follow-up', 2);
     await stopWorker();
@@ -156,7 +155,7 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
     expect(await row('case_jobs', followUp)).toMatchObject({ status: 'queued' });
     expect(alerts).toHaveLength(1);
     expect(JSON.stringify(alerts)).toContain(firstPermit.delivery_id);
-    expect(JSON.stringify(alerts)).not.toContain('Welcome, Alex!');
+    expect(JSON.stringify(alerts)).not.toContain('welcome to Dify Support');
     expect(outbound).toHaveLength(1);
 
     external.events.push({ id: 'verified-remote-message', created_at: postedAt!, public: true,
@@ -166,9 +165,11 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
     expect(outbound).toHaveLength(2);
     expect(outbound[1].body).toMatch(/^Answer to Still broken\./);
     expect(outbound[1].body).not.toContain(submittedForm);
+    // A real support answer keeps the relay's footer.
+    expect(outbound[1]).not.toHaveProperty('append_footer');
     expect(external.directoryRefreshes).toEqual([{ name: 'openconnector-test' }, { name: 'openconnector-test' }]);
     expect(external.runAgent).toHaveBeenCalledWith(expect.objectContaining({ toolDirectory: 'DIRECTORY-SNAPSHOT' }));
-    expect(external.runAgent).toHaveBeenCalledTimes(2);
+    expect(external.runAgent).toHaveBeenCalledTimes(1);
     expect(external.runAgent).toHaveBeenLastCalledWith(expect.objectContaining({ customerMessage: 'Still broken.' }));
     expect(await row('run_records', first)).toMatchObject({ status: 'completed', outcome: { delivery: {
       status: 'sent', source: 'zendesk-conversation', message_id: 'verified-remote-message', delivery_id: firstPermit.delivery_id,

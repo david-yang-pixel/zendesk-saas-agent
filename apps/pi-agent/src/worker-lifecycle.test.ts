@@ -5,12 +5,21 @@ import { formatInternalDraft } from './internal-draft-delivery.js';
 import { detectCustomerLanguage } from './reply-policy.js';
 import { isModelQuotaError } from './endpoint-cooldown.js';
 import { loadCustomerCoverage, requeueLatestConversation } from './job-queue.js';
+import { CustomerUpdateChannel } from './customer-updates.js';
 
 // Exercise the actual worker closure without importing its process startup,
 // production DB connection, mention polling, or delivery services.
 function workerJob(overrides: Record<string, unknown>) {
+  // The production wrapper adds the ticket's assignee/status eligibility; these doubles describe an eligible ticket.
+  const readDetails = overrides.getTicketDetails as ((...args: unknown[]) => Promise<any>) | undefined;
+  if (readDetails) overrides = { ...overrides, getTicketDetails: async (...args: unknown[]) => {
+    const details = await readDetails(...args);
+    return details && typeof details === 'object' ? { eligibility: 'eligible', ...details } : details;
+  } };
   const dependencies = {
     formatInternalDraft, detectCustomerLanguage, requeueLatestConversation, loadCustomerCoverage,
+    CustomerUpdateChannel, requeuePendingCustomerMessages: vi.fn(async () => null),
+    loadInvestigationCheckpoint: async () => null, saveInvestigationCheckpoint: async () => true,
     modelEndpointKey: () => 'test-endpoint', isModelQuotaError, oldestWaitingTicket: async () => undefined,
     prepareModelEndpoint: async () => ({ outcome: 'ready', observedWindowId: null }),
     deferUnconfirmedConversation: vi.fn(async () => false), WORKER_ID: 'worker-test',
@@ -227,9 +236,13 @@ function fkEnforcingPool(knownEvents: string[], runningJob: Record<string, unkno
 }
 
 const ticket5352Job = { job_id: '880b1790-test', ticket_id: 5352, generation: 1, attempts: 1, lease_owner: 'worker-test', event_id: 'webhook-uuid-1', expected_event_id: 'webhook-uuid-1' };
-const beforeReasoning = { isAlreadyAnswered: false, hasRequestedHuman: false, message: 'first question', lastEventId: '41230000001', customerEventsCount: 1 };
+const firstQuestion = { cursors: ['zendesk:41230000001'], text: 'first question', attachments: [], requestsHuman: false };
+const followUp = { cursors: ['zendesk:41230000002'], text: 'Conversation with n77 follow-up', attachments: [], requestsHuman: false };
+const beforeReasoning = { isAlreadyAnswered: false, hasRequestedHuman: false, message: 'first question', lastEventId: '41230000001', customerEventsCount: 1,
+  readCustomerMessages: [{ cursors: firstQuestion.cursors }], unrepliedMessages: [firstQuestion] };
 // The new comment is visible in Zendesk before ingress has recorded its webhook.
-const afterReasoning = { isAlreadyAnswered: false, hasRequestedHuman: false, message: 'Conversation with n77 follow-up', lastEventId: '41230000002', customerEventsCount: 2 };
+const afterReasoning = { isAlreadyAnswered: false, hasRequestedHuman: false, message: 'Conversation with n77 follow-up', lastEventId: '41230000002', customerEventsCount: 2,
+  readCustomerMessages: [{ cursors: firstQuestion.cursors }, { cursors: followUp.cursors }], unrepliedMessages: [firstQuestion, followUp] };
 
 function interceptionHarness(overrides: Record<string, unknown> = {}) {
   const db = fkEnforcingPool(['webhook-uuid-1'], ticket5352Job);
@@ -273,8 +286,8 @@ it('ticket #5352: pre-delivery interception requeues against a recorded event an
     const successor = h.db.jobs.find(job => job.status === 'queued');
     expect(successor).toBeDefined();
     expect(h.db.events.has(successor!.event_id)).toBe(true);
-    expect(successor!.event_id).not.toBe('41230000002');
-    expect(successor!.expected_event_id).toBe('41230000002');
+    expect(successor!.event_id).not.toBe('zendesk:41230000002');
+    expect(successor!.expected_event_id).toBe('zendesk:41230000002');
   } finally { warn.mockRestore(); log.mockRestore(); }
 });
 
@@ -364,7 +377,7 @@ it('hands a human request found by the worker to the handoff queue and cancels t
     sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
   });
   await job({ job_id: 'job-h', ticket_id: 5500, event_id: 'evt-1', expected_event_id: 'evt-1' }, new AbortController());
-  expect(handOffToHuman).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'job-h' }), details, expect.stringContaining('人工'));
+  expect(handOffToHuman).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'job-h' }), expect.objectContaining(details), expect.stringContaining('人工'));
   expect(markJobCancelled).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'job-h' }), expect.stringContaining('人工'));
   expect(vi.getTimerCount()).toBe(0);
 });

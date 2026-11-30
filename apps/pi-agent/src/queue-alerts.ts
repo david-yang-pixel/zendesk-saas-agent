@@ -21,26 +21,28 @@ export async function oldestWaitingTicket(db: Query): Promise<{ ticket_id: strin
 
 /** Reserve a single reminder in the database so concurrent workers and restarts share its cadence. */
 export async function notifySnapshotWaits(db: Query, notify: typeof sendFeishuAlert, webhook: string) {
-  const { rows } = await db.query<{ job_id: string; ticket_id: string; minutes: number; reservation: string }>(`
+  const { rows } = await db.query<{ job_id: string; ticket_id: string; minutes: number; reservation: string; reason: string }>(`
     WITH due AS (
       SELECT j.job_id FROM case_jobs j JOIN ticket_states s ON s.ticket_id = j.ticket_id
       WHERE j.status = 'queued' AND j.generation = s.generation AND s.human_cancelled_at IS NULL
-        AND j.dead_letter_reason = 'waiting_for_conversation_snapshot'
+        AND j.dead_letter_reason IN ('waiting_for_conversation_snapshot', 'waiting_for_ticket_state')
         AND j.snapshot_wait_since <= NOW() - interval '15 minutes'
         AND (j.snapshot_alert_after IS NULL OR j.snapshot_alert_after <= NOW())
       ORDER BY j.snapshot_wait_since LIMIT 1 FOR UPDATE OF j SKIP LOCKED
     ) UPDATE case_jobs j SET snapshot_alert_after = NOW() + interval '1 hour' FROM due
       WHERE j.job_id = due.job_id
-      RETURNING j.job_id, j.ticket_id, j.snapshot_alert_after::text AS reservation,
+      RETURNING j.job_id, j.ticket_id, j.dead_letter_reason AS reason, j.snapshot_alert_after::text AS reservation,
         FLOOR(EXTRACT(EPOCH FROM (NOW()-j.snapshot_wait_since))/60)::integer AS minutes
   `);
   const wait = rows[0];
   if (!wait) return;
-  const status = `Zendesk 消息已等待 ${wait.minutes} 分钟，工单仍在队列中`;
+  const waitingForState = wait.reason === 'waiting_for_ticket_state';
+  const subject = waitingForState ? 'Zendesk 工单分配和状态' : 'Zendesk 消息';
+  const status = `${subject}已等待 ${wait.minutes} 分钟，工单仍在队列中`;
   console.warn(`[Worker] #${wait.ticket_id} ${status}`);
   if (!webhook) return;
-  const sent = await notify(webhook, { ticketId: Number(wait.ticket_id), title: '工单消息同步延迟', status,
-    note: '请核对工单聊天历史和 Webhook 消息 ID，确认最新客户消息是否已由坐席答复。', color: 'orange',
+  const sent = await notify(webhook, { ticketId: Number(wait.ticket_id), title: waitingForState ? '工单负责人或状态读取延迟' : '工单消息同步延迟', status,
+    note: waitingForState ? '请核对 Zendesk 工单负责人、状态及读取权限。' : '请核对工单聊天历史和 Webhook 消息 ID，确认最新客户消息是否已由坐席答复。', color: 'orange',
   }, (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(10_000) }));
   if (!sent) await db.query(`UPDATE case_jobs SET snapshot_alert_after = NOW() + interval '2 minutes'
     WHERE job_id = $1 AND snapshot_alert_after = $2::timestamptz`, [wait.job_id, wait.reservation]);
