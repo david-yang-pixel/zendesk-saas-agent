@@ -38,5 +38,8 @@ describe.skipIf(!dbUrl)('queue operations alerts', () => {
     const sent = await db.query("SELECT snapshot_alert_after > NOW()+interval '59 minutes' AS throttled FROM case_jobs WHERE job_id='older'");
     expect(sent.rows[0].throttled).toBe(true);
     expect(notify).toHaveBeenCalledTimes(2);
+    await db.query("UPDATE case_jobs SET dead_letter_reason='waiting_for_ticket_state', snapshot_alert_after=NOW() WHERE job_id='older'");
+    await notifySnapshotWaits(db, notify, 'test');
+    expect(notify).toHaveBeenLastCalledWith('test', expect.objectContaining({ title: '工单负责人或状态读取延迟' }), expect.any(Function));
   });
 });

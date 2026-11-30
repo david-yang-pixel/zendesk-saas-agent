@@ -64,9 +64,13 @@ ingress (FastAPI) ── admission rules ──► PostgreSQL: events, case_jobs
   first nonempty line records a takeover in `ticket_states` and cancels active
   work. Subsequent lines stay with the request for the support engineer.
 - Admission deduplicates webhook events in PostgreSQL. Contact-only forms wait
-  through the normal 20-second customer debounce. The worker passes the submitted
-  form content as the customer message to the standard support prompt. Questions
-  and attachments arriving during that wait are included in the same conversation. There is one queued customer job per
+  through the normal 20-second customer debounce. On a new ticket (no support
+  reply and no earlier automated public reply) whose unanswered input is still
+  only the contact form, the worker sends one fixed English welcome, verbatim
+  in every conversation language, with no footer and `append_footer: false`;
+  it uses no model request and runs even during a model cooldown. A form with
+  a question or attachment, a supplement visible before the send, or a later
+  form goes through the standard support prompt. There is one queued customer job per
   ticket. Operator mentions retain their own instructions and queue entries.
   A paused runtime rejects new work with `agent_paused`.
 
@@ -81,20 +85,31 @@ Per job:
 1. **Pre-run guards** (customer jobs only; mention jobs bypass them): skip if
    the ticket was already handed to a human, if the latest message has already
    been answered, or if the conversation contains a request for a human. A
-   takeover is persisted and announced to the Feishu bot.
+   takeover is persisted and announced to the Feishu bot. A ticket assigned to
+   an individual (other than an automation account) or no longer `new`/`open`
+   is cancelled without a reply. Every admitted unanswered message must be
+   visible in history before it is answered; a later visible message is not
+   enough. The worker keeps the job queued until history catches up. If the
+   assignee or status is unavailable at the final check, it retries that read
+   before public delivery.
    A verified private staff mention establishes a new handoff boundary. The
    worker compares requests with the time and cursor of that note on each read.
    Zendesk roles identify customers and staff. `CASEWORK_AUTOMATION_AUTHOR_IDS`
    optionally lists comma-separated account IDs dedicated to automation.
 2. **Context**: read the full ticket conversation and attachments through
-   OpenConnector's Zendesk connection. Attachments are passed to the model as
+   OpenConnector's Zendesk connection. The prompt shows the first two and the
+   latest 23 public messages within 36k characters; corrections, error codes,
+   attempted steps and attachment references from the messages left out are
+   kept verbatim, with author and time, in a bounded key-facts block. Attachments are passed to the model as
    native image/file inputs. For a mention job the operator's note is injected
    as the instruction and the draft must be in English.
 3. **Model**: the model, base URL and API key come only from
    `system_settings.model_config`, saved on the Admin 模型配置 page. There is
    no built-in default: if any of them is missing the job fails with an alert
    instead of running a different model.
-   A model HTTP 402 pauses claims for the active endpoint for five minutes. The
+   A model HTTP 402 pauses claims for the active endpoint for five minutes,
+   except contact-form welcome candidates; one that turns out to need the model
+   is parked until the window ends. The
    worker retains pending work and issues one alert per cooldown window. Each
    resumed job reloads its conversation and checks for a human response.
    Alerts include consecutive quota windows and the age of the oldest queued
@@ -114,6 +129,26 @@ Per job:
    partial findings.
    Within one investigation, successful discovery calls with identical inputs
    reuse their results. Business reads and execution permission checks stay live.
+   **Checkpoints**: after each complete turn (all tool results in; never an
+   aborted or half turn) a public job stores a bounded digest of its evidence
+   checks, observed reads and short sanitized excerpts in
+   `investigation_checkpoints`, one row per ticket generation. Only the
+   current lease holder of a non-mention job writes, and a later attempt or
+   turn replaces an earlier one. The next public job on that generation (after
+   a restart, a lease reclaim or a new customer message) reads the latest
+   Zendesk history as usual and continues from the digest: when it resumes the
+   same messages, account and runtime records return to pending for a fresh
+   read; for new messages only reviewed documents stay citable and the rest
+   are leads. The digest holds no model thinking, drafts, attachment bytes or
+   credentials, and is not used after a takeover, a resume note, a generation
+   change or seven days. Operator mentions neither read nor write it.
+   **Compaction**: Pi compacts a session only near its context budget
+   (by default a 128k window, 16k reserve and 20k recent tokens retained). The summary
+   comes from run state through the `session_before_compact` hook, without a
+   model request: customer input of the run verbatim, history key facts,
+   error codes, attachments, evidence checks with sources and excerpts, and
+   open gaps. If it cannot be built, Pi's own compaction (one summary
+   request) is the fallback; a failed compaction keeps the full context.
 5. **Reply review gate**: the model must return `=== INTERNAL NOTE ===` and
    `=== CUSTOMER REPLY ===` with a JSON review decision.
    `validateReplyReview` blocks delivery when the review fails, or when a
@@ -121,16 +156,27 @@ Per job:
    stays in run telemetry and is never written to Zendesk.
 6. **Footer**: the worker adds the customer footer in English, Spanish,
    Japanese or Chinese and uses the same language for a handoff acknowledgement.
-7. **In-flight monitor** (every 5 seconds): a human takeover or a new customer
-   message aborts the run. A new message requeues the ticket with a 10-second
-   debounce.
-8. **Pre-delivery freshness check**: reread the ticket. If anything changed,
-   discard the draft and requeue (or hand over to a human).
+7. **In-flight monitor** (every 5 seconds): a human takeover, a request for a
+   human or a person being assigned aborts the run at once, without waiting for
+   running tools. A new readable customer message is steered into the same Pi
+   session (`session.steer`), keeping the investigation; it reaches the model
+   after the current tool calls. A message counts as read only when it entered
+   the model context, and a draft records exactly the messages it saw. Reply
+   language follows the latest consumed message.
+8. **Final check** (inside the live session, before a draft may leave it):
+   reread the ticket under the same rules. Unread messages are added to the
+   session and the draft is revised and reviewed again (at most three
+   revisions); a takeover, assignment, ineligible status or staff reply stops
+   the public reply and keeps the draft in the run record. Input the session
+   could not absorb is requeued as a durable successor.
 9. **Delivery**:
    - Customer job: persist the reply and message cursors under a stable delivery
      ID, then commit a dispatch permit before calling Browser Relay `/send`.
      The ticket remains available for ingress and takeover during the network call.
-     A matching receipt commits coverage for the exact messages read. After an
+     The permit is refused while any known unanswered message is missing from
+     the draft. A matching receipt
+     commits coverage for the exact messages read and queues a successor for
+     messages still unanswered. After an
      interruption the worker checks Zendesk for the opaque marker on a public
      staff message. Newer customer messages retain their pending state.
      An uncertain outcome pauses automated public replies for that ticket
@@ -143,7 +189,7 @@ Per job:
 
 `FEISHU_WEBHOOK_URL` is optional. When it is unset, alerts are disabled and
 the worker logs a warning at startup.
-After 15 minutes waiting for a conversation snapshot, the worker logs the
+After 15 minutes waiting for conversation history, assignment or ticket status, the worker logs the
 ticket and notifies Feishu when configured. Successful reminders are spaced
 an hour apart. An unsuccessful notification becomes eligible after two minutes.
 
@@ -152,8 +198,8 @@ an hour apart. An unsuccessful notification becomes eligible after two minutes.
 PostgreSQL is the queue and the source of truth. Alembic owns these tables:
 `events`, `ticket_states`, `config_revisions`, `config_head`, `case_jobs`,
 `outbox_messages`, `run_records`, `run_events`, `run_log_exports`,
-`internal_draft_deliveries`, `human_handoffs`, `model_endpoint_cooldowns`
-and `public_deliveries`.
+`internal_draft_deliveries`, `human_handoffs`, `model_endpoint_cooldowns`,
+`public_deliveries` and `investigation_checkpoints`.
 
 `system_settings` (model, mode and safety settings written by Admin) is read
 and written by `admin-api` and `pi-agent`, but no migration creates it.

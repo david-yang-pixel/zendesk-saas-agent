@@ -142,6 +142,13 @@ def test_release_fence_and_rollback_checks_on_old_and_upgraded_schema(postgres: 
     postgres.rollback_check()
     postgres.query("UPDATE public_deliveries SET status='sent', receipt='{}', confirmed_at=now(), next_check_at=NULL;")
     postgres.rollback_check()
+    # Investigation checkpoints are advisory; an earlier worker ignores the table.
+    postgres.migrate("0016_investigation_checkpoints")
+    postgres.query("""
+        INSERT INTO investigation_checkpoints (ticket_id, generation, job_id, lease_owner, version, digest)
+        VALUES (1, 1, 'case', 'test-lease', 1, '{"version":1}');
+    """)
+    postgres.rollback_check()
     # PostgreSQL must find the original all-queued index predicate at plan time.
     legacy_upsert = """
         EXPLAIN INSERT INTO public.case_jobs SELECT * FROM public.case_jobs WHERE false

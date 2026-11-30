@@ -1,7 +1,8 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { claimNextJob, claimPublicDeliveryCheck, confirmPublicDelivery, deferUnconfirmedConversation, deliverWithCustomerCoverage, loadCustomerCoverage, recordStaffCoverage, requeueLatestConversation, ticketIdFromDatabase } from './job-queue.js';
+import { claimNextJob, claimPublicDeliveryCheck, confirmPublicDelivery, deferUnconfirmedConversation, deliverWithCustomerCoverage, loadCustomerCoverage, loadInvestigationCheckpoint, recordStaffCoverage, requeueLatestConversation, saveInvestigationCheckpoint, ticketIdFromDatabase } from './job-queue.js';
+import type { InvestigationDigest } from './investigation-digest.js';
 
 it('normalizes PostgreSQL bigint ticket ids before returning a claimed job', async () => {
   const client = {
@@ -170,6 +171,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
 
   afterAll(async () => {
     try {
+      await pool.query('DELETE FROM investigation_checkpoints WHERE ticket_id = ANY($1::bigint[])', [ticketIds]);
       await pool.query('DELETE FROM run_records WHERE ticket_id = ANY($1::bigint[])', [ticketIds]);
       await pool.query('DELETE FROM public_deliveries WHERE ticket_id = ANY($1::bigint[])', [ticketIds]);
       await pool.query('DELETE FROM case_jobs WHERE ticket_id = ANY($1::bigint[])', [ticketIds]);
@@ -259,7 +261,9 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     expect((await pool.query('SELECT status FROM case_jobs WHERE job_id = $1', [mention.job_id])).rows[0].status).toBe('queued');
   });
 
-  it('takes no delivery action for an unread newer admission and never advances across a sequence gap', async () => {
+  it('never answers past a known earlier message missing from the draft', async () => {
+    // A and B were admitted and coalesced; history shows only B. A lower
+    // sequence than the read boundary must still block the reply.
     const ticketId = await createTicket();
     await admitMessage(ticketId, 'messaging:unconfirmed-first');
     await admitMessage(ticketId, 'messaging:known-second');
@@ -267,10 +271,24 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     const send = vi.fn(async () => ({ ok: true, status: 'sent', ticket_id: ticketId }));
     const opts = { job: running, workerId, attempt: 1, reply: 'Second answer', messages: [{ cursors: ['messaging:known-second'] }] };
     expect(await deliverWithCustomerCoverage(pool, { ...opts, startingSeq: 0n }, send)).toEqual({ outcome: 'new_customer_message' });
+    expect(await deliverWithCustomerCoverage(pool, { ...opts, startingSeq: 2n }, send)).toEqual({ outcome: 'new_customer_message' });
     expect(send).not.toHaveBeenCalled();
+
+    expect((await loadCustomerCoverage(pool, ticketId)).pendingCursors)
+      .toEqual(new Set(['messaging:unconfirmed-first', 'messaging:known-second']));
+  });
+
+  it('bounds identity-less admissions by the read boundary only', async () => {
+    const ticketId = await createTicket();
+    await admitMessage(ticketId, 'messaging:read');
+    await pool.query(`WITH next AS (UPDATE ticket_states SET latest_customer_seq = latest_customer_seq + 1 WHERE ticket_id = $2
+      RETURNING latest_customer_seq) INSERT INTO events (event_id, ticket_id, occurred_at, source, customer_origin, event_type, customer_seq, payload)
+      SELECT $1, $2, NOW(), 'ingress', 'customer', 'ticket.updated', latest_customer_seq, '{}' FROM next`, [randomUUID(), ticketId]);
+    const running = await addJob(ticketId, 'running');
+    const send = vi.fn(async () => ({ ok: true, status: 'sent', ticket_id: ticketId }));
+    const opts = { job: running, workerId, attempt: 1, reply: 'Answer', messages: [{ cursors: ['messaging:read'] }] };
+    expect(await deliverWithCustomerCoverage(pool, { ...opts, startingSeq: 1n }, send)).toEqual({ outcome: 'new_customer_message' });
     expect((await deliverWithCustomerCoverage(pool, { ...opts, startingSeq: 2n }, send)).outcome).toBe('delivered');
-    expect(await state(ticketId)).toMatchObject({ latest_customer_seq: '2', answered_customer_seq: '0', answered_by_job_id: null });
-    expect((await loadCustomerCoverage(pool, ticketId)).coveredCursors.has('messaging:known-second')).toBe(true);
   });
 
   it('rechecks handoff after reserving and reuses the delivery ID when a safe reservation is recovered', async () => {
@@ -380,6 +398,58 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     expect(results[0].jobId).toBe(results[1].jobId);
     expect(results[0].jobId).not.toBe(mention.job_id);
     expect((await loadCustomerCoverage(pool, ticketId)).pendingCursors).toEqual(new Set(['messaging:a', 'messaging:b']));
+  });
+
+  const digest = (label: string): InvestigationDigest => ({ version: 1, capturedAt: new Date().toISOString(), messages: ['messaging:a'],
+    checks: [{ id: label, question: 'q', source: 'dify-docs', kind: 'document', status: 'pending' }], observations: [] });
+  const checkpointLabel = async (ticketId: number) => (await loadInvestigationCheckpoint(pool, ticketId))?.checks[0]?.id;
+
+  it('stores investigation checkpoints only for the lease holder of a public job, newest first', async () => {
+    const ticketId = await createTicket();
+    const job = await addJob(ticketId, 'running');
+    const save = (sequence: number, label: string, overrides: Partial<{ workerId: string; attempt: number }> = {}) =>
+      saveInvestigationCheckpoint(pool, { job, workerId, attempt: 1, sequence, digest: digest(label), ...overrides });
+    expect(await checkpointLabel(ticketId)).toBeUndefined();
+    expect(await save(1, 'first')).toBe(true);
+    expect(await save(3, 'third')).toBe(true);
+    // A delayed write from an earlier turn of the same attempt is ignored.
+    expect(await save(2, 'second')).toBe(false);
+    expect(await save(4, 'stale-owner', { workerId: 'someone-else' })).toBe(false);
+    expect(await checkpointLabel(ticketId)).toBe('third');
+    // A reclaimed attempt supersedes every write of the earlier attempt.
+    await pool.query('UPDATE case_jobs SET attempts = 2 WHERE job_id = $1', [job.job_id]);
+    expect(await save(5, 'old-attempt')).toBe(false);
+    expect(await save(1, 'second-attempt', { attempt: 2 })).toBe(true);
+    expect(await checkpointLabel(ticketId)).toBe('second-attempt');
+    // A deferral can reuse the same attempt count with a new lease and turn counter.
+    await pool.query('UPDATE case_jobs SET lease_owner = $2 WHERE job_id = $1', [job.job_id, 'new-lease']);
+    expect(await save(1, 'resumed-lease', { workerId: 'new-lease', attempt: 2 })).toBe(true);
+    expect(await save(9, 'expired-lease', { attempt: 2 })).toBe(false);
+    const mention = await addJob(ticketId, 'running', true);
+    expect(await saveInvestigationCheckpoint(pool, { job: mention, workerId, attempt: 1, sequence: 9, digest: digest('mention') })).toBe(false);
+    expect(await checkpointLabel(ticketId)).toBe('resumed-lease');
+    // Another ticket sees nothing.
+    expect(await checkpointLabel(await createTicket())).toBeUndefined();
+  });
+
+  it('never restores a checkpoint across a generation, a takeover or a resume boundary', async () => {
+    const ticketId = await createTicket();
+    const job = await addJob(ticketId, 'running');
+    expect(await saveInvestigationCheckpoint(pool, { job, workerId, attempt: 1, sequence: 1, digest: digest('gen-1') })).toBe(true);
+    await pool.query('UPDATE ticket_states SET human_cancelled_at = NOW() WHERE ticket_id = $1', [ticketId]);
+    expect(await checkpointLabel(ticketId)).toBeUndefined();
+    expect(await saveInvestigationCheckpoint(pool, { job, workerId, attempt: 1, sequence: 2, digest: digest('during-takeover') })).toBe(false);
+    await pool.query('UPDATE ticket_states SET human_cancelled_at = NULL, human_resumed_at = NOW() WHERE ticket_id = $1', [ticketId]);
+    expect(await checkpointLabel(ticketId)).toBeUndefined();
+    await pool.query('UPDATE ticket_states SET human_resumed_at = NULL, generation = 2 WHERE ticket_id = $1', [ticketId]);
+    expect(await checkpointLabel(ticketId)).toBeUndefined();
+    // The generation-1 job can no longer write; a generation-2 job replaces the old row.
+    expect(await saveInvestigationCheckpoint(pool, { job, workerId, attempt: 1, sequence: 3, digest: digest('stale-generation') })).toBe(false);
+    const next = await addJob(ticketId, 'running');
+    await pool.query('UPDATE case_jobs SET generation = 2 WHERE job_id = $1', [next.job_id]);
+    expect(await saveInvestigationCheckpoint(pool, { job: next, workerId, attempt: 1, sequence: 1, digest: digest('gen-2') })).toBe(true);
+    expect(await checkpointLabel(ticketId)).toBe('gen-2');
+    expect((await pool.query('SELECT generation FROM investigation_checkpoints WHERE ticket_id = $1', [ticketId])).rows).toEqual([{ generation: '2' }]);
   });
 
   it('allows only one concurrent claim for a ticket with customer and operator jobs ready', async () => {

@@ -4,6 +4,10 @@ import { callOpenConnectorCustomMcpTool, parseOpenConnectorResult } from './open
 import { detectHumanHandoffIntent } from './intent.js';
 import { loadConversation } from './conversation.js';
 import { publicDeliveryIdsInBody } from './relay.js';
+import { zendeskTicketUrl } from './internal-draft-delivery.js';
+import { entryKeyFacts, KEY_FACTS_END, KEY_FACTS_HEADER } from './investigation-digest.js';
+
+const KEY_FACTS_BUDGET = 6_000;
 
 function identifier(value: unknown): string {
   if (typeof value === 'string') return value.trim();
@@ -100,6 +104,37 @@ export interface ReadCustomerMessage {
   occurredAt?: string;
 }
 
+/** An unreplied customer message with the content the model needs. */
+export interface UnrepliedCustomerMessage extends ReadCustomerMessage {
+  text: string;
+  attachments: AgentAttachment[];
+  requestsHuman: boolean;
+}
+
+/** Ticket fields that decide whether automation may still reply publicly. */
+export interface TicketState {
+  assigneeId: string | null;
+  status: string;
+}
+
+export type TicketEligibility = 'eligible' | 'assigned_to_human' | 'status_ineligible' | 'unknown';
+
+const AUTOMATED_STATUSES = new Set(['new', 'open']);
+
+/**
+ * Mirrors ingress admission: an individual assignee means a person owns the
+ * ticket, and only new/open tickets are answered. Automation accounts listed
+ * in CASEWORK_AUTOMATION_AUTHOR_IDS do not count as a person.
+ */
+export function ticketEligibility(state: TicketState | null | undefined, automationIds: ReadonlySet<string> = new Set()): TicketEligibility {
+  if (!state) return 'unknown';
+  const assignee = state.assigneeId?.trim();
+  if (assignee && assignee !== '0' && !['null', 'none'].includes(assignee.toLowerCase()) && !automationIds.has(assignee)) {
+    return 'assigned_to_human';
+  }
+  return AUTOMATED_STATUSES.has(state.status.trim().toLowerCase()) ? 'eligible' : 'status_ineligible';
+}
+
 interface CustomerMessage extends ReadCustomerMessage {
   formOnly: boolean;
   id: string;
@@ -155,12 +190,60 @@ interface TicketDetails {
   humanRequestOccurredAt?: string;
   humanRequestMessage?: string;
   isAlreadyAnswered: boolean;
+  /** Any public support or automated reply exists in the conversation. */
+  hasSupportReply: boolean;
   unrepliedCount: number;
   contactFormOnly: boolean;
   /** The substantive customer messages actually included in the model input. */
   readCustomerMessages: ReadCustomerMessage[];
+  unrepliedMessages: UnrepliedCustomerMessage[];
+  /** Null when the ticket metadata could not be read. */
+  ticketState: TicketState | null;
   visibleCustomerCursors: Set<string>;
   staffAnsweredCursors: string[];
+}
+
+function parseTicketState(ticket: any): TicketState | null {
+  if (typeof ticket?.status !== 'string' || !ticket.status.trim()) return null;
+  // A projection may omit the assignee field. Only an explicit null confirms
+  // that the ticket is unassigned; a missing field needs another read.
+  const assignee = ticket.assignee_id !== undefined ? ticket.assignee_id
+    : ticket.assignee === null ? null : ticket.assignee?.id;
+  if (assignee === null) return { assigneeId: null, status: ticket.status };
+  const id = identifier(assignee);
+  return id ? { assigneeId: id, status: ticket.status } : null;
+}
+
+/** Direct Zendesk read of the fields ingress admission uses; null when unavailable. */
+export async function readZendeskTicketState(options: {
+  baseUrl: string; email: string; apiToken: string; ticketId: number; signal?: AbortSignal; fetchImpl?: typeof fetch;
+}): Promise<TicketState | null> {
+  if (!options.baseUrl || !options.email.trim() || !options.apiToken.trim()) return null;
+  try {
+    const authorization = Buffer.from(`${options.email.trim()}/token:${options.apiToken.trim()}`).toString('base64');
+    const response = await (options.fetchImpl ?? fetch)(zendeskTicketUrl(options.baseUrl, options.ticketId), {
+      headers: { Authorization: `Basic ${authorization}` }, redirect: 'error',
+      signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) return null;
+    const ticket = ((await response.json()) as any)?.ticket;
+    return parseTicketState(ticket);
+  } catch {
+    return null;
+  }
+}
+
+export async function readTicketMetadata(ticketId: number, openConnector: McpServiceConfig, signal?: AbortSignal) {
+  return callOpenConnectorCustomMcpTool(
+    openConnector, 'zendesk', 'get_ticket', { ticket_id: ticketId, force_refresh: true }, signal,
+  ).then(rawTicket => {
+    const ticket = parseOpenConnectorResult(rawTicket)?.data?.ticket;
+    const ticketState = parseTicketState(ticket);
+    return { email: ticket?.requester?.email || ticket?.email || '', subject: ticket?.subject || '', ticketState };
+  }).catch((error: any) => {
+    console.warn('[Worker] Could not fetch ticket metadata:', error.message);
+    return { email: '', subject: '', ticketState: null };
+  });
 }
 
 export async function getTicketDetails(
@@ -170,15 +253,7 @@ export async function getTicketDetails(
   try {
     // Metadata is optional and independent of the conversation, so both reads
     // run together; a metadata failure never blocks the conversation.
-    const metadata = callOpenConnectorCustomMcpTool(
-      openConnector, 'zendesk', 'get_ticket', { ticket_id: ticketId }, signal,
-    ).then(rawTicket => {
-      const ticket = parseOpenConnectorResult(rawTicket)?.data?.ticket;
-      return { email: ticket?.requester?.email || ticket?.email || '', subject: ticket?.subject || '' };
-    }).catch((error: any) => {
-      console.warn('[Worker] Could not fetch ticket metadata:', error.message);
-      return { email: '', subject: '' };
-    });
+    const metadata = readTicketMetadata(ticketId, openConnector, signal);
     const [allEvents, ticketMetadata] = await Promise.all([
       loadConversation(ticketId, openConnector, signal),
       metadata,
@@ -193,6 +268,7 @@ export async function getTicketDetails(
     const noteIndex = resumeNoteIndex(allEvents, resume);
     const allAttachments: AgentAttachment[] = [];
     const history: string[] = [];
+    const historyEntries: Array<{ customer: boolean; header: string; body: string; attachments: AgentAttachment[] }> = [];
     const visibleCustomerCursors = new Set<string>();
     const customerMessages: CustomerMessage[] = [];
     let lastReplyIndex = 0;
@@ -248,10 +324,14 @@ export async function getTicketDetails(
           hasRequestedHuman ||= requestsHuman;
         }
       }
-      if (historyText || attachments.length) history.push(
-        `${isAgent ? 'Support' : 'Customer'} [${ev.created_at || 'time unknown'}]:\n${historyText.slice(0, 4000)}${historyText.length > 4000 ? '\n[Message truncated; fetch this event if needed.]' : ''}` +
-        attachments.map(a => `\n[Attachment: ${a.name} (${a.contentType || 'file'}), URL: ${a.url || 'N/A'}]`).join(''),
-      );
+      if (historyText || attachments.length) {
+        const header = `${isAgent ? 'Support' : 'Customer'} [${ev.created_at || 'time unknown'}]`;
+        historyEntries.push({ customer: !isAgent, header, body: historyText, attachments });
+        history.push(
+          `${header}:\n${historyText.slice(0, 4000)}${historyText.length > 4000 ? '\n[Message truncated; fetch this event if needed.]' : ''}` +
+          attachments.map(a => `\n[Attachment: ${a.name} (${a.contentType || 'file'}), URL: ${a.url || 'N/A'}]`).join(''),
+        );
+      }
     }
 
     // An older AI run may have posted after an admitted follow-up appeared.
@@ -267,10 +347,13 @@ export async function getTicketDetails(
     const latest = unreplied.at(-1);
     const contactFormOnly = unreplied.length > 0 && unreplied.every(message => message.formOnly);
 
-    const selected = history.length > 25
-      ? [...history.slice(0, 2), `[${history.length - 25} older public messages omitted; fetch older history if material.]`, ...history.slice(-23)]
-      : history;
+    const selectedIndices: Array<number | null> = history.length > 25
+      ? [0, 1, null, ...history.slice(-23).map((_, offset) => history.length - 23 + offset)]
+      : history.map((_, index) => index);
+    const selected = selectedIndices.map(index => index === null
+      ? `[${history.length - 25} older public messages omitted; fetch older history if material.]` : history[index]);
     const boundedHistory: string[] = [];
+    const shown = new Set<number>();
     let remaining = 36_000;
     for (let i = selected.length - 1; i >= 0; i--) {
       if (selected[i].length > remaining) {
@@ -278,8 +361,26 @@ export async function getTicketDetails(
         break;
       }
       boundedHistory.unshift(selected[i]);
+      const index = selectedIndices[i];
+      if (index !== null) shown.add(index);
       remaining -= selected[i].length;
     }
+    // Corrections, error codes, attempted steps and attachments in messages the
+    // bounded history drops (or truncates) stay visible with their provenance.
+    const keyFacts: string[] = [];
+    historyEntries.forEach((entry, index) => {
+      if (!entry.customer) return;
+      const facts = shown.has(index) && entry.body.length <= 4000 ? [] : entryKeyFacts(entry.header, entry.body);
+      if (!shown.has(index)) facts.push(...entry.attachments.map(a => `${entry.header}: [Attachment: ${a.name} (${a.contentType || 'file'}), URL: ${a.url || 'N/A'}]`));
+      keyFacts.push(...facts);
+    });
+    const keptFacts: string[] = [];
+    let factBudget = KEY_FACTS_BUDGET;
+    for (let i = keyFacts.length - 1; i >= 0 && keyFacts[i].length + 3 <= factBudget; i--) {
+      keptFacts.unshift(`- ${keyFacts[i]}`);
+      factBudget -= keyFacts[i].length + 3;
+    }
+    if (keptFacts.length) boundedHistory.unshift([KEY_FACTS_HEADER, ...keptFacts, KEY_FACTS_END].join('\n'));
 
     return {
       message: customerMessage || subject || `Ticket #${ticketId}`,
@@ -294,9 +395,13 @@ export async function getTicketDetails(
       humanRequestOccurredAt,
       humanRequestMessage: customerMessages.filter(message => message.requestsHuman).at(-1)?.text,
       isAlreadyAnswered: unreplied.length === 0 && foundAgentReply,
+      hasSupportReply: foundAgentReply,
       unrepliedCount: unreplied.length,
       contactFormOnly,
       readCustomerMessages: unreplied.map(({ cursors, occurredAt }) => ({ cursors, occurredAt })),
+      unrepliedMessages: unreplied.map(({ cursors, occurredAt, text, attachments, requestsHuman }) =>
+        ({ cursors, occurredAt, text, attachments, requestsHuman })),
+      ticketState: ticketMetadata.ticketState,
       visibleCustomerCursors,
       staffAnsweredCursors: customerMessages.slice(0, lastStaffReplyIndex)
         .flatMap(message => message.cursors).filter(cursor => coverage?.pendingCursors.has(cursor)),

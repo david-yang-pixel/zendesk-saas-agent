@@ -1,6 +1,10 @@
 import type pg from 'pg';
 import type { TicketContextOptions } from './ticket-context.js';
 
+export function automationAuthorIds(): Set<string> {
+  return new Set((process.env.CASEWORK_AUTOMATION_AUTHOR_IDS ?? '').split(',').map(id => id.trim()).filter(Boolean));
+}
+
 /** Use one snapshot for both the resume boundary and trusted automated reply identities. */
 export async function ticketContextSettings(db: Pick<pg.Pool, 'query'>, ticketId: number): Promise<TicketContextOptions> {
   const { rows } = await db.query<{
@@ -17,6 +21,6 @@ export async function ticketContextSettings(db: Pick<pg.Pool, 'query'>, ticketId
     handoffResume: state?.resumed_at ? { occurredAt: state.resumed_at, cursor: state.human_resume_cursor } : null,
     automatedReplyCursors: new Set(rows.flatMap(row => row.message_id ? [`zendesk:${row.message_id}`] : [])),
     confirmedDeliveryIds: new Set(rows.flatMap(row => row.delivery_id ? [row.delivery_id] : [])),
-    automationAuthorIds: new Set((process.env.CASEWORK_AUTOMATION_AUTHOR_IDS ?? '').split(',').map(id => id.trim()).filter(Boolean)),
+    automationAuthorIds: automationAuthorIds(),
   };
 }
