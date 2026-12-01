@@ -47,6 +47,8 @@ export class FakePiSession {
   /** Steering messages queued but not yet injected into the model context. */
   get queuedSteering(): readonly string[] { return this.steering; }
 
+  clearQueue() { this.steering = []; }
+
   async abort() {
     this.aborted = true;
     this.controller.abort();

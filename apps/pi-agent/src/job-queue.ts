@@ -32,19 +32,6 @@ const NO_UNRESOLVED_DELIVERY = `NOT EXISTS (
     AND (delivery.job_id = job.job_id OR NOT job.is_operator_mention)
 )`;
 
-/**
- * During a model cooldown only deterministic work may start: a new ticket whose
- * unanswered input is persisted as contact-form-only gets the fixed welcome
- * without a model request. Anything else waits for the endpoint.
- */
-const FORM_ONLY_CANDIDATE = `(job.status = 'queued' AND NOT job.is_operator_mention
-  AND EXISTS (SELECT 1 FROM events AS e WHERE e.ticket_id = job.ticket_id AND e.customer_seq IS NOT NULL
-    AND e.answered_by_job_id IS NULL AND NOT e.answered_by_staff)
-  AND NOT EXISTS (SELECT 1 FROM events AS e WHERE e.ticket_id = job.ticket_id AND e.customer_seq IS NOT NULL
-    AND e.answered_by_job_id IS NULL AND NOT e.answered_by_staff AND e.event_type <> 'customer.form_only')
-  AND NOT EXISTS (SELECT 1 FROM public_deliveries AS prior WHERE prior.ticket_id = job.ticket_id
-    AND prior.status IN ('pending', 'uncertain', 'sent')))`;
-
 export async function claimNextJob(
   pool: pg.Pool, workerId: string, claimDelay?: (client: pg.PoolClient) => Promise<Date | null>,
 ): Promise<any | null> {
@@ -62,8 +49,10 @@ export async function claimNextJob(
       )
     `, [MAX_ATTEMPTS]);
     await client.query('BEGIN');
-    const modelRetryAt = claimDelay ? await claimDelay(client) : null;
-    const eligible = modelRetryAt ? FORM_ONLY_CANDIDATE : 'TRUE';
+    if (claimDelay && await claimDelay(client)) {
+      await client.query('COMMIT');
+      return null;
+    }
 
     // The ticket row is also the ingress, requeue and delivery lock. A queued
     // successor cannot start while any job for this ticket is still active.
@@ -72,7 +61,7 @@ export async function claimNextJob(
              is_operator_mention, status AS prev_status, attempts
       FROM case_jobs AS job
       JOIN ticket_states AS state ON state.ticket_id = job.ticket_id AND state.generation = job.generation
-      WHERE ${NO_UNRESOLVED_DELIVERY} AND ${eligible} AND (
+      WHERE ${NO_UNRESOLVED_DELIVERY} AND (
         (status = 'running' AND lease_expires_at <= NOW() AND attempts < $1)
         OR (status = 'queued' AND available_at <= NOW() AND NOT EXISTS (
           SELECT 1 FROM case_jobs AS active
@@ -94,7 +83,7 @@ export async function claimNextJob(
       UPDATE case_jobs AS job
       SET status = 'running', lease_owner = $1, lease_expires_at = NOW() + interval '180 seconds',
           attempts = attempts + 1, updated_at = NOW()
-      WHERE job_id = $2 AND ${NO_UNRESOLVED_DELIVERY} AND ${eligible} AND (
+      WHERE job_id = $2 AND ${NO_UNRESOLVED_DELIVERY} AND (
         (status = 'running' AND lease_expires_at <= NOW() AND attempts < $3)
         OR (status = 'queued' AND available_at <= NOW() AND NOT EXISTS (
           SELECT 1 FROM case_jobs AS active
@@ -107,8 +96,6 @@ export async function claimNextJob(
     if (!claimed.rows[0]) return null;
     job.attempts = claimed.rows[0].attempts;
     job.lease_owner = workerId;
-    // A cooldown claim must not reach the model; see postponeUntilModelReady.
-    if (modelRetryAt) job.model_retry_at = modelRetryAt;
     if (job.prev_status === 'running') {
       console.warn(`[Worker] Reclaimed expired job ${job.job_id} for ticket #${job.ticket_id} (attempt ${job.attempts}/${MAX_ATTEMPTS}).`);
     }
@@ -188,33 +175,6 @@ async function lockTicket(client: pg.PoolClient, ticketId: number) {
     SELECT generation, human_cancelled_at FROM ticket_states WHERE ticket_id = $1 FOR UPDATE
   `, [ticketId]);
   return result.rows[0];
-}
-
-/**
- * Return a job claimed during a model cooldown that turned out to need the
- * model. It becomes claimable when the cooldown ends, so the cooldown claim
- * path cannot pick it up again in a loop. A queued successor absorbs it.
- */
-export async function postponeUntilModelReady(pool: pg.Pool, job: TicketJob, workerId: string, attempt: number,
-  retryAt: Date,
-): Promise<'requeued' | 'coalesced' | 'superseded'> {
-  return deliveryTransaction(pool, job.ticket_id, async (client, ticket) => {
-    if (!ticket) return 'superseded';
-    const successor = await client.query(`
-      UPDATE case_jobs SET available_at = GREATEST(available_at, $2::timestamptz), updated_at = NOW()
-      WHERE ticket_id = $1 AND status = 'queued' AND NOT is_operator_mention RETURNING job_id
-    `, [job.ticket_id, retryAt]);
-    const { rowCount } = await client.query(`
-      UPDATE case_jobs SET status = $5::text, available_at = GREATEST(NOW(), $4::timestamptz),
-          attempts = GREATEST(attempts - 1, 0), lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
-          finished_at = CASE WHEN $5::text = 'cancelled' THEN NOW() END,
-          dead_letter_reason = CASE WHEN $5::text = 'cancelled' THEN 'coalesced_into_model_quota_successor'
-            ELSE 'waiting_for_model_endpoint' END, updated_at = NOW()
-      WHERE job_id = $1 AND status = 'running' AND lease_owner = $2 AND attempts = $3
-    `, [job.job_id, workerId, attempt, retryAt, successor.rowCount ? 'cancelled' : 'queued']);
-    if (!rowCount) return 'superseded';
-    return successor.rowCount ? 'coalesced' : 'requeued';
-  });
 }
 
 /** Retry the same leased job while a known message has yet to appear in history. */
@@ -459,8 +419,6 @@ type DeliveryOptions = {
   startingSeq: bigint;
   /** The customer messages that were in the model context of this draft. */
   messages: ReadCustomerMessage[]; reply: string; signal?: AbortSignal;
-  /** The contact-form welcome: allowed only while the ticket has no other automated public reply. */
-  firstContactOnly?: boolean;
 };
 
 export type PublicDeliveryReceipt =
@@ -527,13 +485,6 @@ async function checkPublicDeliveryFence(client: pg.PoolClient, opts: DeliveryOpt
   `, [opts.job.ticket_id, String(opts.startingSeq), cursors]);
   if (events.rows[0].newer) return 'new_customer_message';
   if (events.rows[0].covered) return 'already_covered';
-  if (opts.firstContactOnly) {
-    const prior = await client.query(`
-      SELECT 1 FROM public_deliveries WHERE ticket_id = $1 AND job_id <> $2
-        AND status IN ('pending', 'uncertain', 'sent') LIMIT 1
-    `, [opts.job.ticket_id, opts.job.job_id]);
-    if (prior.rowCount) return 'already_covered';
-  }
   return null;
 }
 

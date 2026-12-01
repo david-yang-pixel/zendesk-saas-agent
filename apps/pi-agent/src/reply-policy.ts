@@ -121,13 +121,6 @@ export function customerFooter(language: ReplyLanguage): string {
   return `\n\n---\n${body}`;
 }
 
-/**
- * Sent verbatim, in every conversation language, once per new ticket whose
- * customer has only submitted the contact form after the admission window.
- * It carries no footer; Browser Relay is told not to append one.
- */
-export const CONTACT_FORM_WELCOME = 'Hi, welcome to Dify Support! What issue are you running into with Dify? A brief description is all we need to get started. If you\u2019re seeing an error, feel free to share a screenshot so we can take a look.';
-
 /** Only complete conversational turns bypass investigation; mixed requests do not. */
 export function conversationalReply(message: string): string | undefined {
   const text = message.trim();

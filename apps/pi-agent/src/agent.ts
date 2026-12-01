@@ -19,6 +19,7 @@ import {
   conversationalReply, customerFooter, detectCustomerLanguage, finalOutputFixPrompt, LANGUAGE_NAMES,
   replyReviewPrompt, validateReplyReview, writtenLanguage, type ReplyLanguage,
 } from './reply-policy.js';
+import { ModelTurnWatchdog } from './model-turn-watchdog.js';
 import { ModelFileInputs } from './model-files.js';
 import {
   formatCustomerUpdates, newUpdateBatchId, updateBatchIdsOf,
@@ -185,6 +186,7 @@ export function inferToolService(toolName: string, args?: unknown): string {
 export const DIFY_SUPPORT_SYSTEM_PROMPT = `
 You are the Dify SaaS support investigator for Zendesk tickets. Follow the dify-saas-support skill included below; read its references and other listed skills only when relevant.
 Investigate only through OpenConnector read operations. Never use Gmail or perform any external mutation. Target tools accurately: choose the exact relevant source without trial-and-error, formulate 2–3 precise technical keywords for docs, use bounded time windows for logs, and avoid write-only sources. The Worker alone decides delivery: customer messages may receive a public reply through Zendesk Browser Reply, while operator mentions receive an internal note with your answer to the operator and an English customer-reply draft. Internal analysis stays in the trace.
+Read the whole conversation, including what the customer typed in form fields. A request in the name field is still a request. Start with the known issue and identifiers. When there is no issue yet, greet the customer and invite them to describe it. In an ongoing case a greeting or a ping may be asking for progress: address the open issue and give only progress supported by this run. Incorporate corrections and new concerns into the current investigation. As soon as the core question can be answered, give that answer. If a missing detail blocks progress, ask one specific question and end the turn. For a greeting or focused clarification that needs only the supplied thread and makes no external claims, put CONVERSATION_ONLY on the first line of INTERNAL NOTE.
 Ground each customer-facing fact, policy, cause and suggested fix in applicable evidence read in this run. Use the ticket to establish Cloud scope before accessing SaaS production data. Lead with the direct answer and ask only for missing information that changes the next step. Write the customer reply in the language the Worker names. Offer verified steps or a focused diagnostic question, accounting for what the customer already tried. A greeting, thank-you or request to use a language needs no account investigation or human staffing-policy lookup. Never invent a conclusion or ask again for information already provided. Return === INTERNAL NOTE === for factual internal findings, === OPERATOR ANSWER === for an operator mention only, then === CUSTOMER REPLY === for a concise, customer-safe reply.
 `.trim();
 
@@ -424,7 +426,7 @@ export async function runPiSupportAgent(options: AgentRunOptions): Promise<Agent
   let customerLanguage: ReplyLanguage = publicReplyAllowed
     ? options.replyLanguage ?? detectCustomerLanguage(options.customerMessage, options.conversationContext)
     : 'en';
-  const acknowledgement = publicReplyAllowed
+  const acknowledgement = publicReplyAllowed && !options.conversationContext?.trim() && !options.restoredInvestigation && !options.attachments?.length
     ? conversationalReply(options.customerMessage) : undefined;
   const acknowledgementLanguage = acknowledgement ? writtenLanguage(acknowledgement) : undefined;
   const matchesSpanishLanguage = customerLanguage === 'es' || acknowledgementLanguage === 'es'
@@ -536,18 +538,21 @@ export async function runPiSupportAgent(options: AgentRunOptions): Promise<Agent
     tools: [...investigationTools.map(t => t.name), 'read', 'investigation_check'],
   });
 
-  // Wire up immediate abort hook
+  const watchdog = new ModelTurnWatchdog();
+  const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, watchdog.controller.signal]) : watchdog.controller.signal;
+  // Pending steers stay durable in the job queue. Clear the SDK queue so an aborted run cannot restart itself.
   const abortSession = async () => {
     console.warn(`[Agent] 🛑 Received abort signal for ticket #${options.ticketId}, aborting session immediately...`);
     try {
+      session.clearQueue();
       await session.abort();
     } catch (abortErr: any) {
       console.warn(`[Agent] Error during session.abort for ticket #${options.ticketId}:`, abortErr.message);
     }
   };
-  options.abortSignal?.addEventListener('abort', abortSession, { once: true });
+  signal.addEventListener('abort', abortSession, { once: true });
   try {
-    options.abortSignal?.throwIfAborted();
+    signal.throwIfAborted();
 
     const liveExecutedTools = new Map<string, { toolCallId: string; toolName: string; service: string; arguments: any; result: any; status: string }>();
     const completedRounds: AgentRoundTelemetry[] = [];
@@ -589,15 +594,18 @@ export async function runPiSupportAgent(options: AgentRunOptions): Promise<Agent
     };
 
     session.subscribe((event: any) => {
+      if (event.type === 'message_start' && event.message?.role === 'assistant') watchdog.progress();
       if (event.type === 'message_end') {
+        if (event.message?.role === 'assistant') watchdog.stop();
         markConsumed(event.message);
         if (event.message?.role === 'assistant') consumedAtLastAnswer = new Set(consumed);
       }
       if (event.type === 'turn_start') {
         turnStartedAt = Date.now();
+        if (!signal.aborted) watchdog.start();
       } else if (event.type === 'turn_end') {
         // A complete turn: every tool result of it is in. Aborted or failed turns are not checkpoints.
-        if (options.onCheckpoint && !options.abortSignal?.aborted &&
+        if (options.onCheckpoint && !signal.aborted &&
             event.message?.stopReason !== 'aborted' && event.message?.stopReason !== 'error') {
           try {
             const read = [...(options.initialCustomerCursors ?? []), ...consumedCursors(consumedAtLastAnswer)];
@@ -661,6 +669,7 @@ export async function runPiSupportAgent(options: AgentRunOptions): Promise<Agent
           });
         }
       } else if (event.type === 'message_update') {
+        watchdog.progress();
         const sub = event.assistantMessageEvent;
         if (sub?.type === 'text_delta') {
           process.stdout.write(sub.delta);
@@ -674,6 +683,7 @@ export async function runPiSupportAgent(options: AgentRunOptions): Promise<Agent
       }
     });
     options.customerUpdates?.attach(updates => {
+      if (signal.aborted) return;
       const id = newUpdateBatchId();
       batches.set(id, updates);
       if (!(session as any).isStreaming) {
@@ -717,8 +727,13 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
     const startedAt = new Date().toISOString();
 
     console.log(`[Agent] Sending prompt to session for ticket #${options.ticketId}...`);
+    const sendPrompt = async (message: string) => {
+      signal.throwIfAborted();
+      await session.prompt(message);
+      signal.throwIfAborted();
+    };
     try {
-      await session.prompt(withUpdates(prompt));
+      await sendPrompt(withUpdates(prompt));
     } catch (promptErr: any) {
       if (options.abortSignal?.aborted || (session as any).aborted || promptErr.name === 'AbortError' || promptErr.message?.includes('aborted')) {
         const abortErr = new Error(`Agent execution aborted for ticket #${options.ticketId}`);
@@ -731,13 +746,17 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
     // Planned sources remain visible even when they were never discovered.
     // Empty searches and unread candidates trigger bounded investigation, not
     // a delivery failure; the final answer must still explain any remaining gap.
-    await continueInvestigation(investigation, message => session.prompt(withUpdates(message)), {
-      signal: options.abortSignal,
-      hasTerminalError: () => Boolean(getTerminalAssistantError(session.messages)),
-      replyInstruction: publicReplyAllowed
-        ? `a concise customer-sendable reply in ${LANGUAGE_NAMES[customerLanguage]}`
-        : "=== OPERATOR ANSWER === answering the operator in their language, then === CUSTOMER REPLY === with a concise English customer-sendable draft",
-    });
+    const initialNote = extractDualTrackOutputs(extractAgentTrace(session.messages).finalAnswer).internalNote;
+    const conversationOnly = publicReplyAllowed && initialNote?.split('\n')[0].trim() === 'CONVERSATION_ONLY' && !investigation.snapshot().length;
+    if (!conversationOnly) {
+      await continueInvestigation(investigation, message => sendPrompt(withUpdates(message)), {
+        signal,
+        hasTerminalError: () => Boolean(getTerminalAssistantError(session.messages)),
+        replyInstruction: publicReplyAllowed
+          ? `a concise customer-sendable reply in ${LANGUAGE_NAMES[customerLanguage]}`
+          : "=== OPERATOR ANSWER === answering the operator in their language, then === CUSTOMER REPLY === with a concise English customer-sendable draft",
+      });
+    }
 
     // Review the actual draft rather than treating successful tool execution or
     // output formatting as proof that the customer's question was answered.
@@ -747,15 +766,15 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
     let checkOutcome: AgentRunResult['finalCheck'];
     let stopReason: string | undefined;
     let reviewedVersion = -1;
-    const runStopped = () => Boolean(options.abortSignal?.aborted || getTerminalAssistantError(session.messages));
+    const runStopped = () => Boolean(signal.aborted || getTerminalAssistantError(session.messages));
     try {
       for (let round = 0; !runStopped(); round++) {
         if (round > MAX_UPDATE_REVISIONS + 1) { checkOutcome = 'unsettled'; break; }
         if (reviewedVersion !== consumptionVersion) {
-          if (idleBatches.length) await session.prompt(withUpdates(CUSTOMER_UPDATE_REVISION_PROMPT));
+          if (idleBatches.length) await sendPrompt(withUpdates(CUSTOMER_UPDATE_REVISION_PROMPT));
           const versionAtReview = consumptionVersion;
           const businessRead = [...liveExecutedTools.values()].some(isBusinessRead);
-          await session.prompt(withUpdates(replyReviewPrompt(
+          await sendPrompt(withUpdates(replyReviewPrompt(
             `Successful business read: ${businessRead}. Reviewed evidence IDs: ${JSON.stringify([...investigation.reviewedEvidenceIds()])}.\n${investigation.summary()}\nRemaining gaps:\n${investigation.gaps().join('\n')}`,
             publicReplyAllowed,
             customerLanguage,
@@ -765,7 +784,7 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
           const reviewed = extractDualTrackOutputs(extractAgentTrace(session.messages).finalAnswer);
           const issues = finalOutputIssues(reviewed, publicReplyAllowed, customerLanguage);
           if (issues.length && !runStopped()) {
-            await session.prompt(finalOutputFixPrompt(issues));
+            await sendPrompt(finalOutputFixPrompt(issues));
           }
           reviewedVersion = versionAtReview;
           // An update steered in during the review produced an unreviewed answer.
@@ -776,12 +795,13 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
         if (decision.action === 'deliver') { checkOutcome = 'passed'; break; }
         if (decision.action === 'stop') { checkOutcome = 'stopped'; stopReason = decision.reason; break; }
         if (round >= MAX_UPDATE_REVISIONS) { checkOutcome = 'unsettled'; break; }
-        await session.prompt(withUpdates(CUSTOMER_UPDATE_REVISION_PROMPT));
+        await sendPrompt(withUpdates(CUSTOMER_UPDATE_REVISION_PROMPT));
         // The revision is a new draft; review it before the next check.
         reviewedVersion = -1;
       }
     } catch (error) { reviewError = error; }
 
+    watchdog.controller.signal.throwIfAborted();
     if (options.abortSignal?.aborted || (session as any).aborted) {
       const abortErr = new Error(`Agent execution aborted for ticket #${options.ticketId}`);
       abortErr.name = 'AbortError';
@@ -947,7 +967,7 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
     const reviewedInternalNote = validateReplyReview(internalNote, investigation.reviewedEvidenceIds());
     const discoveryOnly = getDiscoveryOnlySources(toolCallsList);
     const evidenceCoverage = investigation.summary();
-    const evidenceGaps = investigation.gaps();
+    const evidenceGaps = conversationOnly && !investigation.snapshot().length ? [] : investigation.gaps();
     const safeCustomerReply = customerReply.trim();
     validateCustomerDelivery(finalAnswer, safeCustomerReply, !publicReplyAllowed);
 
@@ -968,9 +988,13 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
       internalNote: `${reviewedInternalNote || 'Reply reviewed against the supplied conversation and tool results.'}${!hasBusinessEvidence ? '\nNo connected business read succeeded; account, product and recovery claims remain unverified.' : ''}${evidenceCoverage ? `\n\nEvidence coverage:\n${evidenceCoverage}` : ''}${evidenceGaps.length ? `\n\nRemaining investigation gaps after bounded follow-up:\n${evidenceGaps.join('\n')}` : ''}${discoveryOnly.length ? `\n\nDiscovery-only sources: ${discoveryOnly.join(', ')}. Their contents were not verified.` : ''}`,
       trace,
     };
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
   } finally {
+    watchdog.stop();
     options.customerUpdates?.detach();
-    options.abortSignal?.removeEventListener('abort', abortSession);
+    signal.removeEventListener('abort', abortSession);
     modelFiles.clear();
     session.dispose();
   }

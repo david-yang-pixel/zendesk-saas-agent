@@ -12,13 +12,14 @@ import {
   discoverOpenConnectorTools,
   startReadToolDirectoryRefresh,
 } from './openconnector.js';
+import { ModelTurnTimeout } from './model-turn-watchdog.js';
 import { runPiSupportAgent } from './agent.js';
 import { ModelConfig, parseModelConfig } from './model-config.js';
 import { sumRoundTokens } from './round-telemetry.js';
 import { findPublicDeliveryEvidence, sendBrowserRelay } from './relay.js';
 import { loadConversation } from './conversation.js';
 import { deliverInternalDraft, formatInternalDraft } from './internal-draft-delivery.js';
-import { CONTACT_FORM_WELCOME, detectCustomerLanguage } from './reply-policy.js';
+import { detectCustomerLanguage } from './reply-policy.js';
 import { sendFeishuAlert, HumanAlertTracker } from './alerts.js';
 import {
   getTicketDetails as readTicketDetails, readTicketMetadata, readZendeskTicketState, ticketEligibility, type TicketState, type ReadCustomerMessage,
@@ -29,7 +30,7 @@ import { automationAuthorIds, ticketContextSettings } from './ticket-context-set
 import {
   claimNextJob, claimPublicDeliveryCheck, completePreviouslySentPublicJob, confirmPublicDelivery,
   deferUnconfirmedConversation, deliverWithCustomerCoverage, finishPublicDeliveryCheck, loadCustomerCoverage,
-  loadInvestigationCheckpoint, markPublicDeliveryUncertain, postponeUntilModelReady, recordStaffCoverage,
+  loadInvestigationCheckpoint, markPublicDeliveryUncertain, recordStaffCoverage,
   requeueLatestConversation, requeuePendingCustomerMessages, saveInvestigationCheckpoint,
 } from './job-queue.js';
 import {
@@ -698,12 +699,13 @@ async function main() {
           if (!unseen) {
             // A human assignment can change independently of customer messages.
             // Read only the ticket metadata while the conversation is quiet.
-            const { ticketState } = await readTicketMetadata(job.ticket_id, openConnectorService, abortController.signal);
+            const { ticketState, updatedAt } = await readTicketMetadata(job.ticket_id, openConnectorService, abortController.signal);
             const eligibility = await resolveEligibility(job.ticket_id, ticketState, abortController.signal);
             if (eligibility === 'assigned_to_human' || eligibility === 'status_ineligible') {
               stopRun(eligibility === 'assigned_to_human' ? 'ticket_assigned_to_human' : 'ticket_status_ineligible', undefined, true);
+              return;
             }
-            return;
+            if (!updatedAt || updatedAt === latestDetails.ticketUpdatedAt) return;
           }
           await serially(async () => {
             if (abortController.signal.aborted) return;
@@ -712,6 +714,10 @@ async function main() {
             if (reason) {
               console.warn(`[Worker] In-flight abort for ticket #${job.ticket_id}: ${reason}`);
               stopRun(reason, details, true);
+              return;
+            }
+            if (details.staffAnsweredCursors.some(cursor => contextCursors.has(cursor) || steeredCursors.has(cursor))) {
+              stopRun('customer_message_already_answered', details, true);
               return;
             }
             steerNewMessages(details);
@@ -756,43 +762,9 @@ async function main() {
         if (reason === 'customer_message_already_answered') await keepSuccessor(reason);
       }
 
-      // A new ticket with only the contact form gets one fixed welcome instead
-      // of a model run, unless a substantive message arrives before the send.
-      let agentResult: any;
-      let appendFooter = true;
-      // Checkpoint writes need the running lease, so the last one lands before delivery.
+      let agentResult: Awaited<ReturnType<typeof runPiSupportAgent>>;
       let checkpointWrites: Promise<unknown> = Promise.resolve();
-      if (publicReplyAllowed && initialDetails.contactFormOnly && !initialDetails.hasSupportReply) {
-        const prior = await pool.query(`SELECT 1 FROM public_deliveries WHERE ticket_id = $1
-          AND status IN ('pending', 'uncertain', 'sent') LIMIT 1`, [job.ticket_id]);
-        const decision = prior.rowCount ? undefined : await finalCheck([]);
-        if (decision?.action === 'stop') {
-          await finishStopped(decision.reason, null);
-          return;
-        }
-        if (decision?.action === 'deliver') {
-          const now = new Date().toISOString();
-          appendFooter = false;
-          agentResult = {
-            reply: CONTACT_FORM_WELCOME, customerReply: CONTACT_FORM_WELCOME, finalCheck: 'passed', consumedUpdateCursors: [],
-            internalNote: 'Contact-form welcome; no model run and no product or account claims.',
-            trace: {
-              ticketId: job.ticket_id, customerMessage: initialDetails.message, startedAt: now, finishedAt: now, totalDurationMs: 0,
-              rounds: [], thinking: [], toolCalls: [], steps: [{ type: 'answer', text: CONTACT_FORM_WELCOME }], finalReply: CONTACT_FORM_WELCOME,
-            },
-          };
-          console.log(`[Worker] Sending the contact-form welcome for ticket #${job.ticket_id}`);
-        }
-      }
-
-      if (!agentResult && job.model_retry_at) {
-        // Claimed during a model cooldown for the deterministic welcome, but
-        // this ticket needs the model: wait for the endpoint, not another claim.
-        const outcome = await postponeUntilModelReady(pool, job, job.lease_owner, job.attempts, job.model_retry_at);
-        console.log(`[Worker] Ticket #${job.ticket_id} needs the model during its cooldown; ${outcome} until ${job.model_retry_at.toISOString()}.`);
-        return;
-      }
-      if (!agentResult) {
+      {
         const modelConfig = await getActiveModelConfig();
         const endpointKey = modelEndpointKey(modelConfig.baseUrl);
         const lease = { jobId: job.job_id, ticketId: job.ticket_id, leaseOwner: job.lease_owner };
@@ -914,6 +886,17 @@ async function main() {
               return;
             }
           }
+          if (agentErr instanceof ModelTurnTimeout && job.attempts === 1) {
+            // Reclaim the same job. Its successor may already occupy the queued slot.
+            // A fresh claim rechecks takeover, reloads messages and resumes the checkpoint.
+            clearInterval(leaseTimer);
+            await checkpointWrites;
+            await pool.query(`UPDATE case_jobs SET lease_expires_at = NOW(), updated_at = NOW(), dead_letter_reason = $4
+              WHERE job_id = $1 AND lease_owner = $2 AND attempts = $3 AND status = 'running'`,
+              [job.job_id, job.lease_owner, job.attempts, agentErr.message]);
+            console.warn(`[Worker] Retrying ticket #${job.ticket_id}: ${agentErr.message}`);
+            return;
+          }
           if (isModelQuotaError(agentErr)) {
             try {
               const pause = await postponeJobForModelQuota(pool, endpointKey, lease, preparation.observedWindowId);
@@ -1004,9 +987,8 @@ async function main() {
       const delivered = await deliverWithCustomerCoverage(pool, {
         job, workerId: job.lease_owner, attempt: job.attempts, startingSeq: plan.startingSeq,
         messages: plan.messages, reply: agentResult.reply, signal: abortController.signal,
-        firstContactOnly: !appendFooter,
       }, (deliveryId, reply) => sendBrowserRelay(BROWSER_RELAY_URL, BROWSER_RELAY_KEY, job.ticket_id, reply, {
-        deliveryId, signal: AbortSignal.timeout(90_000), ...(appendFooter ? {} : { appendFooter: false }),
+        deliveryId, signal: AbortSignal.timeout(90_000),
       }));
       if (delivered.outcome === 'uncertain') {
         if (delivered.jobStatus) await recordJobOutcome({

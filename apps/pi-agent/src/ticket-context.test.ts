@@ -128,7 +128,7 @@ it('handles a question after the contact fields and an attachment-only follow-up
 
 it('limits observed staff coverage to customers before the public staff reply', async () => {
   const customer = { type: 'end-user' };
-  const staff = { type: 'agent', id: 73, display_name: 'Support engineer' };
+  const staff = { type: 'agent', 'zen:support:user_id': 73, display_name: 'Support engineer' };
   vi.mocked(loadConversation).mockResolvedValue([
     { id: 'paid', author: customer, content: { text: 'Payment issue' } },
     { id: 'staff', author: staff, content: { text: 'The receipt has been corrected.' } },

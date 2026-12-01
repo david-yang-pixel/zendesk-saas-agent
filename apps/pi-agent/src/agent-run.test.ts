@@ -5,6 +5,7 @@ const mocked = vi.hoisted(() => ({
   messages: [] as any[], prompts: [] as string[], tools: [] as any[],
   subscriber: undefined as ((event: any) => void) | undefined,
   initial: undefined as (() => Promise<void>) | undefined,
+  initialText: undefined as string | undefined,
   recovery: undefined as (() => Promise<void>) | undefined,
   review: undefined as (() => Promise<void>) | undefined,
   reviewText: undefined as string | undefined,
@@ -41,7 +42,7 @@ vi.mock('@earendil-works/pi-coding-agent', () => ({
         }
         if (mocked.prompts.length === 1) await mocked.initial?.();
         if (mocked.prompts.length === 2) await mocked.recovery?.();
-        mocked.messages.push({ role: 'assistant', content: [{ type: 'text', text:
+        mocked.messages.push({ role: 'assistant', content: [{ type: 'text', text: mocked.initialText ??
           '=== INTERNAL NOTE ===\nEvidence checked.\n=== CUSTOMER REPLY ===\nHello, here is what we verified.' }] });
       },
       dispose: mocked.dispose,
@@ -86,6 +87,7 @@ const options = { ticketId: 3726, customerMessage: 'Check the education offer an
 beforeEach(() => {
   mocked.messages = []; mocked.prompts = []; mocked.tools = []; mocked.results.clear();
   mocked.subscriber = undefined; mocked.initial = undefined; mocked.recovery = undefined;
+  mocked.initialText = undefined;
   mocked.review = undefined; mocked.reviewText = undefined; mocked.fixText = undefined; mocked.dispose.mockClear();
   mocked.reviewDecision = { approved: true, claimMode: 'qualified', answersLatestQuestion: true, requestsOnlyMissingDetails: true, usesApplicableEvidence: true };
   mocked.reviewStopReason = undefined; mocked.splitReviewText = false;
@@ -175,6 +177,24 @@ describe('Pi Agent evidence continuation and delivery', () => {
     expect(result.reply).toContain('This reply was sent by Dify AI Agent');
     expect(result.reply).not.toContain('here is what we verified');
   });
+  it('takes a pure form from clarification directly to delivery review', async () => {
+    mocked.initialText = '=== INTERNAL NOTE ===\nCONVERSATION_ONLY\n=== CUSTOMER REPLY ===\nHow can we help?';
+    mocked.reviewText = '=== INTERNAL NOTE ===\nOnly contact details supplied.\n=== CUSTOMER REPLY ===\nWhat would you like help with?';
+    mocked.reviewDecision.claimMode = 'conversation';
+    const result = await runPiSupportAgent({ ...options, publicReplyAllowed: true, customerMessage: 'Name: Alex\nEmail: alex@example.test' });
+    expect(mocked.prompts).toHaveLength(2);
+    expect(mocked.prompts[1]).toMatch(/^Final reply quality review/);
+    expect(result.customerReply).toBe('What would you like help with?');
+  });
+
+  it('keeps an earlier question in context when a customer pings support', async () => {
+    mocked.reviewText = '=== INTERNAL NOTE ===\nNo new account evidence.\n=== CUSTOMER REPLY ===\nWhat do you see when you try to remove the card?';
+    const result = await runPiSupportAgent({ ...options, publicReplyAllowed: true, customerMessage: 'Hello!',
+      conversationContext: 'Customer [earlier]: Why can I not remove my credit card?' });
+    expect(mocked.prompts[0]).toContain('remove my credit card');
+    expect(result.customerReply).toContain('remove the card');
+  });
+
   it('answers a complete thank-you without initializing a model or investigating', async () => {
     const result = await runPiSupportAgent({ ...options, publicReplyAllowed: true,
       customerMessage: 'Perfect I should be able to work with that. Thank you' });

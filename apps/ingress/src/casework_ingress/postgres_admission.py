@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Literal, cast
 from uuid import uuid4
 
@@ -259,13 +259,7 @@ class PostgresAdmission:
                 is_operator_mention=is_mention,
                 config=self.frozen_config(revision.revision, runtime),
                 job_id=str(uuid4()),
-                # Operator mentions are explicit requests; the customer-message
-                # debounce is unnecessary and delays every internal-note run.
-                available_at=(
-                    event.received_at
-                    if decision.reason == "operator_mention"
-                    else event.received_at + timedelta(seconds=20)
-                ),
+                available_at=event.received_at,
             )
             if not queued.accepted:
                 return AdmissionResult(

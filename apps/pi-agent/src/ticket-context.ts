@@ -180,6 +180,7 @@ function resumeNoteIndex(events: any[], resume: HandoffResume | null | undefined
 interface TicketDetails {
   message: string;
   conversationContext: string;
+  ticketUpdatedAt?: string;
   email?: string;
   attachments: AgentAttachment[];
   lastEventId?: string;
@@ -239,10 +240,11 @@ export async function readTicketMetadata(ticketId: number, openConnector: McpSer
   ).then(rawTicket => {
     const ticket = parseOpenConnectorResult(rawTicket)?.data?.ticket;
     const ticketState = parseTicketState(ticket);
-    return { email: ticket?.requester?.email || ticket?.email || '', subject: ticket?.subject || '', ticketState };
+    return { email: ticket?.requester?.email || ticket?.email || '', subject: ticket?.subject || '',
+      updatedAt: typeof ticket?.updated_at === 'string' ? ticket.updated_at : undefined, ticketState };
   }).catch((error: any) => {
     console.warn('[Worker] Could not fetch ticket metadata:', error.message);
-    return { email: '', subject: '', ticketState: null };
+    return { email: '', subject: '', updatedAt: undefined, ticketState: null };
   });
 }
 
@@ -288,7 +290,7 @@ export async function getTicketDetails(
       if (isAgent && !form && (text || attachments.length)) {
         foundAgentReply = true;
         lastReplyIndex = customerMessages.length;
-        const authorId = identifier(ev.author?.id ?? ev.author?.user_id ?? ev.author_id);
+        const authorId = identifier(ev.author?.id ?? ev.author?.user_id ?? ev.author?.['zen:support:user_id'] ?? ev.author_id);
         const isAutomated = AI_AGENT_TYPES.test(authorType) ||
           options.automationAuthorIds?.has(authorId) ||
           publicDeliveryIdsInBody(historyText).some(id => options.confirmedDeliveryIds?.has(id)) ||
@@ -402,6 +404,7 @@ export async function getTicketDetails(
       unrepliedMessages: unreplied.map(({ cursors, occurredAt, text, attachments, requestsHuman }) =>
         ({ cursors, occurredAt, text, attachments, requestsHuman })),
       ticketState: ticketMetadata.ticketState,
+      ticketUpdatedAt: ticketMetadata.updatedAt,
       visibleCustomerCursors,
       staffAnsweredCursors: customerMessages.slice(0, lastStaffReplyIndex)
         .flatMap(message => message.cursors).filter(cursor => coverage?.pendingCursors.has(cursor)),

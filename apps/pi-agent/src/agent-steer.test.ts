@@ -10,6 +10,7 @@ vi.mock('./project-skills.js', () => ({
 }));
 
 import { MAX_UPDATE_REVISIONS, runPiSupportAgent } from './agent.js';
+import { ModelTurnWatchdog } from './model-turn-watchdog.js';
 import { CustomerUpdateChannel, type CustomerUpdate, type FinalCheckDecision } from './customer-updates.js';
 import { finalOutput } from '../test-support/fake-pi-session.js';
 
@@ -55,6 +56,37 @@ beforeEach(() => {
 });
 
 describe('customer updates steered into a live Pi session', () => {
+  it('caps a single turn even if the model keeps streaming', () => {
+    vi.useFakeTimers();
+    try {
+      const watchdog = new ModelTurnWatchdog();
+      watchdog.start();
+      for (let n = 0; n < 5; n++) {
+        vi.advanceTimersByTime(30_000);
+        watchdog.progress();
+      }
+      vi.advanceTimersByTime(30_000);
+      expect(watchdog.controller.signal.reason.message).toMatch(/total limit after 180000ms/);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('aborts an idle model turn and drops queued steers before the SDK can restart it', async () => {
+    vi.useFakeTimers();
+    try {
+      const updates = new CustomerUpdateChannel();
+      sdk.model = async ({ signal }) => {
+        updates.push([update('messaging:followup', 'Still there?')]);
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        return { text: 'interrupted' };
+      };
+      const rejected = expect(runPiSupportAgent({ ...baseOptions, customerUpdates: updates })).rejects.toThrow('idle limit');
+      await vi.advanceTimersByTimeAsync(60_000);
+      await rejected;
+      expect(sdk.sessions[0].queuedSteering).toEqual([]);
+      expect(sdk.sessions[0].prompts).toHaveLength(1);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('feeds a message that arrives during a tool call into the next model call without restarting the investigation', async () => {
     const channel = new CustomerUpdateChannel();
     const { model, toolRuns } = factModel({ duringTool: async () => {

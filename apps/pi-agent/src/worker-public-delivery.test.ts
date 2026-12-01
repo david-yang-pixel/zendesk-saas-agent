@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { expect, it, vi } from 'vitest';
 import { publicDeliveryIdsInBody } from './relay.js';
-import { CONTACT_FORM_WELCOME } from './reply-policy.js';
 
 const external = vi.hoisted(() => ({
   events: [] as Record<string, unknown>[],
@@ -136,10 +135,8 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
       expect(await row('public_deliveries', first)).toMatchObject({ status: 'pending', started_at: expect.any(Date) });
     });
     const firstPermit = await row('public_deliveries', first);
-    // A new contact-form-only ticket gets the fixed welcome without a model run or relay footer.
-    expect(external.runAgent).not.toHaveBeenCalled();
-    expect(outbound[0]).toMatchObject({ ticket_id: ticketId, append_footer: false });
-    expect(outbound[0].body.startsWith(CONTACT_FORM_WELCOME)).toBe(true);
+    expect(external.runAgent).toHaveBeenCalledWith(expect.objectContaining({ customerMessage: submittedForm }));
+    expect(outbound[0].body.startsWith('Answer to ' + submittedForm)).toBe(true);
     expect(publicDeliveryIdsInBody(outbound[0].body)).toEqual([firstPermit.delivery_id]);
     const followUp = await enqueue('messaging:follow-up', 2);
     await stopWorker();
@@ -169,7 +166,7 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
     expect(outbound[1]).not.toHaveProperty('append_footer');
     expect(external.directoryRefreshes).toEqual([{ name: 'openconnector-test' }, { name: 'openconnector-test' }]);
     expect(external.runAgent).toHaveBeenCalledWith(expect.objectContaining({ toolDirectory: 'DIRECTORY-SNAPSHOT' }));
-    expect(external.runAgent).toHaveBeenCalledTimes(1);
+    expect(external.runAgent).toHaveBeenCalledTimes(2);
     expect(external.runAgent).toHaveBeenLastCalledWith(expect.objectContaining({ customerMessage: 'Still broken.' }));
     expect(await row('run_records', first)).toMatchObject({ status: 'completed', outcome: { delivery: {
       status: 'sent', source: 'zendesk-conversation', message_id: 'verified-remote-message', delivery_id: firstPermit.delivery_id,
