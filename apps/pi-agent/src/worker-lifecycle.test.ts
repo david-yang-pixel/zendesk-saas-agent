@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
 import { formatInternalDraft } from './internal-draft-delivery.js';
 import { detectCustomerLanguage } from './reply-policy.js';
+import { ModelTurnTimeout } from './model-turn-watchdog.js';
 import { isModelQuotaError } from './endpoint-cooldown.js';
 import { loadCustomerCoverage, requeueLatestConversation } from './job-queue.js';
 import { CustomerUpdateChannel } from './customer-updates.js';
@@ -18,7 +19,7 @@ function workerJob(overrides: Record<string, unknown>) {
   } };
   const dependencies = {
     formatInternalDraft, detectCustomerLanguage, requeueLatestConversation, loadCustomerCoverage,
-    CustomerUpdateChannel, requeuePendingCustomerMessages: vi.fn(async () => null),
+    ModelTurnTimeout, CustomerUpdateChannel, requeuePendingCustomerMessages: vi.fn(async () => null),
     loadInvestigationCheckpoint: async () => null, saveInvestigationCheckpoint: async () => true,
     modelEndpointKey: () => 'test-endpoint', isModelQuotaError, oldestWaitingTicket: async () => undefined,
     prepareModelEndpoint: async () => ({ outcome: 'ready', observedWindowId: null }),

@@ -63,14 +63,10 @@ ingress (FastAPI) ── admission rules ──► PostgreSQL: events, case_jobs
   required. A standalone handoff command (`human`, `人工`, or `真人`) on the
   first nonempty line records a takeover in `ticket_states` and cancels active
   work. Subsequent lines stay with the request for the support engineer.
-- Admission deduplicates webhook events in PostgreSQL. Contact-only forms wait
-  through the normal 20-second customer debounce. On a new ticket (no support
-  reply and no earlier automated public reply) whose unanswered input is still
-  only the contact form, the worker sends one fixed English welcome, verbatim
-  in every conversation language, with no footer and `append_footer: false`;
-  it uses no model request and runs even during a model cooldown. A form with
-  a question or attachment, a supplement visible before the send, or a later
-  form goes through the standard support prompt. There is one queued customer job per
+- Admission deduplicates webhook events in PostgreSQL and makes accepted messages
+  immediately available to the worker. Pi reads the customer's submitted form
+  fields along with the public conversation. It investigates an identifiable
+  request or invites the customer to describe the issue. There is one queued customer job per
   ticket. Operator mentions retain their own instructions and queue entries.
   A paused runtime rejects new work with `agent_paused`.
 
@@ -107,13 +103,15 @@ Per job:
    `system_settings.model_config`, saved on the Admin 模型配置 page. There is
    no built-in default: if any of them is missing the job fails with an alert
    instead of running a different model.
-   A model HTTP 402 pauses claims for the active endpoint for five minutes,
-   except contact-form welcome candidates; one that turns out to need the model
-   is parked until the window ends. The
+   A model HTTP 402 pauses claims for the active endpoint for five minutes. The
    worker retains pending work and issues one alert per cooldown window. Each
    resumed job reloads its conversation and checks for a human response.
    Alerts include consecutive quota windows and the age of the oldest queued
    unanswered ticket. A successful model request resets its window count.
+   Each model turn has a 60-second stream idle limit and a 180-second total
+   limit. Tool execution is timed separately. On the first attempt a timeout
+   releases the lease for immediate retry with fresh history and the last
+   completed checkpoint. A repeated timeout uses the job failure alert.
 4. **Investigation**: the agent loop (`@earendil-works/pi-coding-agent`) uses
    only tools discovered live from OpenConnector whose operation type is
    `read`. Gmail and every mutation are excluded. The `dify-saas-support`

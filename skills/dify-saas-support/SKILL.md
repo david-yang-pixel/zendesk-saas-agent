@@ -15,7 +15,7 @@ description: Investigate Dify Cloud Zendesk tickets using current read-only evid
 
 ## Evidence workflow
 
-First identify whether the latest message asks a substantive question. A greeting, thank-you or request to speak a language needs an appropriate conversational reply; do not investigate account records or human staffing policy for it. For substantive investigations, select sources from the connected read-only directory the Worker supplies in the system prompt. It comes from live discovery, so do not call `list_connections` or page `list_read_tools` to rebuild it. Only when that directory is missing, call `list_connections` once without a service filter (omit `service`; do not use `*`) and select from the returned list. If discovery fails, availability is unverified. Do not execute every connection just to build an overview.
+Interpret the latest message in the context of the whole thread. Invite a new customer who only greeted support to describe their issue. A greeting in an ongoing investigation can be a request for an update. A standalone greeting, thank-you or language request needs a conversational reply; do not investigate account records or human staffing policy for it. For substantive investigations, select sources from the connected read-only directory the Worker supplies in the system prompt. It comes from live discovery, so do not call `list_connections` or page `list_read_tools` to rebuild it. Only when that directory is missing, call `list_connections` once without a service filter (omit `service`; do not use `*`) and select from the returned list. If discovery fails, availability is unverified. Do not execute every connection just to build an overview.
 
 | Known type and connection | What it is useful for |
 | --- | --- |

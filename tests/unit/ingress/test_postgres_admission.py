@@ -144,9 +144,7 @@ async def test_postgres_admission_atomically_enqueues_and_deduplicates(
     assert jobs[0].event_id == "evt-1"
     assert jobs[0].expected_event_id == "messaging:customer-1"
     # SQLite drops timezone information; production PostgreSQL retains it.
-    assert jobs[0].available_at.replace(tzinfo=UTC) == (
-        datetime(2026, 9, 1, tzinfo=UTC) + timedelta(seconds=20)
-    )
+    assert jobs[0].available_at.replace(tzinfo=UTC) == datetime(2026, 9, 1, tzinfo=UTC)
 
 
 @pytest.mark.asyncio
@@ -305,7 +303,7 @@ async def test_contact_form_queues_once_and_coalesces_with_questions_and_attachm
     async with sessions.transaction() as session:
         job = (await session.execute(select(CaseJobRow))).scalar_one()
         assert job.expected_event_id == "messaging:form-id"
-        assert job.available_at.replace(tzinfo=UTC) == NOW + timedelta(seconds=20)
+        assert job.available_at.replace(tzinfo=UTC) == NOW
     assert (await admission.admit(_event(event_id="full-text", message=f"{form}\nWhy was I charged?"))).action == "enqueue"
     attachment = _event(event_id="attachment", message="", snapshot_cursor="messaging:attachment-id")
     assert (await admission.admit(replace(attachment, raw_payload={

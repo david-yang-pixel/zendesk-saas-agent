@@ -41,9 +41,7 @@ vi.mock('./openconnector.js', () => ({
 }));
 
 import { finalOutput } from '../test-support/fake-pi-session.js';
-import { CONTACT_FORM_WELCOME } from './reply-policy.js';
 import { modelEndpointKey } from './endpoint-cooldown.js';
-import { publicDeliveryIdsInBody } from './relay.js';
 
 const testDatabase = process.env.TEST_DATABASE_URL?.replace(/^postgresql\+\w+:\/\//, 'postgresql://');
 const TICKET = 7001;
@@ -274,6 +272,20 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
     expect(await answeredBy()).toEqual({ 'messaging:a': null });
   }, 40_000);
 
+  it('stops for a public staff answer even when there is no further customer webhook', async () => {
+    zendesk.events.push(customer('a', 'Can I remove my card?'));
+    const first = (await admit('a'))!;
+    scriptedModel({ tool: async signal => {
+      Object.assign(zendesk.ticket, { updated_at: at() });
+      zendesk.events.push({ id: 'staff', created_at: at(), author: { type: 'agent', 'zen:support:user_id': 42 },
+        content: { text: 'I can help with the payment method.' } });
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    } });
+    await startWorker();
+    await waitFor(async () => expect(await job(first)).toMatchObject({ status: 'cancelled', dead_letter_reason: 'customer_message_already_answered' }));
+    expect(outbound).toHaveLength(0);
+  }, 25_000);
+
   it.each(['takeover', 'assignee'])('stops for a changed %s without another message or waiting for the tool', async event => {
     zendesk.events.push(customer('a', 'My workflow keeps failing. FACT-A'));
     const first = (await admit('a'))!;
@@ -503,34 +515,39 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
     }, 60_000);
   });
 
-  describe('contact-form welcome', () => {
+  describe('first-contact investigation', () => {
     const form = (id: string, fields: string) => ({ ...customer(id, ''), content: { type: 'formResponse', fields: [], text_fallback: fields } });
 
-    it('sends the fixed English welcome without a model, relay footer or model quota, whatever the conversation language', async () => {
-      await db.query(`INSERT INTO model_endpoint_cooldowns (endpoint_key, window_id, retry_at) VALUES ($1, $2, NOW() + interval '5 minutes')`,
-        [modelEndpointKey('https://model.example/v1'), randomUUID()]);
-      zendesk.events.push(form('f1', 'Name: 王小明\nEmail: wang@example.test\nWorkspace ID: 测试空间'));
+    it('investigates an issue submitted in the name field on its first run', async () => {
+      zendesk.events.push(form('f1', 'Name: Why can I not remove my card? FACT-CARD\nEmail: alex@example.test\nWorkspace ID: ws-test'));
       const first = (await admit('f1', { eventType: 'customer.form_only' }))!;
-      sdk.model = async () => { throw new Error('The model must not be called'); };
+      scriptedModel();
       await startWorker();
-      await waitFor(async () => expect((await job(first)).status).toBe('completed'), 15_000);
-      expect(sdk.sessions).toHaveLength(0);
+      await waitFor(async () => expect((await job(first)).status).toBe('completed'));
+      expect(sdk.sessions).toHaveLength(1);
+      expect(sdk.sessions[0].prompts[0]).toContain('Workspace ID: ws-test');
       expect(outbound).toHaveLength(1);
-      expect(outbound[0]).toMatchObject({ ticket_id: TICKET, append_footer: false });
-      const delivery = (await db.query('SELECT delivery_id, reply_body FROM public_deliveries WHERE job_id = $1', [first])).rows[0];
-      expect(delivery.reply_body).toBe(CONTACT_FORM_WELCOME);
-      expect(outbound[0].body.replace(/[⁣​‌]/g, '')).toBe(CONTACT_FORM_WELCOME);
-      expect(publicDeliveryIdsInBody(outbound[0].body)).toEqual([delivery.delivery_id]);
-      expect(outbound[0].body).not.toMatch(/human|support hours|服务时间|人工/i);
-      expect(CONTACT_FORM_WELCOME).toContain('you’re');
+      expect(outbound[0].body).toContain('FACT-CARD');
+    }, 30_000);
 
-      // At most once per ticket: a second form-only submission waits for the model like any other input.
-      zendesk.events.push(form('f2', 'Name: 王小明\nEmail: wang@example.test'));
-      const second = (await admit('f2', { eventType: 'customer.form_only' }))!;
-      await new Promise(resolve => setTimeout(resolve, 3_500));
-      expect(await job(second)).toMatchObject({ status: 'queued', attempts: 0 });
+    it('reclaims a timed-out investigation with fresh customer input and sends once', async () => {
+      zendesk.events.push(customer('a', 'I cannot remove my card. FACT-CARD'));
+      const first = (await admit('a'))!;
+      const next = scriptedModel();
+      const recovered = sdk.model;
+      sdk.model = async turn => {
+        sdk.model = recovered;
+        zendesk.events.push(customer('b', 'Also worried about FACT-SECURITY'));
+        await admit('b');
+        const { ModelTurnTimeout } = await import('./model-turn-watchdog.js');
+        throw new ModelTurnTimeout('idle model stream');
+      };
+      await startWorker();
+      await waitFor(async () => expect(await job(first)).toMatchObject({ status: 'completed', attempts: 2 }));
+      expect(next.toolRuns).toBe(1);
       expect(outbound).toHaveLength(1);
-    }, 40_000);
+      expect(outbound[0].body).toContain('FACT-CARD and FACT-SECURITY');
+    }, 30_000);
 
     it('answers a form with a substantive question normally and keeps the footer', async () => {
       zendesk.events.push(form('f1', 'Name: Alex\nEmail: alex@example.test'));
@@ -543,29 +560,23 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
       expect(sdk.sessions).toHaveLength(1);
       expect(outbound).toHaveLength(1);
       expect(outbound[0].body).toContain('FACT-Q');
-      expect(outbound[0].body).not.toContain(CONTACT_FORM_WELCOME);
       expect(outbound[0]).not.toHaveProperty('append_footer');
     }, 40_000);
 
-    it('during a cooldown, parks a form-only candidate whose history already shows a question until the endpoint is ready', async () => {
-      const retryAt = await db.query(`INSERT INTO model_endpoint_cooldowns (endpoint_key, window_id, retry_at)
-        VALUES ($1, $2, NOW() + interval '5 minutes') RETURNING retry_at`, [modelEndpointKey('https://model.example/v1'), randomUUID()]);
-      zendesk.events.push(form('f1', 'Name: Alex\nEmail: alex@example.test'));
-      // The question is visible in Zendesk before its webhook reached ingress.
-      zendesk.events.push(customer('q', 'How do I reset my API key? FACT-Q'));
+    it('keeps the first form queued during model cooldown, then processes it once', async () => {
+      await db.query(`INSERT INTO model_endpoint_cooldowns (endpoint_key, window_id, retry_at)
+        VALUES ($1, $2, NOW() + interval '5 minutes')`, [modelEndpointKey('https://model.example/v1'), randomUUID()]);
+      zendesk.events.push(form('f1', 'Name: Can I remove my card? FACT-CARD\nEmail: alex@example.test'));
       const first = (await admit('f1', { eventType: 'customer.form_only' }))!;
-      sdk.model = async () => { throw new Error('The model must not be called during the cooldown'); };
+      scriptedModel();
       await startWorker();
-      await waitFor(async () => expect(await job(first)).toMatchObject({ status: 'queued', dead_letter_reason: 'waiting_for_model_endpoint' }), 15_000);
-      const parked = await job(first);
-      expect(parked.available_at.getTime()).toBeGreaterThanOrEqual(retryAt.rows[0].retry_at.getTime() - 1);
-      const reads = zendesk.conversationReads;
-      await new Promise(resolve => setTimeout(resolve, 3_500));
-      // No claim loop while it waits.
-      expect(zendesk.conversationReads).toBe(reads);
-      expect((await job(first)).attempts).toBe(parked.attempts);
-      expect(sdk.sessions).toHaveLength(0);
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      expect(await job(first)).toMatchObject({ status: 'queued', attempts: 0 });
       expect(outbound).toHaveLength(0);
+      await db.query('UPDATE model_endpoint_cooldowns SET retry_at = NOW()');
+      await waitFor(async () => expect((await job(first)).status).toBe('completed'));
+      expect(outbound).toHaveLength(1);
+      expect(outbound[0].body).toContain('FACT-CARD');
     }, 40_000);
   });
 });
