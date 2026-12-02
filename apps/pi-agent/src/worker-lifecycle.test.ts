@@ -7,6 +7,7 @@ import { ModelTurnTimeout } from './model-turn-watchdog.js';
 import { isModelQuotaError } from './endpoint-cooldown.js';
 import { loadCustomerCoverage, requeueLatestConversation } from './job-queue.js';
 import { CustomerUpdateChannel } from './customer-updates.js';
+import { sumRoundTokens } from './round-telemetry.js';
 
 // Exercise the actual worker closure without importing its process startup,
 // production DB connection, mention polling, or delivery services.
@@ -19,7 +20,7 @@ function workerJob(overrides: Record<string, unknown>) {
   } };
   const dependencies = {
     formatInternalDraft, detectCustomerLanguage, requeueLatestConversation, loadCustomerCoverage,
-    ModelTurnTimeout, CustomerUpdateChannel, requeuePendingCustomerMessages: vi.fn(async () => null),
+    ModelTurnTimeout, CustomerUpdateChannel, sumRoundTokens, requeuePendingCustomerMessages: vi.fn(async () => null),
     loadInvestigationCheckpoint: async () => null, saveInvestigationCheckpoint: async () => true,
     modelEndpointKey: () => 'test-endpoint', isModelQuotaError, oldestWaitingTicket: async () => undefined,
     prepareModelEndpoint: async () => ({ outcome: 'ready', observedWindowId: null }),
@@ -445,4 +446,246 @@ it('postpones a model 402 once and checks staff coverage before retrying the sam
   expect(recordStaffCoverage).toHaveBeenCalledWith(pool, 5608, ['messaging:m1']);
   expect(markJobCancelled).toHaveBeenCalledOnce();
   expect(markJobFailed).not.toHaveBeenCalled();
+});
+
+it('preserves full trace, toolCalls, steps and active_question across onRoundTelemetry and mid-run abort', async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const recordJobOutcome = vi.fn();
+    const markJobCancelled = vi.fn();
+    let humanCancelled = false;
+    const round1 = {
+      round: 1, model: 'gpt-6.2-sol', inputTokens: 150, outputTokens: 40,
+      cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null,
+      durationMs: 300, stopReason: 'toolUse', toolCallCount: 1,
+      toolCalls: [{ toolCallId: 'c1', toolName: 'dify-db.query', status: 'succeeded', durationMs: 80 }],
+    };
+    const abortedRound2 = {
+      round: 2, model: 'gpt-6.2-sol', inputTokens: 50, outputTokens: 0,
+      cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null,
+      durationMs: 20, stopReason: 'aborted', toolCallCount: 0, toolCalls: [],
+    };
+    const runPiSupportAgent = vi.fn(async (opts: any) => {
+      opts.onRoundTelemetry([round1]);
+      humanCancelled = true;
+      await new Promise<void>(resolve => opts.abortSignal.addEventListener('abort', () => resolve(), { once: true }));
+      opts.onTrace({
+        ticketId: 5868,
+        requesterEmail: 'alice@example.test',
+        customerMessage: 'My workflow stopped working',
+        model: 'gpt-6.2-sol',
+        startedAt: '2026-12-02T07:25:00.000Z',
+        finishedAt: '2026-12-02T07:25:02.000Z',
+        totalDurationMs: 2000,
+        rounds: [round1],
+        tokens: { input: 150, output: 40 },
+        thinking: [],
+        toolCalls: [{ toolCallId: 'c1', toolName: 'execute_action', service: 'dify-db', arguments: { sql: 'select 1' }, result: { rows: [1] }, status: 'succeeded' }],
+        steps: [{ type: 'tool_call', toolCallId: 'c1', toolName: 'execute_action', service: 'dify-db', arguments: { sql: 'select 1' }, result: { rows: [1] } }],
+        finalReply: '',
+      });
+      // A late aborted turn_end telemetry event must not clobber extracted steps/toolCalls or metadata.
+      opts.onRoundTelemetry([round1, abortedRound2]);
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    });
+    const process = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled: vi.fn(async () => humanCancelled),
+      getTicketDetails: vi.fn(async () => ({
+        isAlreadyAnswered: false, hasRequestedHuman: false, message: 'My workflow stopped working',
+        email: 'alice@example.test', lastEventId: 'evt-1',
+        readCustomerMessages: [{ cursors: ['messaging:m1'] }], visibleCustomerCursors: new Set(['messaging:m1']),
+      })),
+      getActiveModelConfig: async () => ({ model: 'gpt-6.2-sol', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [], runPiSupportAgent,
+      recordJobOutcome, markJobCancelled, markJobFailed: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    });
+
+    const running = process({ job_id: 'job-5868', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    await vi.advanceTimersByTimeAsync(1000);
+    await running;
+
+    expect(markJobCancelled).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'job-5868' }), 'human_takeover');
+    expect(recordJobOutcome).toHaveBeenCalledOnce();
+    const recorded = recordJobOutcome.mock.calls[0]![0];
+    expect(recorded.status).toBe('cancelled');
+    expect(recorded.trace).toMatchObject({
+      ticketId: 5868,
+      customerMessage: 'My workflow stopped working',
+      requesterEmail: 'alice@example.test',
+      model: 'gpt-6.2-sol',
+      tokens: { input: 200, output: 40 },
+    });
+    expect(recorded.trace.toolCalls).toHaveLength(1);
+    expect(recorded.trace.steps).toHaveLength(1);
+    expect(recorded.trace.rounds).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    warn.mockRestore();
+    log.mockRestore();
+  }
+});
+
+it('retains active_question metadata when a run fails after onRoundTelemetry without onTrace', async () => {
+  vi.useFakeTimers();
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const recordJobOutcome = vi.fn();
+    const markJobFailed = vi.fn();
+    const round1 = {
+      round: 1, model: 'gpt-6.2-sol', inputTokens: 80, outputTokens: 15,
+      cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null,
+      durationMs: 100, stopReason: 'toolUse', toolCallCount: 0, toolCalls: [],
+    };
+    const process = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled: async () => false,
+      getTicketDetails: async () => ({
+        isAlreadyAnswered: false, hasRequestedHuman: false, message: 'Billing mismatch',
+        email: 'bob@example.test', readCustomerMessages: [{ cursors: ['messaging:m1'] }],
+        visibleCustomerCursors: new Set(['messaging:m1']),
+      }),
+      getActiveModelConfig: async () => ({ model: 'gpt-6.2-sol', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [],
+      runPiSupportAgent: async (opts: any) => {
+        opts.onRoundTelemetry([round1]);
+        throw new Error('upstream 500');
+      },
+      recordJobOutcome, markJobFailed, markJobCancelled: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    });
+
+    await process({ job_id: 'job-fail', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    expect(markJobFailed).toHaveBeenCalledOnce();
+    expect(recordJobOutcome).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'failed',
+      trace: expect.objectContaining({
+        ticketId: 5868,
+        customerMessage: 'Billing mismatch',
+        requesterEmail: 'bob@example.test',
+        model: 'gpt-6.2-sol',
+        rounds: [round1],
+        tokens: { input: 80, output: 15 },
+      }),
+    }));
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    error.mockRestore();
+    log.mockRestore();
+  }
+});
+
+it('ignores empty investigation checkpoints on restore and skips persisting empty checkpoints', async () => {
+  vi.useFakeTimers();
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const saveInvestigationCheckpoint = vi.fn(async () => true);
+    const runPiSupportAgent = vi.fn(async (opts: any) => {
+      opts.onCheckpoint?.({
+        version: 1, capturedAt: '2026-12-02T07:20:00.000Z', messages: ['messaging:m1'], checks: [], observations: [],
+      });
+      return { reply: 'ok', finalCheck: 'passed', trace: { toolCalls: [], rounds: [], totalDurationMs: 1 } };
+    });
+    const process = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled: async () => false,
+      loadInvestigationCheckpoint: async () => ({
+        version: 1, capturedAt: '2026-12-02T07:10:00.000Z', messages: ['messaging:old'], checks: [], observations: [],
+      }),
+      saveInvestigationCheckpoint,
+      getTicketDetails: vi.fn(async () => ({
+        isAlreadyAnswered: false, hasRequestedHuman: false, message: 'Hello again',
+        email: 'alice@example.test', readCustomerMessages: [{ cursors: ['messaging:m1'] }],
+        unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'Hello again', attachments: [] }],
+        visibleCustomerCursors: new Set(['messaging:m1']),
+      })),
+      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [], runPiSupportAgent,
+      deliverWithCustomerCoverage: vi.fn(async () => ({ outcome: 'delivered', deliveryId: 'd1', delivery: {}, jobStatus: 'completed' })),
+      sendBrowserRelay: vi.fn(), BROWSER_RELAY_URL: 'test', BROWSER_RELAY_KEY: 'test',
+      recordJobOutcome: vi.fn(), markJobCancelled: vi.fn(), markJobFailed: vi.fn(),
+      sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    });
+
+    await process({ job_id: 'job-empty-cp', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    expect(runPiSupportAgent).toHaveBeenCalledOnce();
+    expect(runPiSupportAgent.mock.calls[0]![0]).not.toHaveProperty('restoredInvestigation');
+    expect(JSON.stringify(log.mock.calls)).not.toContain('Restored investigation');
+    expect(saveInvestigationCheckpoint).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    log.mockRestore();
+  }
+});
+
+it('detects local human takeover every 1s without adding Zendesk metadata load or blocking on slow remote reads', async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    let humanCancelled = false;
+    const isTicketHumanCancelled = vi.fn(async () => humanCancelled);
+    let resolveSlowMetadata: ((value: { ticketState: null; updatedAt: string }) => void) | undefined;
+    const readTicketMetadata = vi.fn(
+      (_ticketId: number, _service: unknown, signal?: AbortSignal) => new Promise<{ ticketState: null; updatedAt: string }>(resolve => {
+        resolveSlowMetadata = resolve;
+        signal?.addEventListener('abort', () => resolve({ ticketState: null, updatedAt: 't1' }), { once: true });
+      }),
+    );
+    const resolveEligibility = vi.fn(async () => 'eligible');
+    const recordJobOutcome = vi.fn();
+    const markJobCancelled = vi.fn();
+    const abortController = new AbortController();
+    const runPiSupportAgent = vi.fn(async (opts: any) => {
+      await new Promise<void>(resolve => opts.abortSignal.addEventListener('abort', () => resolve(), { once: true }));
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    });
+    const process = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled, readTicketMetadata, resolveEligibility,
+      getTicketDetails: vi.fn(async () => ({
+        isAlreadyAnswered: false, hasRequestedHuman: false, message: 'Please check my logs',
+        email: 'alice@example.test', ticketUpdatedAt: 't1',
+        readCustomerMessages: [{ cursors: ['messaging:m1'] }], visibleCustomerCursors: new Set(['messaging:m1']),
+      })),
+      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [], runPiSupportAgent,
+      recordJobOutcome, markJobCancelled, markJobFailed: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    });
+
+    const running = process({ job_id: 'job-fast-takeover', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, abortController);
+
+    // 4 ticks (4s): fast DB check runs 4 times (plus 1 pre-run check), Zendesk metadata not called yet.
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(isTicketHumanCancelled).toHaveBeenCalledTimes(5);
+    expect(readTicketMetadata).not.toHaveBeenCalled();
+    expect(abortController.signal.aborted).toBe(false);
+
+    // 5th tick (5s): remote Zendesk metadata check starts once and hangs in-flight.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(isTicketHumanCancelled).toHaveBeenCalledTimes(6);
+    expect(readTicketMetadata).toHaveBeenCalledTimes(1);
+    expect(abortController.signal.aborted).toBe(false);
+
+    // Customer sends `human` while remote Zendesk call is still pending; next 1s tick aborts immediately.
+    humanCancelled = true;
+    await vi.advanceTimersByTimeAsync(1000);
+    await running;
+
+    expect(abortController.signal.aborted).toBe(true);
+    expect(readTicketMetadata).toHaveBeenCalledTimes(1);
+    expect(markJobCancelled).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'job-fast-takeover' }), 'human_takeover');
+    expect(recordJobOutcome).toHaveBeenCalledWith(expect.objectContaining({ status: 'cancelled', errorReason: 'human_takeover' }));
+    expect(vi.getTimerCount()).toBe(0);
+    expect(resolveSlowMetadata).toBeDefined();
+  } finally {
+    warn.mockRestore();
+    log.mockRestore();
+  }
 });

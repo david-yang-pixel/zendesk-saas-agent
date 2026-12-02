@@ -1,6 +1,6 @@
 # Billing, Education, Credits, and Quota
 
-Read when the customer asks about discounts, entitlements, quota, payments, credit balances or refreshes.
+Read when the customer asks about discounts, entitlements, quota, payments, invoices, credit balances or refreshes.
 
 ## Dify for Education
 
@@ -26,6 +26,12 @@ payment/invoice -> billing event -> subscription/plan state -> allowance or quot
 - Correlate payment or subscription transitions, refresh/webhook timing, credit grants and consumption, and the affected run/API error with absolute timestamps. Search `dify-signoz` narrowly by workspace, app/run/request, exact error, and UTC window if runtime rejection matters.
 - If Stripe, cache/runtime quota, reservation, or an owner-only billing hop is unavailable through authorized reads, name that hop in the internal note. Do not replace it with a guessed explanation or a neighboring tenant's history.
 - For a reported fix, require a matching post-change customer-path success before saying “resolved.” A DB update, successful webhook, or HTTP 200 alone is insufficient.
+
+## Invoices, receipts, and billing-address corrections
+
+- Check the [Cloud subscription page](https://docs.dify.ai/en/cloud/use-dify/workspace/subscription-management) via `dify-docs` for current self-service billing-portal steps (such as updating billing details/address for future invoices or downloading invoices/receipts).
+- Confirm the matching workspace and subscription/Stripe billing status narrowly in `dify-db` (`prod`: `accounts` → `tenant_account_joins` → `tenants`; `billing`: `tenant_subscription_settings`, `tenant_stripe_status`). Do not spend extra rounds scanning unrelated credit/usage or runtime tables when the request is only about an invoice or billing address.
+- If the customer asks to edit or reissue a **finalized/paid invoice** and official docs do not provide a self-service correction path, share any verified self-service steps for future invoices and state clearly that modifying or reissuing a finalized invoice requires human billing support (request only genuinely missing details, without promising the outcome).
 
 ## Reply gate
 

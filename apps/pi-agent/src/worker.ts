@@ -681,18 +681,34 @@ async function main() {
         return { action: 'deliver' };
       });
 
-      // In-flight monitor: steer readable additions, stop at once for a handoff.
+      // In-flight monitor: check local human takeover every 1s without blocking on
+      // remote Zendesk reads, and check customer coverage / ticket metadata every 5s.
+      let takeoverCheckBusy = false;
       let monitorBusy = false;
-      monitorTimer = setInterval(async () => {
-        if (isMentionJob || abortController.signal.aborted || monitorBusy) return;
-        monitorBusy = true;
+      let monitorTicks = 0;
+      const runTakeoverCheck = async (): Promise<boolean> => {
+        if (isMentionJob || abortController.signal.aborted || takeoverCheckBusy) return false;
+        takeoverCheckBusy = true;
         try {
           if (await isTicketHumanCancelled(job.ticket_id)) {
             console.warn(`[Worker] In-flight abort: human takeover for ticket #${job.ticket_id}`);
             stopRun('human_takeover', undefined, true);
-            return;
+            return true;
           }
+          return false;
+        } catch (e: any) {
+          if (!abortController.signal.aborted) console.warn(`[Worker] Error checking human takeover for job ${job.job_id}:`, e.message);
+          return false;
+        } finally {
+          takeoverCheckBusy = false;
+        }
+      };
+      const runRemoteMonitor = async () => {
+        if (isMentionJob || abortController.signal.aborted || monitorBusy) return;
+        monitorBusy = true;
+        try {
           const latestCoverage = await loadCustomerCoverage(pool, job.ticket_id);
+          if (abortController.signal.aborted) return;
           const unseen = latestCoverage.pending.some(({ seq, cursor }) => cursor
             ? !contextCursors.has(cursor) && !steeredCursors.has(cursor)
             : seq > lastReadSeq);
@@ -728,7 +744,20 @@ async function main() {
         } finally {
           monitorBusy = false;
         }
-      }, 5000);
+      };
+      if (!isMentionJob) {
+        monitorTimer = setInterval(() => {
+          if (abortController.signal.aborted) return;
+          monitorTicks++;
+          const shouldRunRemote = monitorTicks % 5 === 0;
+          const takeoverPromise = runTakeoverCheck();
+          if (shouldRunRemote) {
+            void takeoverPromise.then(aborted => {
+              if (!aborted) return runRemoteMonitor();
+            });
+          }
+        }, 1000);
+      }
 
       async function keepSuccessor(reason: string) {
         await requeuePendingCustomerMessages(pool, job, reason)
@@ -774,11 +803,14 @@ async function main() {
         const toolDirectory = await describeReadToolDirectory(openConnectorService);
         // Public jobs continue the latest complete investigation of this ticket
         // generation (a crashed attempt or an earlier job). Mentions never share it.
-        const restoredInvestigation = publicReplyAllowed
+        const loadedCheckpoint = publicReplyAllowed
           ? await loadInvestigationCheckpoint(pool, job.ticket_id).catch(error => {
             console.warn(`[Worker] Could not load the investigation checkpoint for ticket #${job.ticket_id}:`, error.message);
             return null;
           })
+          : null;
+        const restoredInvestigation = loadedCheckpoint && (loadedCheckpoint.checks.length > 0 || loadedCheckpoint.observations.length > 0)
+          ? loadedCheckpoint
           : null;
         const restoredSamePlan = Boolean(restoredInvestigation) && readCursors.size > 0 &&
           [...readCursors].every(cursor => restoredInvestigation!.messages.includes(cursor));
@@ -787,11 +819,19 @@ async function main() {
         }
         let checkpointSequence = 0;
         const onCheckpoint = publicReplyAllowed ? (digest: InvestigationDigest) => {
+          if (digest.checks.length === 0 && digest.observations.length === 0) return;
           const sequence = ++checkpointSequence;
           checkpointWrites = checkpointWrites.then(() => saveInvestigationCheckpoint(pool, {
             job, workerId: job.lease_owner, attempt: job.attempts, sequence, digest,
           })).catch(error => console.warn(`[Worker] Could not store the investigation checkpoint for ticket #${job.ticket_id}:`, error.message));
         } : undefined;
+        const traceContext = {
+          ticketId: job.ticket_id,
+          customerMessage: effectiveCustomerMessage,
+          requesterEmail: initialDetails.email,
+          model: modelConfig.model,
+        };
+        activeTrace = { ...traceContext };
 
         try {
           agentResult = await runPiSupportAgent({
@@ -818,15 +858,26 @@ async function main() {
             ...(restoredInvestigation ? { restoredInvestigation, restoredSamePlan } : {}),
             onCheckpoint,
             onRoundTelemetry: (rounds) => {
-              // Keep metrics if the run aborts or fails before a final trace exists.
+              // Keep metrics if the run aborts or fails before a final trace exists,
+              // without wiping extracted steps/toolCalls or question metadata.
+              const roundList = [...rounds];
               activeTrace = {
-                model: modelConfig.model,
-                rounds: [...rounds],
-                tokens: sumRoundTokens([...rounds]),
+                ...traceContext,
+                ...(activeTrace ?? {}),
+                model: activeTrace?.model || modelConfig.model,
+                rounds: roundList,
+                tokens: sumRoundTokens(roundList),
               };
             },
             onTrace: (trace) => {
-              activeTrace = trace;
+              activeTrace = {
+                ...traceContext,
+                ...trace,
+                ticketId: trace.ticketId ?? traceContext.ticketId,
+                customerMessage: trace.customerMessage ?? traceContext.customerMessage,
+                requesterEmail: trace.requesterEmail ?? traceContext.requesterEmail,
+                model: trace.model ?? traceContext.model,
+              };
             },
           });
           activeTrace = agentResult.trace;

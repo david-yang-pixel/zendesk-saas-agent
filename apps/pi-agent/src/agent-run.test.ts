@@ -373,4 +373,135 @@ describe('Pi Agent evidence continuation and delivery', () => {
     // Final cleanup releases the run's binary sidecar even after an extension failure.
     expect(mocked.fileHook?.({ payload: { input: [] } })).toEqual({ input: [] });
   });
+
+  it('emits a partial trace with tool calls and metadata before disposing when aborted mid-run', async () => {
+    const controller = new AbortController();
+    let disposedAtTraceTime: boolean | undefined;
+    const captured: AgentTracePayload[] = [];
+    mocked.initial = async () => {
+      mocked.subscriber?.({ type: 'turn_start' });
+      const assistantMessage = {
+        role: 'assistant',
+        model: 'test-model',
+        stopReason: 'toolUse',
+        usage: { input: 120, output: 45 },
+        content: [
+          { type: 'thinking', thinking: 'Checking account policy first.' },
+          { type: 'toolCall', id: 'policy-read', name: 'execute_action', arguments: { connectionName: 'default', actionId: 'feishu.get_document_content', input: {} } },
+        ],
+      };
+      mocked.messages.push(assistantMessage);
+      await read('policy-read', 'feishu', 'get_document_content');
+      mocked.messages.push({ role: 'toolResult', toolCallId: 'policy-read', content: [{ type: 'text', text: '{"ok":true,"data":{"content":"Current dated policy body."}}' }] });
+      mocked.subscriber?.({ type: 'turn_end', message: assistantMessage });
+    };
+    mocked.recovery = async () => {
+      controller.abort();
+    };
+    await expect(runPiSupportAgent({
+      ...options,
+      requesterEmail: 'customer@example.test',
+      abortSignal: controller.signal,
+      onTrace: trace => {
+        disposedAtTraceTime = mocked.dispose.mock.calls.length > 0;
+        captured.push(trace);
+      },
+    })).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(captured).toHaveLength(1);
+    expect(disposedAtTraceTime).toBe(false);
+    expect(mocked.dispose).toHaveBeenCalledOnce();
+    expect(captured[0]).toMatchObject({
+      ticketId: 3726,
+      requesterEmail: 'customer@example.test',
+      customerMessage: options.customerMessage,
+      model: 'test-model',
+      finalReply: '',
+      thinking: ['Checking account policy first.'],
+      tokens: { input: 120, output: 45 },
+    });
+    expect(captured[0].rounds).toHaveLength(1);
+    expect(captured[0].toolCalls).toHaveLength(1);
+    expect(captured[0].toolCalls[0]).toMatchObject({
+      toolCallId: 'policy-read',
+      toolName: 'execute_action',
+      arguments: { connectionName: 'default', actionId: 'feishu.get_document_content', input: {} },
+      status: 'succeeded',
+    });
+    expect(captured[0].steps).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'thinking', thinking: 'Checking account policy first.' }),
+      expect.objectContaining({ type: 'tool_call', toolCallId: 'policy-read', status: 'succeeded' }),
+    ]));
+  });
+
+  it('emits partial trace once on mid-run error and preserves the original error even if onTrace throws', async () => {
+    const captured: AgentTracePayload[] = [];
+    mocked.initial = async () => {
+      await read('doc-read', 'feishu', 'get_document_content');
+    };
+    mocked.recovery = async () => {
+      throw new Error('upstream provider 503');
+    };
+    await expect(runPiSupportAgent({
+      ...options,
+      requesterEmail: 'customer@example.test',
+      onTrace: trace => {
+        captured.push(trace);
+        throw new Error('trace sink crashed');
+      },
+    })).rejects.toThrow('upstream provider 503');
+
+    expect(captured).toHaveLength(1);
+    expect(captured[0].toolCalls).toHaveLength(1);
+    expect(captured[0].toolCalls[0]).toMatchObject({ toolCallId: 'doc-read', status: 'succeeded' });
+    expect(mocked.dispose).toHaveBeenCalledOnce();
+  });
+
+  it('does not save an empty checkpoint on turn_end and ignores empty restored checkpoints', async () => {
+    const checkpoints: any[] = [];
+    mocked.initialText = '=== INTERNAL NOTE ===\nCONVERSATION_ONLY\n=== CUSTOMER REPLY ===\nHow can we help?';
+    mocked.reviewText = '=== INTERNAL NOTE ===\nOnly contact details supplied.\n=== CUSTOMER REPLY ===\nWhat would you like help with?';
+    mocked.reviewDecision.claimMode = 'conversation';
+    mocked.initial = async () => {
+      mocked.subscriber?.({ type: 'turn_start' });
+      mocked.subscriber?.({ type: 'turn_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: mocked.initialText }] } });
+    };
+    await runPiSupportAgent({
+      ...options,
+      publicReplyAllowed: true,
+      customerMessage: 'Name: Alex\nEmail: alex@example.test',
+      onCheckpoint: digest => { checkpoints.push(digest); },
+    });
+    expect(checkpoints).toEqual([]);
+
+    // Non-empty investigation turns still emit checkpoints.
+    mocked.prompts = [];
+    mocked.messages = [];
+    mocked.initialText = undefined;
+    mocked.reviewText = undefined;
+    mocked.reviewDecision.claimMode = 'qualified';
+    mocked.initial = async () => {
+      mocked.subscriber?.({ type: 'turn_start' });
+      await update('plan', [check('policy', 'feishu')]);
+      mocked.subscriber?.({ type: 'turn_end', message: { role: 'assistant', stopReason: 'toolUse', content: [] } });
+    };
+    await runPiSupportAgent({
+      ...options,
+      publicReplyAllowed: true,
+      onCheckpoint: digest => { checkpoints.push(digest); },
+    });
+    expect(checkpoints).toHaveLength(1);
+    expect(checkpoints[0].checks).toHaveLength(1);
+
+    // An empty restored checkpoint does not block the greeting shortcut.
+    mocked.prompts = [];
+    const greeting = await runPiSupportAgent({
+      ...options,
+      publicReplyAllowed: true,
+      customerMessage: 'Hello!',
+      restoredInvestigation: { version: 1, capturedAt: '2026-12-02T00:00:00.000Z', messages: ['messaging:1'], checks: [], observations: [] },
+    });
+    expect(greeting.customerReply).toContain('Hello');
+    expect(mocked.prompts).toEqual([]);
+  });
 });

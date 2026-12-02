@@ -227,4 +227,76 @@ describe('customer updates steered into a live Pi session', () => {
     expect(result.customerReply).toContain('FACT-BILLING');
     expect(checks).toEqual([[], ['messaging:real-question']]);
   });
+
+  it('emits full partial trace with tool calls and steps when aborted mid-session', async () => {
+    const controller = new AbortController();
+    let turn = 0;
+    sdk.model = async ({ signal }) => {
+      turn++;
+      if (turn === 1) {
+        return {
+          tool: {
+            id: 'call-1',
+            name: 'execute_action',
+            args: { actionId: 'dify.read_logs', input: { workspace: 'ws-5868' } },
+            run: async () => ({ ok: true, data: { entries: ['timeout'] } }),
+          },
+        };
+      }
+      await new Promise<void>(resolve => {
+        if (signal.aborted) { resolve(); return; }
+        signal.addEventListener('abort', () => resolve(), { once: true });
+        controller.abort();
+      });
+      return { text: '' };
+    };
+    const traces: any[] = [];
+    const telemetryAfterTrace: any[] = [];
+    await expect(runPiSupportAgent({
+      ...baseOptions,
+      ticketId: 5868,
+      requesterEmail: 'user@example.test',
+      abortSignal: controller.signal,
+      onRoundTelemetry: rounds => {
+        if (traces.length > 0) telemetryAfterTrace.push(rounds);
+      },
+      onTrace: trace => { traces.push(trace); },
+    })).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(traces).toHaveLength(1);
+    expect(telemetryAfterTrace).toEqual([]);
+    expect(traces[0]).toMatchObject({
+      ticketId: 5868,
+      requesterEmail: 'user@example.test',
+      customerMessage: baseOptions.customerMessage,
+      model: 'test-model',
+      finalReply: '',
+    });
+    expect(traces[0].toolCalls).toHaveLength(1);
+    expect(traces[0].toolCalls[0]).toMatchObject({
+      toolCallId: 'call-1',
+      toolName: 'execute_action',
+      arguments: { actionId: 'dify.read_logs', input: { workspace: 'ws-5868' } },
+      status: 'succeeded',
+    });
+    expect(traces[0].steps.some((step: any) => step.type === 'tool_call' && step.toolCallId === 'call-1' && step.result)).toBe(true);
+    expect(traces[0].rounds.length).toBeGreaterThanOrEqual(1);
+    expect(sdk.sessions[0].disposed).toBe(true);
+  });
+
+  it('does not emit empty investigation checkpoints on CONVERSATION_ONLY turns', async () => {
+    sdk.model = async ({ lastUser }) => {
+      if (lastUser.startsWith('Final reply quality review')) {
+        return { text: finalOutput('Hi there, how can we help with your workspace?') };
+      }
+      return { text: '=== INTERNAL NOTE ===\nCONVERSATION_ONLY\n=== CUSTOMER REPLY ===\nHi there, how can we help?' };
+    };
+    const checkpoints: unknown[] = [];
+    await runPiSupportAgent({
+      ...baseOptions,
+      customerMessage: 'Name: Alex\nEmail: alex@example.test',
+      onCheckpoint: digest => { checkpoints.push(digest); },
+    });
+    expect(checkpoints).toEqual([]);
+  });
 });

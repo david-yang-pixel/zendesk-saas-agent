@@ -8,7 +8,7 @@ On `feishu / dify`, search `SaaS知识库` with `feishu.search_documents`. Selec
 
 Discover capabilities with scoped `list_read_tools` and queries such as `wiki`, `document`, or `message`. The directory is alphabetically paginated: the first 50 entries are not the complete Feishu capability list. `query` filters all permitted entries before pagination. Use live `get_action_guide` for exact parameters. `feishu.search_documents` searches documents and Wiki resources; it does not search chats. Use `get_document_content`/`fetch_document` or other discovered read tools to open relevant bodies.
 
-Search short distinctive terms such as `教育优惠` or the relevant feature, error or issue ID. Read the current education terms on the official Cloud page. Use formal Feishu knowledge when public terms leave a material policy gap.
+Search short distinctive terms such as `教育优惠` or the relevant feature, error or issue ID. Avoid overly generic single-word internal queries like `发票` or `报销` on `feishu / dify`—they match unrelated company-wide HR/finance reimbursement templates instead of customer support docs. Prefer navigating `SaaS知识库` or pairing the topic with SaaS/Dify Cloud terms (for example `SaaS 发票`, `Dify Cloud billing`, or `Stripe invoice`). Read the current education terms on the official Cloud page. Use formal Feishu knowledge when public terms leave a material policy gap.
 
 A zero result for `教育版 积分 刷新` proves only that this query returned no match. Shorten or change the term, check the canonical knowledge-base entry, and use a relevant alternative search surface before declaring a gap. Do not scan every document or every page of a broad query; refine around the ticket's actual question.
 

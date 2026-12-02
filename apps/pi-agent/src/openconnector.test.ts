@@ -459,6 +459,170 @@ describe('OpenConnector hard read-only boundary', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
+  it('warms customMcpToolCache on explicit custom_mcp.list_tools while still rejecting write/confirmation tools and honoring TTL', async () => {
+    vi.useFakeTimers();
+    try {
+      let listToolsCalls = 0;
+      let callToolCalls = 0;
+      const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+        const { name, arguments: args } = JSON.parse(String(init.body)).params;
+        if (name === 'execute_action' && args.actionId === 'custom_mcp.list_tools') {
+          listToolsCalls++;
+          return mcpResponse({
+            ok: true,
+            data: {
+              tools: [
+                { name: 'official_docs_search', operationType: 'read', confirmationRequired: false },
+                { name: 'edit_doc', operationType: 'write', confirmationRequired: true },
+                { name: 'sensitive_read', operationType: 'read', confirmationRequired: true },
+              ],
+            },
+          });
+        }
+        if (name === 'execute_action' && args.actionId === 'custom_mcp.call_tool') {
+          callToolCalls++;
+          return mcpResponse({ ok: true, data: { results: [] } });
+        }
+        throw new Error(`Unexpected request: ${name} ${JSON.stringify(args)}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
+
+      const listed = await callOpenConnectorTool(config, 'execute_action', {
+        actionId: 'custom_mcp.list_tools',
+        connectionName: 'dify-docs',
+        input: {},
+      });
+      expect(listed.structuredContent.data.tools.map((t: any) => t.name)).toEqual(['official_docs_search']);
+      expect(listToolsCalls).toBe(1);
+
+      // Immediate read call reuses the warmed cache without repeating custom_mcp.list_tools.
+      await callOpenConnectorTool(config, 'execute_action', {
+        actionId: 'custom_mcp.call_tool',
+        connectionName: 'dify-docs',
+        input: { toolName: 'official_docs_search', arguments: { query: 'invoice' } },
+      });
+      expect(listToolsCalls).toBe(1);
+      expect(callToolCalls).toBe(1);
+
+      // Non-read and confirmation-required descriptors from raw list_tools stay blocked.
+      await expect(callOpenConnectorTool(config, 'execute_action', {
+        actionId: 'custom_mcp.call_tool',
+        connectionName: 'dify-docs',
+        input: { toolName: 'edit_doc', arguments: {} },
+      })).rejects.toThrow(/only read tools are allowed/);
+      await expect(callOpenConnectorTool(config, 'execute_action', {
+        actionId: 'custom_mcp.call_tool',
+        connectionName: 'dify-docs',
+        input: { toolName: 'sensitive_read', arguments: {} },
+      })).rejects.toThrow(/only read tools are allowed/);
+      expect(listToolsCalls).toBe(1);
+      expect(callToolCalls).toBe(1);
+
+      // After the 60s TTL expires, call_tool re-fetches live descriptors.
+      vi.advanceTimersByTime(60_001);
+      await callOpenConnectorTool(config, 'execute_action', {
+        actionId: 'custom_mcp.call_tool',
+        connectionName: 'dify-docs',
+        input: { toolName: 'official_docs_search', arguments: { query: 'invoice' } },
+      });
+      expect(listToolsCalls).toBe(2);
+      expect(callToolCalls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('never caches error or malformed custom_mcp.list_tools payloads in customMcpToolCache', async () => {
+    let listToolsCalls = 0;
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const { name, arguments: args } = JSON.parse(String(init.body)).params;
+      if (name === 'execute_action' && args.actionId === 'custom_mcp.list_tools') {
+        listToolsCalls++;
+        if (listToolsCalls === 1) {
+          return mcpResponse({ ok: false, error: { message: 'temporary failure' } });
+        }
+        if (listToolsCalls === 2) {
+          return mcpResponse({ ok: true, data: { tools: 'not-an-array' } });
+        }
+        return mcpResponse({
+          ok: true,
+          data: { tools: [{ name: 'official_docs_search', operationType: 'read', confirmationRequired: false }] },
+        });
+      }
+      if (name === 'execute_action' && args.actionId === 'custom_mcp.call_tool') {
+        return mcpResponse({ ok: true, data: { results: [] } });
+      }
+      throw new Error(`Unexpected request: ${name} ${JSON.stringify(args)}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
+
+    await callOpenConnectorTool(config, 'execute_action', {
+      actionId: 'custom_mcp.list_tools', connectionName: 'dify-docs', input: {},
+    });
+    await callOpenConnectorTool(config, 'execute_action', {
+      actionId: 'custom_mcp.list_tools', connectionName: 'dify-docs', input: {},
+    });
+    expect(listToolsCalls).toBe(2);
+
+    // Neither failed nor malformed payload cached anything, so call_tool fetches live.
+    await callOpenConnectorTool(config, 'execute_action', {
+      actionId: 'custom_mcp.call_tool',
+      connectionName: 'dify-docs',
+      input: { toolName: 'official_docs_search', arguments: { query: 'billing' } },
+    });
+    expect(listToolsCalls).toBe(3);
+  });
+
+  it('warms customMcpToolCache during refreshReadToolDirectory so immediate custom_mcp.call_tool skips redundant list_tools', async () => {
+    let listToolsCalls = 0;
+    let callToolCalls = 0;
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const { name, arguments: args } = JSON.parse(String(init.body)).params;
+      if (name === 'list_apps') return mcpResponse({ ok: true, data: [{ service: 'custom_mcp' }], nextCursor: null });
+      if (name === 'list_connections') return mcpResponse({ ok: true, data: [{ connectionName: 'dify-docs', available: true }], nextCursor: null });
+      if (name === 'execute_action' && args.actionId === 'custom_mcp.list_tools') {
+        listToolsCalls++;
+        return mcpResponse({
+          ok: true,
+          data: {
+            tools: [
+              { name: 'official_docs_search', operationType: 'read', confirmationRequired: false },
+              { name: 'write_doc', operationType: 'write', confirmationRequired: true },
+            ],
+          },
+        });
+      }
+      if (name === 'execute_action' && args.actionId === 'custom_mcp.call_tool') {
+        callToolCalls++;
+        return mcpResponse({ ok: true, data: { results: [{ url: 'https://docs.dify.ai/en/cloud' }] } });
+      }
+      throw new Error(`Unexpected request: ${name} ${JSON.stringify(args)}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
+
+    await refreshReadToolDirectory(config);
+    expect(listToolsCalls).toBe(1);
+
+    await callOpenConnectorTool(config, 'execute_action', {
+      actionId: 'custom_mcp.call_tool',
+      connectionName: 'dify-docs',
+      input: { toolName: 'official_docs_search', arguments: { query: 'subscription' } },
+    });
+    expect(listToolsCalls).toBe(1);
+    expect(callToolCalls).toBe(1);
+
+    await expect(callOpenConnectorTool(config, 'execute_action', {
+      actionId: 'custom_mcp.call_tool',
+      connectionName: 'dify-docs',
+      input: { toolName: 'write_doc', arguments: {} },
+    })).rejects.toThrow(/only read tools are allowed/);
+    expect(listToolsCalls).toBe(1);
+    expect(callToolCalls).toBe(1);
+  });
+
   it('blocks native provider writes after reading the live action guide', async () => {
     const fetchMock = vi.fn(async () => mcpResponse({
       ok: true,
