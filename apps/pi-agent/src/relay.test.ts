@@ -1,5 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { findPublicDeliveryEvidence, sendBrowserRelay } from './relay.js';
+import {
+  findPublicDeliveryEvidence,
+  prepareBrowserRelay,
+  releaseBrowserRelayPrepare,
+  sendBrowserRelay,
+} from './relay.js';
 
 function stubRelay() {
   const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true, status: 'sent', ticket_id: 1 }), { status: 200 }));
@@ -60,4 +65,83 @@ it('recognizes only fresh public staff history carrying the exact invisible mark
     { ...event, content: { text: 'hello' } },
   ], id, started)).toBeNull();
   expect(findPublicDeliveryEvidence([event], '12345678-5678-4678-a678-123456789abd', started)).toBeNull();
+});
+
+it('prewarms a ticket page via POST /prepare and cleans up its timeout timer', async () => {
+  vi.useFakeTimers();
+  try {
+    const fetchMock = vi.fn(async () => Response.json({
+      ok: true,
+      ticket_id: 5868,
+      status: 'prepared',
+      reused_page: false,
+      timings: { total_ms: 4200 },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await prepareBrowserRelay('https://relay.example/', 'secret-key', 5868);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://relay.example/prepare');
+    expect(init.method).toBe('POST');
+    expect(init.redirect).toBe('error');
+    expect(init.headers).toEqual({
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer secret-key',
+    });
+    expect(JSON.parse(String(init.body))).toEqual({ ticket_id: 5868 });
+    expect(result).toMatchObject({ ok: true, ticket_id: 5868, status: 'prepared' });
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('treats HTTP 404/405 from an older relay as unsupported without throwing', async () => {
+  for (const status of [404, 405]) {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('Not Found', { status })));
+    await expect(prepareBrowserRelay('https://relay.example', 'secret-key', 5868)).resolves.toMatchObject({
+      ok: false,
+      ticket_id: 5868,
+      status: 'unsupported',
+      error: `http_${status}`,
+    });
+    await expect(releaseBrowserRelayPrepare('https://relay.example', 'secret-key', 5868)).resolves.toEqual({
+      ok: false,
+      ticket_id: 5868,
+      released: false,
+    });
+  }
+});
+
+it('releases a prewarmed ticket tab via DELETE /prepare/{ticket_id} and cleans up timers', async () => {
+  vi.useFakeTimers();
+  try {
+    const fetchMock = vi.fn(async () => Response.json({ ok: true, ticket_id: 5868, released: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await releaseBrowserRelayPrepare('https://relay.example/', 'secret-key', 5868);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://relay.example/prepare/5868');
+    expect(init.method).toBe('DELETE');
+    expect(init.redirect).toBe('error');
+    expect(init.headers).toEqual({ Authorization: 'Bearer secret-key' });
+    expect(result).toEqual({ ok: true, ticket_id: 5868, released: true });
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('propagates caller abort to prepareBrowserRelay and throws on server error', async () => {
+  const controller = new AbortController();
+  let seenSignal: AbortSignal | undefined;
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+    seenSignal = init.signal ?? undefined;
+    controller.abort();
+    throw new DOMException('Aborted', 'AbortError');
+  }));
+  await expect(prepareBrowserRelay('https://relay.example', 'secret-key', 5868, { signal: controller.signal })).rejects.toThrow('Aborted');
+  expect(seenSignal?.aborted).toBe(true);
+
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('Internal error', { status: 500 })));
+  await expect(prepareBrowserRelay('https://relay.example', 'secret-key', 5868)).rejects.toThrow('HTTP 500');
+  await expect(releaseBrowserRelayPrepare('https://relay.example', 'secret-key', 5868)).rejects.toThrow('HTTP 500');
 });

@@ -52,6 +52,8 @@ let db: pg.Pool;
 let schema: string;
 let stopWorker: (() => Promise<void>) | undefined;
 let outbound: { ticket_id: number; body: string; append_footer?: boolean }[];
+let prewarmed: number[];
+let released: number[];
 let onSend: ((payload: { body: string }) => Promise<void>) | undefined;
 let time: number;
 
@@ -135,6 +137,8 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
     zendesk.reads = [];
     zendesk.internalNotes = [];
     outbound = [];
+    prewarmed = [];
+    released = [];
     onSend = undefined;
     time = Date.now() - 600_000;
     for (const stream of [console, process.stdout] as any[]) {
@@ -161,6 +165,7 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
     vi.stubEnv('SERVICE_PORT', '0');
     vi.stubEnv('CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME', 'test');
     vi.stubEnv('CASEWORK_BROWSER_RELAY_URL', 'https://relay.example');
+    vi.stubEnv('CASEWORK_BROWSER_RELAY_API_KEY', 'test-relay-key');
     vi.stubEnv('FEISHU_WEBHOOK_URL', '');
     vi.stubEnv('CASEWORK_WORKER_CONCURRENCY', '1');
     vi.stubEnv('ZENDESK_BASE_URL', 'https://example.zendesk.com');
@@ -170,6 +175,15 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
       if (url === `https://example.zendesk.com/api/v2/tickets/${TICKET}.json` && init.method === 'PUT') {
         zendesk.internalNotes.push(JSON.parse(String(init.body)));
         return Response.json({ ticket: { id: TICKET } });
+      }
+      if (url === 'https://relay.example/prepare' && init.method === 'POST') {
+        const payload = JSON.parse(String(init.body));
+        prewarmed.push(payload.ticket_id);
+        return Response.json({ ok: true, ticket_id: payload.ticket_id, status: 'prepared' });
+      }
+      if (url === `https://relay.example/prepare/${TICKET}` && init.method === 'DELETE') {
+        released.push(TICKET);
+        return Response.json({ ok: true, ticket_id: TICKET, released: true });
       }
       if (url !== 'https://relay.example/send') throw new Error(`Unexpected fetch ${url}`);
       const payload = JSON.parse(String(init.body));
@@ -215,6 +229,8 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
     await waitFor(async () => expect(await job(successor!)).toMatchObject({ status: 'cancelled', dead_letter_reason: 'customer_message_already_answered' }));
     expect(outbound).toHaveLength(1);
     expect(sdk.sessions).toHaveLength(1);
+    expect(prewarmed).toEqual([TICKET]);
+    expect(released).toEqual([]);
   }, 40_000);
 
   it('waits for an earlier message missing from history instead of answering only the later one', async () => {
@@ -302,6 +318,8 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
     expect(Date.now() - started).toBeLessThan(14_000);
     expect(toolAborted).toBe(true);
     expect(outbound).toHaveLength(0);
+    expect(prewarmed).toEqual([TICKET]);
+    await waitFor(() => expect(released).toEqual([TICKET]));
   }, 40_000);
 
   it('hands off a sentence-phrased human request read mid-run without waiting for the tool', async () => {
@@ -507,6 +525,8 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
       await waitFor(async () => expect((await job(mentionId)).status).toBe('completed'), 20_000);
       expect(zendesk.internalNotes).toHaveLength(1);
       expect(outbound).toHaveLength(1);
+      expect(prewarmed).toEqual([TICKET]);
+      expect(released).toEqual([]);
       expect(mentionPrompt).toContain('SECRET-OPS');
       expect(mentionPrompt).not.toContain('Earlier investigation');
       const after = await checkpoint();
