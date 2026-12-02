@@ -18,19 +18,151 @@ export interface InvestigationDigest {
 const MAX_OBSERVATIONS = 24;
 const MAX_EXCERPT = 1_200;
 const MAX_DIGEST_BYTES = 48_000;
+const MAX_UNWRAP_DEPTH = 16;
 const SECRET_KEY = /(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|credential|session[_-]?id)/i;
+const OMITTED_TYPES = new Set(['image', 'thinking', 'file', 'input_file', 'document']);
+const STRIPPED_KEYS = new Set(['data', 'blob', 'base64', 'file_data', 'thinking', 'signature', '_meta']);
+const ENVELOPE_KEYS = new Set(['content', 'structuredContent', 'details', 'isError', 'modelFiles', '_meta', 'resultType']);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value != null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isOmittedBlock(value: unknown): boolean {
+  return isPlainRecord(value) && typeof value.type === 'string' && OMITTED_TYPES.has(value.type);
+}
+
+function isTransportMetaKey(key: string): boolean {
+  return key === '_meta' || key.startsWith('io.oomol.') || key.startsWith('io.modelcontextprotocol/');
+}
+
+function isTransportMetaOnlyObject(value: unknown): boolean {
+  if (!isPlainRecord(value)) return false;
+  const keys = Object.keys(value);
+  return keys.length > 0 && keys.every(isTransportMetaKey);
+}
+
+function isEmptyRecord(value: unknown): boolean {
+  return isPlainRecord(value) && Object.keys(value).length === 0;
+}
+
+function isEnvelopeRecord(record: Record<string, unknown>): boolean {
+  const keys = Object.keys(record);
+  return keys.length > 0 && keys.every(key => ENVELOPE_KEYS.has(key) || isTransportMetaKey(key));
+}
+
+function isForwardedMcpEnvelope(record: Record<string, unknown>): boolean {
+  return isPlainRecord(record._meta) && record._meta['io.oomol.open-connector/forwarded-mcp-result'] === true;
+}
+
+function isBinaryAttachmentRecord(record: Record<string, unknown>): boolean {
+  const mime = record.mimeType ?? record.mime_type ?? record.contentType ?? record.content_type ?? record.media_type;
+  return typeof record.data === 'string' && typeof mime === 'string' &&
+    /^(?:image|audio|video)\/|application\/(?:pdf|octet-stream|zip|vnd\.)/i.test(mime.trim());
+}
+
+function isSuccessDataEnvelope(record: Record<string, unknown>): boolean {
+  return !isOmittedBlock(record) &&
+    (record.ok === true || record.success === true) &&
+    record.data != null &&
+    !isBinaryAttachmentRecord(record);
+}
+
+function isObservationMetadataText(text: string): boolean {
+  if (!/^\s*\{/.test(text)) return false;
+  try {
+    const parsed = JSON.parse(text);
+    if (!isPlainRecord(parsed)) return false;
+    const keys = Object.keys(parsed);
+    return keys.length === 5 &&
+      typeof parsed.observationId === 'string' &&
+      typeof parsed.source === 'string' &&
+      typeof parsed.action === 'string' &&
+      typeof parsed.status === 'string' &&
+      typeof parsed.empty === 'boolean';
+  } catch {
+    return false;
+  }
+}
+
+function extractTextBlocks(content: unknown[]): string[] {
+  const texts = content
+    .filter((part): part is { type: 'text'; text: string } =>
+      isPlainRecord(part) && part.type === 'text' && typeof part.text === 'string')
+    .map(part => part.text);
+  if (texts.length > 1 && isObservationMetadataText(texts[texts.length - 1]!)) {
+    return texts.slice(0, -1);
+  }
+  return texts;
+}
+
+function hasTextBlocks(record: Record<string, unknown>): boolean {
+  return Array.isArray(record.content) && extractTextBlocks(record.content).some(text => text.trim().length > 0);
+}
+
+/** Unwrap Pi, OpenConnector, forwarded MCP and Custom MCP transport envelopes before redacting. */
+function unwrapTransport(value: unknown, depth = 0, seen = new Set<object>()): unknown[] {
+  if (value == null) return [];
+  if (depth > MAX_UNWRAP_DEPTH) return [value];
+  if (typeof value === 'string') {
+    if (/^\s*[{[]/.test(value)) {
+      try { return unwrapTransport(JSON.parse(value), depth + 1, seen); } catch { /* Plain text with a JSON prefix. */ }
+    }
+    return [value];
+  }
+  if (typeof value !== 'object' || Array.isArray(value) || isOmittedBlock(value)) return [value];
+  if (seen.has(value)) return ['[nested content omitted]'];
+  const record = value as Record<string, unknown>;
+  const nextSeen = new Set(seen);
+  nextSeen.add(value);
+
+  const envelope = isEnvelopeRecord(record) || isForwardedMcpEnvelope(record);
+  const lastContent = Array.isArray(record.content) && record.content.length > 1
+    ? record.content[record.content.length - 1]
+    : undefined;
+  const wrappedByObservation = isPlainRecord(lastContent) && lastContent.type === 'text' &&
+    typeof lastContent.text === 'string' && isObservationMetadataText(lastContent.text);
+
+  // 1. Unwrap Pi tool `details` wrapper (including nested wrappers from InvestigationTracker.wrap).
+  const emptyDetails = isEmptyRecord(record.details) || (typeof record.details === 'string' && !record.details.trim());
+  if (record.details != null && (envelope || wrappedByObservation) &&
+      !(emptyDetails && (record.structuredContent != null || hasTextBlocks(record)))) {
+    return unwrapTransport(record.details, depth + 1, nextSeen);
+  }
+
+  // 2. Unwrap MCP `structuredContent` (preferred over `content` to avoid duplication unless empty/metadata-only).
+  if (record.structuredContent != null) {
+    const metadataOnlyOrEmpty = isTransportMetaOnlyObject(record.structuredContent) || isEmptyRecord(record.structuredContent);
+    if (!(metadataOnlyOrEmpty && hasTextBlocks(record))) {
+      return unwrapTransport(record.structuredContent, depth + 1, nextSeen);
+    }
+  }
+
+  // 3. Unwrap OpenConnector `{ ok: true, data }` and Custom MCP `{ success: true, data }` response envelopes.
+  if (isSuccessDataEnvelope(record)) {
+    return unwrapTransport(record.data, depth + 1, nextSeen);
+  }
+
+  // 4. Unwrap MCP `content` block array, preserving non-empty text blocks and skipping binary/thinking blocks.
+  if (Array.isArray(record.content) && (envelope || wrappedByObservation)) {
+    return extractTextBlocks(record.content).flatMap(text => unwrapTransport(text, depth + 1, nextSeen));
+  }
+
+  return [record];
+}
 
 /** Text an observed tool result showed the model, minimized for storage. */
 export function evidenceExcerpt(result: unknown, limit = MAX_EXCERPT): string | undefined {
-  const details = result && typeof result === 'object' && 'details' in result ? result.details ?? result : result;
-  const value = details && typeof details === 'object' && 'structuredContent' in details ? details.structuredContent ?? details : details;
-  const parts = value && typeof value === 'object' && 'content' in value && Array.isArray(value.content)
-    ? value.content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text)
-    : [value];
-  const text = parts.map(part => {
-    const clean = redact(part);
-    return typeof clean === 'string' ? clean : JSON.stringify(clean);
-  }).join('\n').trim();
+  const parts = unwrapTransport(result);
+  const text = parts
+    .map(part => {
+      const clean = redact(part);
+      if (clean == null) return '';
+      return typeof clean === 'string' ? clean : JSON.stringify(clean);
+    })
+    .filter(Boolean)
+    .join('\n')
+    .trim();
   return text ? text.slice(0, limit) : undefined;
 }
 
@@ -44,12 +176,13 @@ function redact(value: unknown, depth = 0): unknown {
     return minimize(value);
   }
   if (value == null || typeof value !== 'object') return value;
-  if (['image', 'thinking', 'file', 'input_file', 'document'].includes((value as { type?: string }).type ?? '')) return '[content omitted]';
+  if (isOmittedBlock(value)) return '[content omitted]';
   if (Array.isArray(value)) return value.slice(0, 50).map(item => redact(item, depth + 1));
-  // OpenConnector puts the action result in data. Attachment data stays private.
-  if ('ok' in value && value.ok === true && 'data' in value) return redact(value.data, depth + 1);
-  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
-    .filter(([key]) => !['data', 'blob', 'base64', 'file_data', 'thinking', 'signature'].includes(key))
+  const record = value as Record<string, unknown>;
+  // OpenConnector (`ok: true`) and Custom MCP (`success: true`) put action results in `data`. Attachment data stays private.
+  if (isSuccessDataEnvelope(record)) return redact(record.data, depth + 1);
+  return Object.fromEntries(Object.entries(record)
+    .filter(([key]) => !STRIPPED_KEYS.has(key))
     .map(([key, item]) => [key, SECRET_KEY.test(key) ? '[redacted]' : redact(item, depth + 1)]));
 }
 

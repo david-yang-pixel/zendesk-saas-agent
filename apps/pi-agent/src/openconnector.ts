@@ -255,6 +255,23 @@ async function assertNativeActionIsReadOnly(
   }
 }
 
+function setCustomMcpToolCache(
+  config: McpServiceConfig,
+  connectionName: string,
+  tools: any[],
+  now = Date.now(),
+): void {
+  let cache = customMcpToolCache.get(config);
+  if (!cache) {
+    cache = new Map();
+    customMcpToolCache.set(config, cache);
+  }
+  cache.set(connectionName, {
+    expiresAt: now + CUSTOM_MCP_TOOL_CACHE_TTL_MS,
+    tools: Promise.resolve(tools),
+  });
+}
+
 async function assertCustomMcpToolIsReadOnly(
   config: McpServiceConfig,
   connectionName: string,
@@ -668,10 +685,14 @@ export async function callOpenConnectorTool(
       ...(markdown ? { markdown } : {}),
     } });
   }
-  if (toolName === 'execute_action' && params.actionId === 'custom_mcp.list_tools') {
+  if (toolName === 'execute_action' && requiredString(params.actionId, 'actionId') === 'custom_mcp.list_tools') {
     const payload = parseJsonTextResult(result);
     const data = asRecord(payload.data);
-    if (payload.ok !== true || !Array.isArray(data?.tools)) return result;
+    if (result?.isError === true || payload.ok !== true || !Array.isArray(data?.tools)) return result;
+    // Populate the live read-policy cache with the raw descriptors before filtering so
+    // immediate custom_mcp.call_tool calls (including after directory refresh) reuse them
+    // within the TTL while still enforcing live read-only and confirmation checks.
+    setCustomMcpToolCache(config, requiredString(params.connectionName, 'connectionName'), [...data.tools]);
     return agentVisibleResult(result, { ok: true, data: { tools: data.tools
       .filter((tool: any) => tool?.operationType === 'read' && tool?.confirmationRequired !== true)
       .map((tool: any) => ({
@@ -751,16 +772,46 @@ function isPartialDiscoveryResult(result: any): boolean {
     result?.details?.partial === true;
 }
 
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(item => stableJson(item)).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const entries = Object.keys(record)
+      .sort()
+      .filter(key => record[key] !== undefined)
+      .map(key => `${JSON.stringify(key)}:${stableJson(record[key])}`);
+    return `{${entries.join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+function runDiscoveryCacheKey(toolName: string, params: Record<string, any> | undefined): string | undefined {
+  if (['list_connections', 'get_action_guide', 'search_actions', READ_TOOL_DIRECTORY_NAME].includes(toolName)) {
+    return stableJson(params ?? {});
+  }
+  if (toolName === 'execute_action') {
+    const actionId = typeof params?.actionId === 'string' ? params.actionId.trim() : '';
+    if (actionId !== 'custom_mcp.list_tools') return undefined;
+    return stableJson({
+      ...(params ?? {}),
+      actionId,
+      ...(typeof params?.connectionName === 'string' ? { connectionName: params.connectionName.trim() } : {}),
+      input: params?.input ?? {},
+    });
+  }
+  return undefined;
+}
+
 /** Scope successful discovery responses to the investigation that requested them. */
 export function withRunDiscoveryCache(tool: CustomTool): CustomTool {
-  if (!['list_connections', 'get_action_guide', 'search_actions', READ_TOOL_DIRECTORY_NAME].includes(tool.name)) return tool;
+  if (!['list_connections', 'get_action_guide', 'search_actions', READ_TOOL_DIRECTORY_NAME, 'execute_action'].includes(tool.name)) return tool;
   const results = new Map<string, Awaited<ReturnType<CustomTool['execute']>>>();
   return {
     ...tool,
     async execute(id, params, signal) {
+      const key = runDiscoveryCacheKey(tool.name, params);
+      if (key === undefined) return tool.execute(id, params, signal);
       signal?.throwIfAborted();
-      // Discovery controls take flat JSON parameters, including pagination cursors.
-      const key = JSON.stringify(Object.entries(params ?? {}).sort(([a], [b]) => a.localeCompare(b)));
       if (results.has(key)) return structuredClone(results.get(key));
       const result = await tool.execute(id, params, signal);
       if (!signal?.aborted && result && !result.isError && !isPartialDiscoveryResult(result)) {
