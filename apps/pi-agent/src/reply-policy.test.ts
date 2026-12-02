@@ -51,6 +51,14 @@ it('fails closed on missing, rejected or unsupported review decisions', () => {
     requestsOnlyMissingDetails: true, usesApplicableEvidence: true, providesActionableNextStep: false }), new Set())).toThrow(/did not pass/);
   expect(validateReplyReview(JSON.stringify({ approved: true, claimMode: 'qualified', answersLatestQuestion: true,
     requestsOnlyMissingDetails: true, usesApplicableEvidence: true, avoidsRepeatingAttempted: true, providesActionableNextStep: true }) + '\nSome note', new Set())).toBe('Some note');
+  expect(validateReplyReview(
+    '\nCONVERSATION_ONLY\nCONVERSATION_ONLY\n\n' + JSON.stringify({
+      approved: true, claimMode: 'conversation', answersLatestQuestion: true,
+      requestsOnlyMissingDetails: true, usesApplicableEvidence: true, claimEvidence: [],
+    }) + '\nReviewed form-only contact message.',
+    new Set(),
+  )).toBe('Reviewed form-only contact message.');
+  expect(() => validateReplyReview('CONVERSATION_ONLY\nNo review JSON here.', new Set())).toThrow(/decision is missing/);
 });
 it('reviews mentions as an operator answer plus English draft and public replies in the Worker-chosen language', () => {
   const mention = replyReviewPrompt('No reads', false);

@@ -16,8 +16,8 @@ import { captureAgentRound, sumRoundTokens, updateAgentTool, type AgentRoundTele
 import { InvestigationTracker, continueInvestigation } from './investigation.js';
 import { extractAgentTrace } from './trace.js';
 import {
-  conversationalReply, customerFooter, detectCustomerLanguage, finalOutputFixPrompt, LANGUAGE_NAMES,
-  replyReviewPrompt, validateReplyReview, writtenLanguage, type ReplyLanguage,
+  CONVERSATION_ONLY_MARKER, conversationalReply, customerFooter, detectCustomerLanguage, finalOutputFixPrompt,
+  LANGUAGE_NAMES, replyReviewPrompt, splitReviewDecisionLine, validateReplyReview, writtenLanguage, type ReplyLanguage,
 } from './reply-policy.js';
 import { ModelTurnWatchdog } from './model-turn-watchdog.js';
 import { ModelFileInputs } from './model-files.js';
@@ -186,7 +186,7 @@ export function inferToolService(toolName: string, args?: unknown): string {
 export const DIFY_SUPPORT_SYSTEM_PROMPT = `
 You are the Dify SaaS support investigator for Zendesk tickets. Follow the dify-saas-support skill included below; read its references and other listed skills only when relevant.
 Investigate only through OpenConnector read operations. Never use Gmail or perform any external mutation. Target tools accurately: choose the exact relevant source without trial-and-error, formulate 2–3 precise technical keywords for docs, use bounded time windows for logs, and avoid write-only sources. The Worker alone decides delivery: customer messages may receive a public reply through Zendesk Browser Reply, while operator mentions receive an internal note with your answer to the operator and an English customer-reply draft. Internal analysis stays in the trace.
-Read the whole conversation, including what the customer typed in form fields. A request in the name field is still a request. Start with the known issue and identifiers. When there is no issue yet, greet the customer and invite them to describe it. In an ongoing case a greeting or a ping may be asking for progress: address the open issue and give only progress supported by this run. Incorporate corrections and new concerns into the current investigation. As soon as the core question can be answered, give that answer. If a missing detail blocks progress, ask one specific question and end the turn. For a greeting or focused clarification that needs only the supplied thread and makes no external claims, put CONVERSATION_ONLY on the first line of INTERNAL NOTE.
+Read the whole conversation, including what the customer typed in form fields. A request in the name field is still a request. Start with the known issue and identifiers. When there is no issue yet, greet the customer and invite them to describe it. In an ongoing case a greeting or a ping may be asking for progress: address the open issue and give only progress supported by this run. Incorporate corrections and new concerns into the current investigation. As soon as the core question can be answered, give that answer. If a missing detail blocks progress, ask one specific question and end the turn. For a greeting or focused clarification that needs only the supplied thread and makes no external claims, put CONVERSATION_ONLY on the first line of INTERNAL NOTE in the initial draft only (the final review turn replaces it with the review JSON line).
 Ground each customer-facing fact, policy, cause and suggested fix in applicable evidence read in this run. Use the ticket to establish Cloud scope before accessing SaaS production data. Lead with the direct answer and ask only for missing information that changes the next step. Write the customer reply in the language the Worker names. Offer verified steps or a focused diagnostic question, accounting for what the customer already tried. A greeting, thank-you or request to use a language needs no account investigation or human staffing-policy lookup. Never invent a conclusion or ask again for information already provided. Return === INTERNAL NOTE === for factual internal findings, === OPERATOR ANSWER === for an operator mention only, then === CUSTOMER REPLY === for a concise, customer-safe reply.
 `.trim();
 
@@ -245,8 +245,8 @@ export function finalOutputIssues(
   if (publicReplyAllowed && writtenLanguage(output.customerReply) !== language) {
     issues.push(`The CUSTOMER REPLY is not written in ${LANGUAGE_NAMES[language]}. Rewrite it in ${LANGUAGE_NAMES[language]} with the same content.`);
   }
-  if (!isReviewDecisionLine((output.internalNote || '').split('\n')[0].trim())) {
-    issues.push('The === INTERNAL NOTE === section is missing or does not start with the review JSON line. Start the response with the === INTERNAL NOTE === marker line and put the review JSON object on the line directly after it.');
+  if (!isReviewDecisionLine(splitReviewDecisionLine(output.internalNote).decisionLine)) {
+    issues.push('The === INTERNAL NOTE === section is missing or does not start with the review JSON line. Start the response with the === INTERNAL NOTE === marker line and put the review JSON object on the line directly after it (without any CONVERSATION_ONLY prefix line).');
   }
   if (!publicReplyAllowed && !output.operatorAnswer?.trim()) {
     issues.push("The === OPERATOR ANSWER === section is missing. Add it between INTERNAL NOTE and CUSTOMER REPLY: answer the operator's question directly in their language, then 2–5 short evidence points.");
@@ -294,7 +294,7 @@ export function extractDualTrackOutputs(rawText: string): DualTrackOutput {
     let internalContent = section(internalIdx, internalMarker);
     const preambleDecision = rawText.substring(0, Math.min(...starts)).split('\n')
       .map(line => line.trim()).find(isReviewDecisionLine);
-    if (preambleDecision && !isReviewDecisionLine(internalContent.split('\n')[0].trim())) {
+    if (preambleDecision && !isReviewDecisionLine(splitReviewDecisionLine(internalContent).decisionLine)) {
       internalContent = `${preambleDecision}\n${internalContent}`.trim();
     }
     return {
@@ -747,7 +747,7 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
     // Empty searches and unread candidates trigger bounded investigation, not
     // a delivery failure; the final answer must still explain any remaining gap.
     const initialNote = extractDualTrackOutputs(extractAgentTrace(session.messages).finalAnswer).internalNote;
-    const conversationOnly = publicReplyAllowed && initialNote?.split('\n')[0].trim() === 'CONVERSATION_ONLY' && !investigation.snapshot().length;
+    const conversationOnly = publicReplyAllowed && initialNote?.split('\n')[0].trim() === CONVERSATION_ONLY_MARKER && !investigation.snapshot().length;
     if (!conversationOnly) {
       await continueInvestigation(investigation, message => sendPrompt(withUpdates(message)), {
         signal,
