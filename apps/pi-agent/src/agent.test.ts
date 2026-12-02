@@ -308,6 +308,11 @@ describe('finalOutputIssues', () => {
     expect(finalOutputIssues({ customerReply: 'Hello!', internalNote: '- Read call-1.' }, true, 'en'))
       .toEqual([expect.stringContaining('review JSON')]);
     expect(finalOutputIssues({ customerReply: 'Hello!', internalNote: '{"approved":true}\n- Read.' }, true, 'en')).toEqual([]);
+    // Production output for ticket #5853: carried-over CONVERSATION_ONLY marker before review JSON.
+    expect(finalOutputIssues({
+      customerReply: 'Hi Rafael, thanks for sharing your workspace details. What can we help you with in Dify?',
+      internalNote: 'CONVERSATION_ONLY\n{"approved":true,"claimMode":"conversation"}\nReviewed.',
+    }, true, 'en')).toEqual([]);
   });
 
   it('leaves an empty reply to the delivery gate', () => {

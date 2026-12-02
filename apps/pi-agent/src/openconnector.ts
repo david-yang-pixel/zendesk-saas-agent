@@ -54,12 +54,19 @@ const FULL_DIRECTORY_KEY = JSON.stringify([null, null]);
 const READ_TOOL_DIRECTORY_LINE_LIMIT = 700;
 const READ_TOOL_PAGE_SIZE = 50;
 const DISCOVERY_DESCRIPTION_LIMIT = 220;
-// OpenConnector resolves live capabilities for every action in a search page;
-// keep each Worker request bounded while still following every page.
-const ACTION_SEARCH_PAGE_SIZE = 50;
+const CONNECTION_LIST_PAGE_SIZE = 50;
+// OpenConnector caps search_actions at 20 items per page and requires a query.
+const ACTION_SEARCH_PAGE_SIZE = 20;
+// Directory-time native action classification cache; execute_action still checks live get_action_guide.
+const NATIVE_ACTION_CAPABILITY_TTL_MS = 60 * 60_000;
+const NATIVE_CAPABILITY_CONCURRENCY = 6;
 const customMcpToolCache = new WeakMap<
   McpServiceConfig,
   Map<string, { expiresAt: number; tools: Promise<any[]> }>
+>();
+const nativeActionCapabilityCache = new WeakMap<
+  McpServiceConfig,
+  Map<string, { expiresAt: number; readAllowed: Promise<boolean> }>
 >();
 type ReadToolEntry = {
   service: string;
@@ -167,14 +174,19 @@ function parseJsonTextResult(result: any): Record<string, any> {
   if (structured) return structured;
 
   const content = Array.isArray(result?.content) ? result.content : [];
+  let rawText = '';
   for (const block of content) {
     if (block?.type !== 'text' || typeof block.text !== 'string') continue;
+    if (!rawText && block.text.trim()) rawText = block.text.trim();
     try {
       const parsed = asRecord(JSON.parse(block.text));
       if (parsed) return parsed;
     } catch {
       continue;
     }
+  }
+  if (result?.isError && rawText) {
+    throw new Error(`OpenConnector control error: ${rawText.slice(0, 300)}`);
   }
   throw new Error('OpenConnector returned an unreadable control response');
 }
@@ -339,6 +351,127 @@ export function assertDbGatewaySqlHasClosedStrings(sql: unknown): void {
   }
 }
 
+async function mapConcurrent<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (!items.length) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex++;
+      results[index] = await worker(items[index]);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+function nextPageCursor(payload: Record<string, any>): string | undefined {
+  const cursor = payload.nextCursor ?? payload.page?.nextCursor;
+  return cursor == null || cursor === '' ? undefined : cursor;
+}
+
+async function listAllowedAppServices(config: McpServiceConfig, signal?: AbortSignal): Promise<string[]> {
+  const services: string[] = [];
+  let cursor: string | undefined;
+  const seenCursors = new Set<string>();
+  do {
+    const result = await readWithRetry(boundedSignal => callMcpTool(
+      config.endpoint,
+      config.apiKey,
+      'list_apps',
+      { limit: CONNECTION_LIST_PAGE_SIZE, ...(cursor ? { cursor } : {}) },
+      boundedSignal,
+      config.protocolVersion,
+    ), signal);
+    const payload = parseOpenConnectorResult(result);
+    if (!Array.isArray(payload.data)) throw new Error('OpenConnector did not return an app list');
+    for (const app of payload.data) {
+      const service = typeof app?.service === 'string' ? app.service.trim() : '';
+      if (!service || BLOCKED_SERVICES.has(service.toLowerCase())) continue;
+      if (!services.includes(service)) services.push(service);
+    }
+    const nextCursor = nextPageCursor(payload);
+    if (nextCursor != null && (typeof nextCursor !== 'string' || seenCursors.has(nextCursor))) {
+      throw new Error('OpenConnector returned an invalid app cursor');
+    }
+    if (nextCursor) seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  } while (cursor);
+  return services;
+}
+
+async function listConnectionsForService(
+  config: McpServiceConfig,
+  service: string,
+  signal?: AbortSignal,
+): Promise<Array<{ service: string; connectionName: string }>> {
+  const connections: Array<{ service: string; connectionName: string }> = [];
+  let cursor: string | undefined;
+  const seenCursors = new Set<string>();
+  do {
+    const result = await callOpenConnectorTool(config, 'list_connections', {
+      service,
+      limit: CONNECTION_LIST_PAGE_SIZE,
+      ...(cursor ? { cursor } : {}),
+    }, signal);
+    const payload = parseOpenConnectorResult(result);
+    if (!Array.isArray(payload.data)) throw new Error(`OpenConnector ${service} did not return a connection list`);
+    for (const connection of payload.data) {
+      if (typeof connection?.service === 'string' && typeof connection?.connectionName === 'string') {
+        connections.push({ service: connection.service, connectionName: connection.connectionName });
+      }
+    }
+    const nextCursor = nextPageCursor(payload);
+    if (nextCursor != null && (typeof nextCursor !== 'string' || seenCursors.has(nextCursor))) {
+      throw new Error(`OpenConnector ${service} returned an invalid connection cursor`);
+    }
+    if (nextCursor) seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  } while (cursor);
+  return connections;
+}
+
+async function isNativeActionReadAllowed(
+  config: McpServiceConfig,
+  actionId: string,
+  connectionName: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  let cache = nativeActionCapabilityCache.get(config);
+  if (!cache) {
+    cache = new Map();
+    nativeActionCapabilityCache.set(config, cache);
+  }
+  const cacheKey = `${connectionName}\0${actionId}`;
+  const now = Date.now();
+  let cached = cache.get(cacheKey);
+  if (!cached || cached.expiresAt <= now) {
+    const readAllowed = readWithRetry(boundedSignal => callMcpTool(
+      config.endpoint,
+      config.apiKey,
+      'get_action_guide',
+      { actionId, connectionName },
+      boundedSignal,
+      config.protocolVersion,
+    ), signal).then((guide) => {
+      const payload = parseJsonTextResult(guide);
+      if (payload.ok !== true) return false;
+      const capability = asRecord(asRecord(payload.data)?.capability);
+      return capability?.operationType === 'read' && capability?.policy?.allowed !== false;
+    });
+    cached = { expiresAt: now + NATIVE_ACTION_CAPABILITY_TTL_MS, readAllowed };
+    cache.set(cacheKey, cached);
+    readAllowed.catch(() => {
+      if (cache?.get(cacheKey)?.readAllowed === readAllowed) cache.delete(cacheKey);
+    });
+  }
+  return cached.readAllowed;
+}
+
 export async function callOpenConnectorTool(
   config: McpServiceConfig,
   toolName: string,
@@ -354,6 +487,34 @@ export async function callOpenConnectorTool(
   }
   validateOpenConnectorControlCall(toolName, params);
   let requestParams = params;
+
+  if (toolName === 'list_connections' && params.service === undefined) {
+    // OpenConnector requires a service filter on list_connections; fan out over
+    // allowed apps from list_apps while keeping list_apps hidden from the model.
+    const services = await listAllowedAppServices(config, signal);
+    const connections = (await Promise.all(
+      services.map(service => listConnectionsForService(config, service, signal)),
+    )).flat();
+    return agentVisibleResult({}, { ok: true, data: connections });
+  }
+
+  if (toolName === 'list_connections' && typeof params.limit === 'number' && params.limit > CONNECTION_LIST_PAGE_SIZE) {
+    requestParams = { ...params, limit: CONNECTION_LIST_PAGE_SIZE };
+  }
+
+  if (toolName === 'search_actions') {
+    const service = requiredString(params.service, 'service filter');
+    const query = typeof params.query === 'string' && params.query.trim() ? params.query.trim() : service;
+    const limit = typeof params.limit === 'number' && params.limit > ACTION_SEARCH_PAGE_SIZE
+      ? ACTION_SEARCH_PAGE_SIZE
+      : params.limit;
+    requestParams = {
+      ...params,
+      service,
+      query,
+      ...(limit !== undefined ? { limit } : {}),
+    };
+  }
 
   if (toolName === 'execute_action') {
     const actionId = requiredString(params.actionId, 'actionId');
@@ -430,30 +591,45 @@ export async function callOpenConnectorTool(
   if (toolName === 'list_connections') {
     const connections = Array.isArray(payload.data) ? payload.data : payload.data?.connections;
     if (!Array.isArray(connections)) throw new Error('OpenConnector did not return a connection list');
+    const requestedService = typeof requestParams.service === 'string' ? requestParams.service.trim() : undefined;
     return agentVisibleResult(result, {
       ok: true,
-      data: connections.filter((connection: any) =>
-        typeof connection?.service === 'string' &&
-        typeof connection?.connectionName === 'string' &&
-        !BLOCKED_SERVICES.has(connection.service.toLowerCase()) &&
-        connectionAllowed(connection.service, connection.connectionName),
-      ).map((connection: any) => ({
-        service: connection.service,
-        connectionName: connection.connectionName,
-      })),
+      data: connections
+        .map((connection: any) => ({
+          service: typeof connection?.service === 'string' ? connection.service : requestedService,
+          connectionName: connection?.connectionName,
+          available: connection?.available,
+        }))
+        .filter((connection): connection is { service: string; connectionName: string; available: unknown } =>
+          typeof connection.service === 'string' &&
+          (!requestedService || connection.service === requestedService) &&
+          typeof connection.connectionName === 'string' &&
+          connection.available !== false &&
+          !BLOCKED_SERVICES.has(connection.service.toLowerCase()) &&
+          connectionAllowed(connection.service, connection.connectionName),
+        )
+        .map(connection => ({
+          service: connection.service,
+          connectionName: connection.connectionName,
+        })),
+      ...(payload.nextCursor !== undefined ? { nextCursor: payload.nextCursor } : {}),
+      ...(payload.page !== undefined ? { page: payload.page } : {}),
     });
   }
   if (!Array.isArray(payload.data)) return result;
+  const nextCursor = payload.nextCursor ?? payload.page?.nextCursor ?? null;
   return agentVisibleResult(result, {
     ok: true,
     data: payload.data.map((action: any) => ({
       id: action?.id,
-      name: action?.name,
+      ...(action?.name !== undefined ? { name: action.name } : {}),
       description: shortDescription(action?.description),
-      operationType: action?.operationType,
-      ...(action?.capability?.policy?.allowed === false ? { allowed: false } : {}),
+      ...(action?.operationType !== undefined ? { operationType: action.operationType } : {}),
+      ...(action?.available !== undefined ? { available: action.available } : {}),
+      ...(action?.capability?.policy?.allowed === false || action?.available === false ? { allowed: false } : {}),
     })),
-    page: payload.page,
+    ...(payload.nextCursor !== undefined ? { nextCursor: payload.nextCursor } : {}),
+    page: payload.page ?? { nextCursor },
   });
 }
 
@@ -501,9 +677,12 @@ export async function discoverOpenConnectorTools(config: McpServiceConfig): Prom
       ...properties[field], type: 'string', minLength: 1,
       ...(field === 'connectionName' ? { description: 'Exact connectionName returned by list_connections/list_read_tools, including "default" when that is the selected connection. Required by this Agent.' } : {}),
     };
+    const baseRequired = tool.name === 'list_connections'
+      ? (tool.parameters.required ?? []).filter((field: string) => field !== 'service')
+      : (tool.parameters.required ?? []);
     return {
       ...tool,
-      parameters: { ...tool.parameters, properties, required: [...new Set([...(tool.parameters.required ?? []), ...required])] },
+      parameters: { ...tool.parameters, properties, required: [...new Set([...baseRequired, ...required])] },
       description: tool.name !== 'execute_action' ? tool.description : `${tool.description}\nFor custom_mcp.call_tool, input format is strictly: { "toolName": "<remote_tool_name>", "arguments": { ... } } (never use "tool" or "name"). Continue an OpenConnector nextCursor via input.pagination={mode:"single",cursor:nextCursor,pageSize:25}. Never put an ocmcp1. cursor inside input.arguments. Keep the same tool and query. Native Zendesk after_cursor is a different cursor. Use get_ticket for metadata only, and get_ticket_conversation_log for conversation pages.`,
     };
   });
@@ -636,8 +815,9 @@ async function fetchReadToolDirectory(
   connectionName?: string,
   signal?: AbortSignal,
 ): Promise<ReadToolEntry[]> {
-  const connectionResult = await callOpenConnectorTool(config, 'list_connections', service ? { service } : {}, signal);
-  const connections = parseOpenConnectorResult(connectionResult).data;
+  const connections = service
+    ? await listConnectionsForService(config, service, signal)
+    : parseOpenConnectorResult(await callOpenConnectorTool(config, 'list_connections', {}, signal)).data;
   if (!Array.isArray(connections)) throw new Error('OpenConnector did not return a connection list');
   const allowedConnections = connections.filter(connection => !connectionName || connection.connectionName === connectionName);
   const customConnections: string[] = [];
@@ -675,34 +855,65 @@ async function fetchReadToolDirectory(
   });
   const nativeEntries = [...nativeServices].map(async ([nativeService, connectionNames]): Promise<ReadToolEntry[]> => {
     const entries: ReadToolEntry[] = [];
+    const needsGuideCheck: Array<{ actionId: string; description: string; connectionName: string }> = [];
     let cursor: string | undefined;
     const seenCursors = new Set<string>();
+    const seenActionIds = new Set<string>();
     do {
       const result = await callOpenConnectorTool(config, 'search_actions', {
         service: nativeService,
+        query: nativeService,
         limit: ACTION_SEARCH_PAGE_SIZE,
         ...(cursor ? { cursor } : {}),
       }, signal);
       const payload = parseOpenConnectorResult(result);
       if (!Array.isArray(payload.data)) throw new Error(`OpenConnector ${nativeService} did not return an action list`);
       for (const action of payload.data) {
-        if (action?.operationType !== 'read' || action?.allowed === false || typeof action.id !== 'string') continue;
-        for (const nativeConnection of connectionNames) {
-          entries.push({
-            service: nativeService,
-            connectionName: nativeConnection,
-            actionId: action.id,
-            description: shortDescription(action.description),
-          });
+        if (action?.allowed === false || action?.available === false || typeof action?.id !== 'string') continue;
+        if (seenActionIds.has(action.id)) continue;
+        seenActionIds.add(action.id);
+        if (typeof action.operationType === 'string') {
+          if (action.operationType !== 'read') continue;
+          for (const nativeConnection of connectionNames) {
+            entries.push({
+              service: nativeService,
+              connectionName: nativeConnection,
+              actionId: action.id,
+              description: shortDescription(action.description),
+            });
+          }
+        } else {
+          for (const nativeConnection of connectionNames) {
+            needsGuideCheck.push({
+              actionId: action.id,
+              description: shortDescription(action.description),
+              connectionName: nativeConnection,
+            });
+          }
         }
       }
-      const nextCursor = payload.page?.nextCursor;
+      const nextCursor = nextPageCursor(payload);
       if (nextCursor != null && (typeof nextCursor !== 'string' || seenCursors.has(nextCursor))) {
         throw new Error(`OpenConnector ${nativeService} returned an invalid action cursor`);
       }
       if (nextCursor) seenCursors.add(nextCursor);
-      cursor = nextCursor || undefined;
+      cursor = nextCursor;
     } while (cursor);
+    if (needsGuideCheck.length) {
+      const checks = await mapConcurrent(needsGuideCheck, NATIVE_CAPABILITY_CONCURRENCY, async candidate => ({
+        candidate,
+        allowed: await isNativeActionReadAllowed(config, candidate.actionId, candidate.connectionName, signal),
+      }));
+      for (const { candidate, allowed } of checks) {
+        if (!allowed) continue;
+        entries.push({
+          service: nativeService,
+          connectionName: candidate.connectionName,
+          actionId: candidate.actionId,
+          description: candidate.description,
+        });
+      }
+    }
     return entries;
   });
   const entries = (await Promise.all([...customEntries, ...nativeEntries])).flat();

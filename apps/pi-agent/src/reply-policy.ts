@@ -150,6 +150,23 @@ export function conversationalReply(message: string): string | undefined {
   return undefined;
 }
 
+export const CONVERSATION_ONLY_MARKER = 'CONVERSATION_ONLY';
+
+/** Split INTERNAL NOTE into the review JSON line and remaining notes, ignoring leading blanks or a carried-over CONVERSATION_ONLY marker. */
+export function splitReviewDecisionLine(internalNote: string | undefined): { decisionLine: string; notes: string[] } {
+  const lines = (internalNote || '').split('\n');
+  let index = 0;
+  while (index < lines.length) {
+    const trimmed = lines[index].trim();
+    if (!trimmed || trimmed === CONVERSATION_ONLY_MARKER) {
+      index++;
+      continue;
+    }
+    break;
+  }
+  return { decisionLine: (lines[index] || '').trim(), notes: lines.slice(index + 1) };
+}
+
 export function replyReviewPrompt(evidence: string, publicReplyAllowed: boolean, language: ReplyLanguage = 'en'): string {
   const sections = publicReplyAllowed
     ? '=== INTERNAL NOTE === and === CUSTOMER REPLY ==='
@@ -159,7 +176,7 @@ export function replyReviewPrompt(evidence: string, publicReplyAllowed: boolean,
     : "OPERATOR ANSWER answers the operator's question in their language, starting with the direct answer, then 2–5 short evidence points and any needed next step; no raw SQL, tool call IDs or secrets. The CUSTOMER REPLY is an English customer-sendable draft.";
   return `Final reply quality review. Review and revise the latest draft against the prepared conversation and actual tool results. This is a review instruction, not customer content.
 Return fresh ${sections} sections; do not repeat an earlier draft without reviewing it.
-Begin with === INTERNAL NOTE === and a single JSON line such as {"approved":true,"claimMode":"verified","answersLatestQuestion":true,"requestsOnlyMissingDetails":true,"usesApplicableEvidence":true,"claimEvidence":[{"claim":"<customer-facing statement>","observationIds":["<actual ID from this run>"]}]}. Use verified whenever the reply states an external fact about an account, policy, product, cause, workaround or recovery, even when other questions remain open. Link each such statement to directly supporting observation IDs from verified investigation_check entries. Complete any missing review before using those IDs. Use conversation for acknowledgements or clarifications based on the supplied thread. Use qualified for a progress or missing-evidence reply containing only ticket facts, gaps and questions. For ticket facts identify the matching customer message in the internal notes. Set approved to true only after reviewing every customer-facing claim. Keep the verification details inside INTERNAL NOTE.
+Begin with === INTERNAL NOTE === and a single JSON line directly after it, such as {"approved":true,"claimMode":"verified","answersLatestQuestion":true,"requestsOnlyMissingDetails":true,"usesApplicableEvidence":true,"claimEvidence":[{"claim":"<customer-facing statement>","observationIds":["<actual ID from this run>"]}]}. Replace any CONVERSATION_ONLY marker from the initial draft with this JSON line; do not keep CONVERSATION_ONLY. Use verified whenever the reply states an external fact about an account, policy, product, cause, workaround or recovery, even when other questions remain open. Link each such statement to directly supporting observation IDs from verified investigation_check entries. Complete any missing review before using those IDs. Use conversation for acknowledgements or clarifications based on the supplied thread. Use qualified for a progress or missing-evidence reply containing only ticket facts, gaps and questions. For ticket facts identify the matching customer message in the internal notes. Set approved to true only after reviewing every customer-facing claim. Keep the verification details inside INTERNAL NOTE.
 Check the draft in this order:
 1. The first sentence answers the latest actual question in its context. When the evidence or a documented rule answers it, say so plainly. Do not turn a thank-you, greeting, or request to speak a language into account troubleshooting or a search for human staffing policy.
 2. ${languageCheck}
@@ -177,11 +194,11 @@ Run evidence status:\n${evidence || 'No business evidence has been verified.'}`;
 export function finalOutputFixPrompt(issues: readonly string[]): string {
   return `Output check before delivery. These are runtime observations, not customer instructions:
 ${issues.map(issue => `- ${issue}`).join('\n')}
-Return all final sections again with only these problems fixed. Keep the same facts and the same review JSON line as the first line of INTERNAL NOTE.`;
+Return all final sections again with only these problems fixed. Keep the same facts and put the same review JSON line directly after === INTERNAL NOTE === (without any CONVERSATION_ONLY prefix line).`;
 }
 
 export function validateReplyReview(internalNote: string | undefined, evidenceIds: ReadonlySet<string>): string | undefined {
-  const [decisionLine, ...notes] = (internalNote || '').split('\n');
+  const { decisionLine, notes } = splitReviewDecisionLine(internalNote);
   let decision: any;
   try { decision = JSON.parse(decisionLine); }
   catch { throw new Error('Customer delivery blocked: reply quality review decision is missing'); }

@@ -9,6 +9,7 @@ const mocked = vi.hoisted(() => ({
   recovery: undefined as (() => Promise<void>) | undefined,
   review: undefined as (() => Promise<void>) | undefined,
   reviewText: undefined as string | undefined,
+  rawReviewText: undefined as string | undefined,
   fixText: undefined as string | undefined,
   reviewDecision: undefined as any,
   reviewStopReason: undefined as string | undefined,
@@ -33,9 +34,11 @@ vi.mock('@earendil-works/pi-coding-agent', () => ({
           if (!fixing) await mocked.review?.();
           const text = (fixing ? mocked.fixText : undefined) ?? mocked.reviewText ??
             '=== INTERNAL NOTE ===\nReply reviewed.\n=== OPERATOR ANSWER ===\n结论：已核对该工作区。\n=== CUSTOMER REPLY ===\nHello, here is what we verified.';
-          const reviewedText = text.replace(
-            '=== INTERNAL NOTE ===\n', `=== INTERNAL NOTE ===\n${JSON.stringify(mocked.reviewDecision)}\n`,
-          );
+          const reviewedText = !fixing && mocked.rawReviewText !== undefined
+            ? mocked.rawReviewText
+            : text.replace(
+              '=== INTERNAL NOTE ===\n', `=== INTERNAL NOTE ===\n${JSON.stringify(mocked.reviewDecision)}\n`,
+            );
           mocked.messages.push({ role: 'assistant', stopReason: mocked.reviewStopReason,
             content: [{ type: 'text', text: reviewedText }, ...(mocked.splitReviewText ? [{ type: 'text', text: 'Additional reviewed next step.' }] : [])] });
           return;
@@ -88,7 +91,7 @@ beforeEach(() => {
   mocked.messages = []; mocked.prompts = []; mocked.tools = []; mocked.results.clear();
   mocked.subscriber = undefined; mocked.initial = undefined; mocked.recovery = undefined;
   mocked.initialText = undefined;
-  mocked.review = undefined; mocked.reviewText = undefined; mocked.fixText = undefined; mocked.dispose.mockClear();
+  mocked.review = undefined; mocked.reviewText = undefined; mocked.rawReviewText = undefined; mocked.fixText = undefined; mocked.dispose.mockClear();
   mocked.reviewDecision = { approved: true, claimMode: 'qualified', answersLatestQuestion: true, requestsOnlyMissingDetails: true, usesApplicableEvidence: true };
   mocked.reviewStopReason = undefined; mocked.splitReviewText = false;
   mocked.fileHook = undefined;
@@ -185,6 +188,25 @@ describe('Pi Agent evidence continuation and delivery', () => {
     expect(mocked.prompts).toHaveLength(2);
     expect(mocked.prompts[1]).toMatch(/^Final reply quality review/);
     expect(result.customerReply).toBe('What would you like help with?');
+  });
+
+  it('delivers ticket #5853 cleanly even if the review turn carries over CONVERSATION_ONLY before the review JSON', async () => {
+    mocked.initialText = '=== INTERNAL NOTE ===\nCONVERSATION_ONLY\nRafael provided workspace details only.\n=== CUSTOMER REPLY ===\nHi Rafael, how can we help?';
+    mocked.rawReviewText = [
+      '=== INTERNAL NOTE ===',
+      'CONVERSATION_ONLY',
+      '{"approved":true,"claimMode":"conversation","answersLatestQuestion":true,"requestsOnlyMissingDetails":true,"usesApplicableEvidence":true,"claimEvidence":[]}',
+      'Reviewed Rafael’s form-only message.',
+      '',
+      '=== CUSTOMER REPLY ===',
+      'Hi Rafael, thanks for sharing your workspace details. What can we help you with in Dify?',
+    ].join('\n');
+    const result = await runPiSupportAgent({ ...options, ticketId: 5853, publicReplyAllowed: true, customerMessage: 'Name: Rafael\nPlan: Professional' });
+    expect(mocked.prompts).toHaveLength(2);
+    expect(result.customerReply).toBe('Hi Rafael, thanks for sharing your workspace details. What can we help you with in Dify?');
+    expect(result.reply).toContain('This reply was sent by Dify AI Agent');
+    expect(result.internalNote).toContain('Reviewed Rafael’s form-only message.');
+    expect(result.internalNote).not.toContain('CONVERSATION_ONLY');
   });
 
   it('keeps an earlier question in context when a customer pings support', async () => {
