@@ -32,6 +32,18 @@ describe('discovery within one support run', () => {
     await expect(run.execute('5', {}, AbortSignal.abort())).rejects.toThrow();
   });
 
+  it('does not cache partial discovery responses', async () => {
+    const tool = discovery('list_connections');
+    tool.execute
+      .mockResolvedValueOnce({ details: { structuredContent: { ok: true, data: [], partial: true, skippedServices: ['feishu'] } } })
+      .mockResolvedValueOnce({ details: { structuredContent: { ok: true, data: [{ service: 'feishu', connectionName: 'dify' }] } } });
+    const run = withRunDiscoveryCache(tool);
+    await run.execute('1', {});
+    await run.execute('2', {});
+    await run.execute('3', {});
+    expect(tool.execute).toHaveBeenCalledTimes(2);
+  });
+
   it('executes every business read', async () => {
     const tool = discovery('execute_action');
     const run = withRunDiscoveryCache(tool);

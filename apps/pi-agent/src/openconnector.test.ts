@@ -872,7 +872,12 @@ describe('OpenConnector read-tool directory freshness', () => {
     const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
 
     const connections = await callOpenConnectorTool(config, 'list_connections', {});
-    expect(connections.structuredContent.data).toEqual([{ service: 'linear', connectionName: 'default' }]);
+    expect(connections.structuredContent).toEqual({
+      ok: true,
+      data: [{ service: 'linear', connectionName: 'default' }],
+      partial: true,
+      skippedServices: ['feishu'],
+    });
 
     await callOpenConnectorTool(config, 'search_actions', { service: 'linear', query: '  ', limit: 99 });
     await callOpenConnectorTool(config, 'search_actions', { service: 'linear', limit: 0 });
@@ -890,6 +895,117 @@ describe('OpenConnector read-tool directory freshness', () => {
       .filter(params => params.name === 'list_connections' && params.arguments.service === 'linear')
       .map(params => params.arguments);
     expect(listArgs.at(-1)?.limit).toBe(50);
+
+    // When every service fails, unscoped list_connections throws instead of returning empty data.
+    const allFailFetch = vi.fn(async (_url: string, init: RequestInit) => {
+      const { name } = JSON.parse(String(init.body)).params;
+      if (name === 'list_apps') return mcpResponse({ ok: true, data: [{ service: 'feishu' }, { service: 'linear' }], nextCursor: null });
+      return new Response('upstream unavailable', { status: 500 });
+    });
+    vi.stubGlobal('fetch', allFailFetch);
+    await expect(callOpenConnectorTool(createOpenConnectorServiceConfig('https://allfail.example/mcp', 'token'), 'list_connections', {}))
+      .rejects.toThrow(/500/);
+  });
+
+  it('preserves previous entries for skipped services during a partial refresh without blocking scoped live lookups', async () => {
+    let failFeishu = false;
+    let feishuScopedCalls = 0;
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const request = JSON.parse(String(init.body));
+      if (request.method === 'tools/list') {
+        return sseMcpResponse({ tools: [
+          { name: 'list_connections' }, { name: 'search_actions' },
+          { name: 'get_action_guide' }, { name: 'execute_action' },
+        ] });
+      }
+      const { name, arguments: args } = request.params;
+      if (name === 'list_apps') return mcpResponse({ ok: true, data: [{ service: 'feishu' }, { service: 'linear' }], nextCursor: null });
+      if (name === 'list_connections' && args.service === 'feishu') {
+        feishuScopedCalls++;
+        if (failFeishu) return new Response('upstream unavailable', { status: 500 });
+        return mcpResponse({ ok: true, data: [{ connectionName: 'dify', available: true }], nextCursor: null });
+      }
+      if (name === 'list_connections' && args.service === 'linear') {
+        return mcpResponse({ ok: true, data: [{ connectionName: 'default', available: true }], nextCursor: null });
+      }
+      if (name === 'search_actions' && args.service === 'feishu') {
+        return mcpResponse({ ok: true, data: [{ id: 'feishu.search_docs', operationType: 'read' }], nextCursor: null });
+      }
+      if (name === 'search_actions' && args.service === 'linear') {
+        return mcpResponse({ ok: true, data: [{ id: 'linear.search_issues', operationType: 'read' }], nextCursor: null });
+      }
+      throw new Error(`Unexpected request: ${name} ${JSON.stringify(args)}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
+    const directory = (await discoverOpenConnectorTools(config)).find(tool => tool.name === 'list_read_tools')!;
+
+    // First refresh succeeds completely.
+    await refreshReadToolDirectory(config);
+    expect(await describeReadToolDirectory(config)).toContain('feishu.search_docs');
+
+    // Second refresh hits a Feishu outage: previous Feishu entries are preserved in the prompt directory...
+    failFeishu = true;
+    const partial = await refreshReadToolDirectory(config);
+    expect(partial.map(entry => entry.actionId)).toEqual(['feishu.search_docs', 'linear.search_issues']);
+
+    // ...and once Feishu recovers, a scoped list_read_tools query does a live fetch instead of trusting the partial snapshot.
+    failFeishu = false;
+    const beforeScoped = feishuScopedCalls;
+    const scoped = await directory.execute('call-scoped', { service: 'feishu' });
+    expect(scoped.isError).not.toBe(true);
+    expect(scoped.details.tools.map((t: any) => t.actionId)).toEqual(['feishu.search_docs']);
+    expect(feishuScopedCalls).toBeGreaterThan(beforeScoped);
+  });
+
+  it('aborts in-flight directory refresh without poisoning the shared guide cache for another caller, and uses short denial TTL for policy.allowed=false', async () => {
+    vi.useFakeTimers();
+    try {
+      let releaseGuide!: () => void;
+      const guideGate = new Promise<void>(resolve => { releaseGuide = resolve; });
+      let policyAllowed = false;
+      let guideCalls = 0;
+      const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+        const { name, arguments: args } = JSON.parse(String(init.body)).params;
+        if (name === 'list_apps') return mcpResponse({ ok: true, data: [{ service: 'linear' }], nextCursor: null });
+        if (name === 'list_connections') return mcpResponse({ ok: true, data: [{ connectionName: 'default', available: true }], nextCursor: null });
+        if (name === 'search_actions') {
+          return mcpResponse({ ok: true, data: [{ id: 'linear.list_linear_teams', available: true }], nextCursor: null });
+        }
+        if (name === 'get_action_guide') {
+          guideCalls++;
+          if (guideCalls === 1) await guideGate;
+          return mcpResponse({
+            ok: true,
+            data: { capability: { operationType: 'read', policy: { allowed: policyAllowed } } },
+          });
+        }
+        throw new Error(`Unexpected request: ${name} ${JSON.stringify(args)}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
+
+      const controller = new AbortController();
+      const firstRun = refreshReadToolDirectory(config, controller.signal);
+      const secondRun = refreshReadToolDirectory(config);
+      await vi.waitFor(() => expect(guideCalls).toBe(1));
+
+      controller.abort(new DOMException('Caller cancelled', 'AbortError'));
+      await expect(firstRun).rejects.toThrow(/Caller cancelled|Aborted/);
+
+      releaseGuide();
+      expect(await secondRun).toEqual([]);
+      expect(guideCalls).toBe(1);
+
+      // policy.allowed=false uses the short 5-minute denial TTL; after 6 minutes it re-checks and picks up the grant.
+      policyAllowed = true;
+      vi.advanceTimersByTime(6 * 60_000);
+      const afterGrant = await refreshReadToolDirectory(config);
+      expect(afterGrant.map(entry => entry.actionId)).toEqual(['linear.list_linear_teams']);
+      expect(guideCalls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

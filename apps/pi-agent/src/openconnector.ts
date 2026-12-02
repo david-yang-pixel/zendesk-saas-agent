@@ -84,9 +84,15 @@ type ReadToolEntry = {
   description: string;
   inputSummary?: unknown;
 };
+type DirectorySnapshot = {
+  entries: ReadToolEntry[];
+  partial: boolean;
+  skippedServices: string[];
+  failedGuideKeys: Set<string>;
+};
 const readToolDirectoryCache = new WeakMap<
   McpServiceConfig,
-  Map<string, { expiresAt: number; entries: Promise<ReadToolEntry[]> }>
+  Map<string, { expiresAt: number; snapshot: Promise<DirectorySnapshot> }>
 >();
 
 const CUSTOM_MCP_SERVICE_NAMES: Record<string, string> = {
@@ -368,11 +374,13 @@ async function mapConcurrent<T, R>(
   if (!items.length) return [];
   const results = new Array<R>(items.length);
   let nextIndex = 0;
+  let hasError = false;
   let abortedError: unknown;
   const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     while (nextIndex < items.length) {
-      if (abortedError !== undefined) return;
+      if (hasError) return;
       if (signal?.aborted) {
+        hasError = true;
         abortedError = signal.reason ?? new DOMException('Aborted', 'AbortError');
         return;
       }
@@ -380,13 +388,16 @@ async function mapConcurrent<T, R>(
       try {
         results[index] = await worker(items[index]);
       } catch (error) {
-        if (abortedError === undefined) abortedError = error;
+        if (!hasError) {
+          hasError = true;
+          abortedError = error;
+        }
         return;
       }
     }
   });
   await Promise.all(runners);
-  if (abortedError !== undefined) throw abortedError;
+  if (hasError) throw abortedError;
   return results;
 }
 
@@ -498,8 +509,9 @@ async function isNativeActionReadAllowed(
       expiresAt: now + jitteredTtl(NATIVE_ACTION_CAPABILITY_TTL_MS),
       readAllowed: Promise.resolve(false),
     };
-    // Do not bind a single caller's AbortSignal to the shared cached fetch;
-    // callers race against their own signal below so one abort cannot poison the cache.
+    // Do not bind a single caller's AbortSignal to the shared cached fetch (it remains
+    // bounded by readWithRetry's per-attempt timeout); callers race against their own
+    // signal below so one abort cannot poison the cache for other callers.
     const readAllowed = readWithRetry(boundedSignal => callMcpTool(
       config.endpoint,
       config.apiKey,
@@ -518,11 +530,14 @@ async function isNativeActionReadAllowed(
         throw new Error(String(payload.error?.message || `OpenConnector get_action_guide failed for ${actionId}`));
       }
       const capability = asRecord(asRecord(payload.data)?.capability);
-      if (capability?.policy?.allowed === false) {
+      if (!capability) {
+        throw new Error(`OpenConnector get_action_guide for ${actionId} did not include capability`);
+      }
+      if (capability.policy?.allowed === false) {
         entry.expiresAt = Date.now() + jitteredTtl(NATIVE_ACTION_DENIAL_TTL_MS);
         return false;
       }
-      return capability?.operationType === 'read';
+      return capability.operationType === 'read';
     });
     entry.readAllowed = readAllowed;
     cached = entry;
@@ -566,14 +581,19 @@ export async function callOpenConnectorTool(
     if (services.length > 0 && failed.length === services.length) {
       throw failed[0].error;
     }
-    if (failed.length > 0) {
+    const skippedServices = failed.map(item => item.service);
+    if (skippedServices.length > 0) {
       console.warn(
-        `[OpenConnector] Skipping ${failed.length}/${services.length} services during list_connections:`,
-        failed.map(item => item.service).join(', '),
+        `[OpenConnector] Skipping ${skippedServices.length}/${services.length} services during list_connections:`,
+        skippedServices.join(', '),
       );
     }
     const connections = settled.flatMap(item => item.ok ? item.connections : []);
-    return agentVisibleResult({}, { ok: true, data: connections });
+    return agentVisibleResult({}, {
+      ok: true,
+      data: connections,
+      ...(skippedServices.length > 0 ? { partial: true, skippedServices } : {}),
+    });
   }
 
   if (toolName === 'list_connections' && params.limit !== undefined) {
@@ -725,6 +745,12 @@ export function createOpenConnectorServiceConfig(endpoint: string, apiKey: strin
   return config;
 }
 
+function isPartialDiscoveryResult(result: any): boolean {
+  return result?.structuredContent?.partial === true ||
+    result?.details?.structuredContent?.partial === true ||
+    result?.details?.partial === true;
+}
+
 /** Scope successful discovery responses to the investigation that requested them. */
 export function withRunDiscoveryCache(tool: CustomTool): CustomTool {
   if (!['list_connections', 'get_action_guide', 'search_actions', READ_TOOL_DIRECTORY_NAME].includes(tool.name)) return tool;
@@ -737,7 +763,9 @@ export function withRunDiscoveryCache(tool: CustomTool): CustomTool {
       const key = JSON.stringify(Object.entries(params ?? {}).sort(([a], [b]) => a.localeCompare(b)));
       if (results.has(key)) return structuredClone(results.get(key));
       const result = await tool.execute(id, params, signal);
-      if (!signal?.aborted && result && !result.isError) results.set(key, structuredClone(result));
+      if (!signal?.aborted && result && !result.isError && !isPartialDiscoveryResult(result)) {
+        results.set(key, structuredClone(result));
+      }
       return result;
     },
   };
@@ -779,39 +807,91 @@ function directoryCache(config: McpServiceConfig) {
   return cache;
 }
 
+function sortDirectoryEntries(entries: ReadToolEntry[]): ReadToolEntry[] {
+  return entries.sort((a, b) =>
+    `${a.service}/${a.connectionName}/${a.toolName || a.actionId}`.localeCompare(`${b.service}/${b.connectionName}/${b.toolName || b.actionId}`),
+  );
+}
+
 async function loadReadToolDirectory(
   config: McpServiceConfig,
   service?: string,
   connectionName?: string,
   signal?: AbortSignal,
-): Promise<ReadToolEntry[]> {
+): Promise<DirectorySnapshot> {
   const cache = directoryCache(config);
   const now = Date.now();
-  // A fresh full directory answers every scoped query; the caller applies the scope.
+  // A fresh complete full directory answers every scoped query; a partial
+  // directory never blocks scoped queries from fetching live.
   const full = cache.get(FULL_DIRECTORY_KEY);
-  if (full && full.expiresAt > now) return full.entries;
+  if (full && full.expiresAt > now) {
+    try {
+      const fullSnapshot = await full.snapshot;
+      if (!fullSnapshot.partial) return fullSnapshot;
+    } catch {
+      // Fall through to a live query when the cached full directory failed.
+    }
+  }
   const cacheKey = JSON.stringify([service ?? null, connectionName ?? null]);
   const cached = cache.get(cacheKey);
-  if (cached && cached.expiresAt > now) return cached.entries;
+  if (cached && cached.expiresAt > now) {
+    try {
+      const cachedSnapshot = await cached.snapshot;
+      if (!cachedSnapshot.partial) return cachedSnapshot;
+    } catch {
+      // Fall through to a live query.
+    }
+  }
 
-  const entries = fetchReadToolDirectory(config, service, connectionName, signal);
-  cache.set(cacheKey, { expiresAt: now + READ_TOOL_DIRECTORY_TTL_MS, entries });
-  entries.catch(() => {
-    if (cache.get(cacheKey)?.entries === entries) cache.delete(cacheKey);
-  });
-  return entries;
+  const snapshot = fetchReadToolDirectory(config, service, connectionName, signal);
+  cache.set(cacheKey, { expiresAt: now + READ_TOOL_DIRECTORY_TTL_MS, snapshot });
+  snapshot.then(
+    (resolved) => {
+      if (resolved.partial && cache.get(cacheKey)?.snapshot === snapshot) cache.delete(cacheKey);
+    },
+    () => {
+      if (cache.get(cacheKey)?.snapshot === snapshot) cache.delete(cacheKey);
+    },
+  );
+  return snapshot;
 }
 
 /**
- * Reload the full directory. Only a complete successful load replaces the
- * cached copy, so a failed refresh keeps serving the last good directory.
+ * Reload the full directory. A failed refresh keeps serving the last good
+ * directory; a partial refresh preserves previous entries for skipped services
+ * and failed guide checks while marking the snapshot partial so scoped queries
+ * can still fetch live.
  */
 export async function refreshReadToolDirectory(config: McpServiceConfig, signal?: AbortSignal): Promise<ReadToolEntry[]> {
-  const entries = await fetchReadToolDirectory(config, undefined, undefined, signal);
-  directoryCache(config).set(FULL_DIRECTORY_KEY, {
-    expiresAt: Date.now() + READ_TOOL_DIRECTORY_TTL_MS, entries: Promise.resolve(entries),
+  const cache = directoryCache(config);
+  const previous = cache.get(FULL_DIRECTORY_KEY);
+  const snapshot = await fetchReadToolDirectory(config, undefined, undefined, signal);
+  let merged = snapshot;
+  if (snapshot.partial && previous) {
+    try {
+      const prevSnapshot = await previous.snapshot;
+      const skippedSet = new Set(snapshot.skippedServices);
+      const present = new Set(snapshot.entries.map(entry => `${entry.service}\0${entry.connectionName}\0${entry.toolName || entry.actionId}`));
+      const carried = prevSnapshot.entries.filter(entry => {
+        const key = `${entry.service}\0${entry.connectionName}\0${entry.toolName || entry.actionId}`;
+        if (present.has(key)) return false;
+        return skippedSet.has(entry.service) || snapshot.failedGuideKeys.has(`${entry.connectionName}\0${entry.actionId}`);
+      });
+      if (carried.length) {
+        merged = {
+          ...snapshot,
+          entries: sortDirectoryEntries([...snapshot.entries, ...carried]),
+        };
+      }
+    } catch {
+      // Previous entry rejected; keep the new partial snapshot as-is.
+    }
+  }
+  cache.set(FULL_DIRECTORY_KEY, {
+    expiresAt: Date.now() + READ_TOOL_DIRECTORY_TTL_MS,
+    snapshot: Promise.resolve(merged),
   });
-  return entries;
+  return merged.entries;
 }
 
 /** Prewarm the directory now and keep it fresh in the background. Returns a stop function. */
@@ -854,7 +934,7 @@ export async function describeReadToolDirectory(config: McpServiceConfig): Promi
   if (!full || full.expiresAt <= Date.now()) return undefined;
   let entries: ReadToolEntry[];
   try {
-    entries = await full.entries;
+    entries = (await full.snapshot).entries;
   } catch {
     return undefined;
   }
@@ -892,10 +972,18 @@ async function fetchReadToolDirectory(
   service?: string,
   connectionName?: string,
   signal?: AbortSignal,
-): Promise<ReadToolEntry[]> {
-  const connections = service
-    ? await listConnectionsForService(config, service, signal)
-    : parseOpenConnectorResult(await callOpenConnectorTool(config, 'list_connections', {}, signal)).data;
+): Promise<DirectorySnapshot> {
+  let connections: unknown;
+  let skippedServices: string[] = [];
+  if (service) {
+    connections = await listConnectionsForService(config, service, signal);
+  } else {
+    const payload = parseOpenConnectorResult(await callOpenConnectorTool(config, 'list_connections', {}, signal));
+    connections = payload.data;
+    if (Array.isArray(payload.skippedServices)) {
+      skippedServices = payload.skippedServices.filter((item: unknown): item is string => typeof item === 'string');
+    }
+  }
   if (!Array.isArray(connections)) throw new Error('OpenConnector did not return a connection list');
   const allowedConnections = connections.filter(connection => !connectionName || connection.connectionName === connectionName);
   const customConnections: string[] = [];
@@ -910,6 +998,7 @@ async function fetchReadToolDirectory(
     }
   }
 
+  const failedGuideKeys = new Set<string>();
   // Connections are independent: catalog them concurrently. Pages of one
   // native service stay sequential because each needs the previous cursor.
   const customEntries = customConnections.map(async (customConnection): Promise<ReadToolEntry[]> => {
@@ -979,8 +1068,8 @@ async function fetchReadToolDirectory(
       cursor = nextCursor;
     } while (cursor);
     if (needsGuideCheck.length) {
+      let failedCount = 0;
       const checks = await mapConcurrent(needsGuideCheck, NATIVE_CAPABILITY_CONCURRENCY, async candidate => {
-        signal?.throwIfAborted();
         try {
           return {
             candidate,
@@ -988,9 +1077,14 @@ async function fetchReadToolDirectory(
           };
         } catch (error) {
           if (signal?.aborted) throw error;
+          failedCount++;
+          failedGuideKeys.add(`${candidate.connectionName}\0${candidate.actionId}`);
           return { candidate, allowed: false };
         }
       }, signal);
+      if (failedCount > 0) {
+        console.warn(`[OpenConnector] Skipped ${failedCount}/${needsGuideCheck.length} ${nativeService} actions after get_action_guide failure`);
+      }
       for (const { candidate, allowed } of checks) {
         if (!allowed) continue;
         entries.push({
@@ -1003,10 +1097,13 @@ async function fetchReadToolDirectory(
     }
     return entries;
   });
-  const entries = (await Promise.all([...customEntries, ...nativeEntries])).flat();
-  return entries.sort((a, b) =>
-    `${a.service}/${a.connectionName}/${a.toolName || a.actionId}`.localeCompare(`${b.service}/${b.connectionName}/${b.toolName || b.actionId}`),
-  );
+  const entries = sortDirectoryEntries((await Promise.all([...customEntries, ...nativeEntries])).flat());
+  return {
+    entries,
+    partial: skippedServices.length > 0 || failedGuideKeys.size > 0,
+    skippedServices,
+    failedGuideKeys,
+  };
 }
 
 function createReadToolDirectoryTool(config: McpServiceConfig): CustomTool {
@@ -1035,8 +1132,8 @@ function createReadToolDirectoryTool(config: McpServiceConfig): CustomTool {
         const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
         const offset = input.offset === undefined ? 0 : input.offset;
         if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('OpenConnector directory offset must be a non-negative integer');
-        const allEntries = await loadReadToolDirectory(config, service, connectionName, signal);
-        const matching = allEntries.filter(entry =>
+        const snapshot = await loadReadToolDirectory(config, service, connectionName, signal);
+        const matching = snapshot.entries.filter(entry =>
           (!service || entry.service === service) && (!connectionName || entry.connectionName === connectionName) &&
           (!terms.length || terms.some(term => `${entry.actionId} ${entry.toolName ?? ''} ${entry.description}`.toLowerCase().includes(term))),
         );
@@ -1044,6 +1141,7 @@ function createReadToolDirectoryTool(config: McpServiceConfig): CustomTool {
           total: matching.length,
           offset,
           nextOffset: offset + READ_TOOL_PAGE_SIZE < matching.length ? offset + READ_TOOL_PAGE_SIZE : null,
+          ...(snapshot.partial ? { partial: true, ...(snapshot.skippedServices.length ? { skippedServices: snapshot.skippedServices } : {}) } : {}),
           tools: matching.slice(offset, offset + READ_TOOL_PAGE_SIZE).map(entry => ({
             service: entry.service,
             connectionName: entry.connectionName,
