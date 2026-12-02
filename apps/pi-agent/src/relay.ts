@@ -8,6 +8,65 @@ export interface RelaySendResult {
   total_duration_ms?: number;
 }
 
+export type RelayPrepareStatus =
+  | 'prepared'
+  | 'already_prepared'
+  | 'busy'
+  | 'disabled'
+  | 'login_required'
+  | 'prepare_failed'
+  | 'unsupported';
+
+export interface RelayPrepareResult {
+  ok: boolean;
+  ticket_id: number;
+  status: RelayPrepareStatus | string;
+  reused_page?: boolean;
+  current_url?: string | null;
+  error?: string | null;
+  timings?: Record<string, number> | null;
+  total_duration_ms?: number;
+}
+
+export interface RelayPrepareOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface RelayReleasePrepareResult {
+  ok: boolean;
+  ticket_id: number;
+  released: boolean;
+}
+
+const DEFAULT_PREPARE_TIMEOUT_MS = 65_000;
+const DEFAULT_RELEASE_TIMEOUT_MS = 5_000;
+
+function withRequestTimeout(
+  callerSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    },
+  };
+}
+
 export interface RelaySendOptions {
   signal?: AbortSignal;
   /**
@@ -110,4 +169,105 @@ export async function sendBrowserRelay(
   }
 
   return { ...data, ticket_id: ticketId, total_duration_ms: duration };
+}
+
+export async function prepareBrowserRelay(
+  relayUrl: string,
+  apiKey: string,
+  ticketId: number,
+  options: RelayPrepareOptions = {},
+): Promise<RelayPrepareResult> {
+  if (!Number.isSafeInteger(ticketId) || ticketId <= 0) {
+    throw new Error('Invalid ticket ID');
+  }
+  const normalizedUrl = relayUrl.replace(/\/+$/, '') + '/prepare';
+  const start = Date.now();
+  const { signal, cleanup } = withRequestTimeout(
+    options.signal,
+    options.timeoutMs ?? DEFAULT_PREPARE_TIMEOUT_MS,
+  );
+  try {
+    const res = await fetch(normalizedUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({ ticket_id: ticketId }),
+      signal,
+      redirect: 'error',
+    });
+    const duration = Date.now() - start;
+    if (res.status === 404 || res.status === 405) {
+      return {
+        ok: false,
+        ticket_id: ticketId,
+        status: 'unsupported',
+        error: `http_${res.status}`,
+        total_duration_ms: duration,
+      };
+    }
+    if (!res.ok) {
+      throw new Error(`Browser relay prepare failed with HTTP ${res.status}`);
+    }
+    const data = await res.json() as (Omit<RelayPrepareResult, 'ticket_id'> & { ticket_id?: unknown }) | null;
+    if (!data || typeof data.status !== 'string') {
+      return {
+        ok: false,
+        ticket_id: ticketId,
+        status: 'prepare_failed',
+        error: 'invalid_response',
+        total_duration_ms: duration,
+      };
+    }
+    return {
+      ...data,
+      ok: data.ok === true,
+      ticket_id: ticketId,
+      status: data.status,
+      total_duration_ms: duration,
+    };
+  } finally {
+    cleanup();
+  }
+}
+
+export async function releaseBrowserRelayPrepare(
+  relayUrl: string,
+  apiKey: string,
+  ticketId: number,
+  options: RelayPrepareOptions = {},
+): Promise<RelayReleasePrepareResult> {
+  if (!Number.isSafeInteger(ticketId) || ticketId <= 0) {
+    throw new Error('Invalid ticket ID');
+  }
+  const normalizedUrl = `${relayUrl.replace(/\/+$/, '')}/prepare/${encodeURIComponent(String(ticketId))}`;
+  const { signal, cleanup } = withRequestTimeout(
+    options.signal,
+    options.timeoutMs ?? DEFAULT_RELEASE_TIMEOUT_MS,
+  );
+  try {
+    const res = await fetch(normalizedUrl, {
+      method: 'DELETE',
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+      },
+      signal,
+      redirect: 'error',
+    });
+    if (res.status === 404 || res.status === 405) {
+      return { ok: false, ticket_id: ticketId, released: false };
+    }
+    if (!res.ok) {
+      throw new Error(`Browser relay prepare release failed with HTTP ${res.status}`);
+    }
+    const data = await res.json() as { ok?: unknown; released?: unknown } | null;
+    return {
+      ok: data?.ok === true,
+      ticket_id: ticketId,
+      released: Boolean(data?.released),
+    };
+  } finally {
+    cleanup();
+  }
 }

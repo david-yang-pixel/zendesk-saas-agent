@@ -93,12 +93,19 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
     vi.stubEnv('SERVICE_PORT', '0');
     vi.stubEnv('CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME', 'test');
     vi.stubEnv('CASEWORK_BROWSER_RELAY_URL', 'https://relay.example');
+    vi.stubEnv('CASEWORK_BROWSER_RELAY_API_KEY', 'test-relay-key');
     vi.stubEnv('FEISHU_WEBHOOK_URL', 'https://alerts.example');
     vi.stubEnv('CASEWORK_WORKER_CONCURRENCY', '1');
     vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
       if (url === 'https://alerts.example') {
         alerts.push(JSON.parse(String(init.body)));
         return Response.json({ code: 0 });
+      }
+      if (url === 'https://relay.example/prepare' && init.method === 'POST') {
+        return Response.json({ ok: true, ticket_id: ticketId, status: 'prepared' });
+      }
+      if (url === `https://relay.example/prepare/${ticketId}` && init.method === 'DELETE') {
+        return Response.json({ ok: true, ticket_id: ticketId, released: true });
       }
       if (url !== 'https://relay.example/send') throw new Error(`Unexpected fetch ${url}`);
       outbound.push(JSON.parse(String(init.body)));

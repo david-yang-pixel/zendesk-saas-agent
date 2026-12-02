@@ -27,6 +27,15 @@ function workerJob(overrides: Record<string, unknown>) {
     deferUnconfirmedConversation: vi.fn(async () => false), WORKER_ID: 'worker-test',
     completePreviouslySentPublicJob: async () => false,
     describeReadToolDirectory: async () => undefined,
+    BROWSER_RELAY_URL: '',
+    BROWSER_RELAY_KEY: '',
+    BROWSER_RELAY_PREWARM_ENABLED: true,
+    prepareBrowserRelay: vi.fn(async (_url: string, _key: string, ticketId: number) => ({
+      ok: true, ticket_id: ticketId, status: 'prepared',
+    })),
+    releaseBrowserRelayPrepare: vi.fn(async (_url: string, _key: string, ticketId: number) => ({
+      ok: true, ticket_id: ticketId, released: true,
+    })),
     ...overrides,
   };
   const source = fs.readFileSync(new URL('./worker.ts', import.meta.url), 'utf8');
@@ -687,5 +696,273 @@ it('detects local human takeover every 1s without adding Zendesk metadata load o
   } finally {
     warn.mockRestore();
     log.mockRestore();
+  }
+});
+
+it('prewarms relay in parallel with public investigation without blocking agent start or releasing after confirmed send', async () => {
+  vi.useFakeTimers();
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    let prewarmSignal: AbortSignal | undefined;
+    let resolvePrewarm!: (val: { ok: boolean; ticket_id: number; status: string }) => void;
+    const prepareBrowserRelay = vi.fn((_url: string, _key: string, _ticketId: number, opts?: { signal?: AbortSignal }) => {
+      prewarmSignal = opts?.signal;
+      return new Promise<{ ok: boolean; ticket_id: number; status: string }>(resolve => {
+        resolvePrewarm = resolve;
+      });
+    });
+    const releaseBrowserRelayPrepare = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: true }));
+    const runPiSupportAgent = vi.fn(async () => {
+      // Prewarm is already in-flight before agent reasoning runs, without blocking agent start.
+      expect(prepareBrowserRelay).toHaveBeenCalledExactlyOnceWith(
+        'https://relay.test', 'relay-key', 5868, expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+      resolvePrewarm({ ok: true, ticket_id: 5868, status: 'prepared' });
+      return { reply: 'done', trace: { toolCalls: [], rounds: [], totalDurationMs: 5 } };
+    });
+    const process = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled: async () => false,
+      getTicketDetails: vi.fn(async () => ({
+        isAlreadyAnswered: false, hasRequestedHuman: false, message: 'help',
+        readCustomerMessages: [{ cursors: ['messaging:m1'] }],
+        unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'help', attachments: [] }],
+        visibleCustomerCursors: new Set(['messaging:m1']),
+      })),
+      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [], runPiSupportAgent,
+      sendBrowserRelay: vi.fn(async () => ({ ok: true, status: 'sent', ticket_id: 5868 })),
+      deliverWithCustomerCoverage: vi.fn(async (_p, _o, deliver) => ({
+        outcome: 'delivered', deliveryId: 'd1', delivery: await deliver('d1', 'done'), jobStatus: 'completed',
+      })),
+      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
+      prepareBrowserRelay, releaseBrowserRelayPrepare,
+      recordJobOutcome: vi.fn(), markJobCancelled: vi.fn(), markJobFailed: vi.fn(),
+      sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    });
+
+    await process({ job_id: 'job-prewarm-ok', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    expect(prepareBrowserRelay).toHaveBeenCalledOnce();
+    expect(releaseBrowserRelayPrepare).not.toHaveBeenCalled();
+    expect(prewarmSignal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    log.mockRestore();
+  }
+});
+
+it('skips relay prewarm for operator mentions, disabled prewarm flag, or model cooldown', async () => {
+  vi.useFakeTimers();
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const prepareBrowserRelay = vi.fn(async () => ({ ok: true, ticket_id: 5868, status: 'prepared' }));
+    const releaseBrowserRelayPrepare = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: false }));
+
+    const mentionProcess = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2,
+      pool: { query: vi.fn(async () => ({ rows: [{ payload: { body: '@agent check' } }] })) },
+      isTicketHumanCancelled: async () => false,
+      getTicketDetails: async () => ({ isAlreadyAnswered: false, hasRequestedHuman: false, message: 'hi' }),
+      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [],
+      runPiSupportAgent: async () => ({ reply: '', customerReply: 'draft', operatorAnswer: 'note', trace: { toolCalls: [] } }),
+      deliverInternalDraft: async () => ({ channel: 'zendesk-internal-note', status: 'sent' }),
+      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
+      prepareBrowserRelay, releaseBrowserRelayPrepare,
+      recordJobOutcome: vi.fn(), markJobSucceeded: vi.fn(), markJobFailed: vi.fn(),
+      ZENDESK_BASE_URL: 'https://zd.test', ZENDESK_EMAIL: 'a@b.test', ZENDESK_API_TOKEN: 't',
+    });
+    await mentionProcess({ job_id: 'job-mention', ticket_id: 5868, event_id: 'mention:1', is_operator_mention: true }, new AbortController());
+
+    const disabledProcess = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled: async () => false,
+      getTicketDetails: async () => ({
+        isAlreadyAnswered: false, hasRequestedHuman: false, message: 'hi',
+        readCustomerMessages: [{ cursors: ['messaging:m1'] }],
+        unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'hi', attachments: [] }],
+        visibleCustomerCursors: new Set(['messaging:m1']),
+      }),
+      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [],
+      runPiSupportAgent: async () => ({ reply: 'ok', trace: { toolCalls: [] } }),
+      deliverWithCustomerCoverage: async () => ({ outcome: 'delivered', deliveryId: 'd1', delivery: {}, jobStatus: 'completed' }),
+      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
+      BROWSER_RELAY_PREWARM_ENABLED: false,
+      prepareBrowserRelay, releaseBrowserRelayPrepare,
+      recordJobOutcome: vi.fn(), markJobFailed: vi.fn(),
+    });
+    await disabledProcess({ job_id: 'job-disabled', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+
+    const cooldownProcess = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled: async () => false,
+      getTicketDetails: async () => ({
+        isAlreadyAnswered: false, hasRequestedHuman: false, message: 'hi',
+        readCustomerMessages: [{ cursors: ['messaging:m1'] }],
+        visibleCustomerCursors: new Set(['messaging:m1']),
+      }),
+      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      prepareModelEndpoint: async () => ({ outcome: 'postponed', observedWindowId: 'w' }),
+      openConnectorService: {}, allTools: [],
+      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
+      prepareBrowserRelay, releaseBrowserRelayPrepare,
+      recordJobOutcome: vi.fn(), markJobFailed: vi.fn(),
+    });
+    await cooldownProcess({ job_id: 'job-cooldown', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+
+    expect(prepareBrowserRelay).not.toHaveBeenCalled();
+    expect(releaseBrowserRelayPrepare).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    log.mockRestore();
+  }
+});
+
+it('releases prewarmed tab exactly once on human takeover and aborts in-flight prepare', async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    let humanCancelled = false;
+    let prewarmSignal: AbortSignal | undefined;
+    const prepareBrowserRelay = vi.fn((_url: string, _key: string, _ticketId: number, opts?: { signal?: AbortSignal }) => {
+      prewarmSignal = opts?.signal;
+      return new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    });
+    const releaseBrowserRelayPrepare = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: true }));
+    const abortController = new AbortController();
+    const runPiSupportAgent = vi.fn(async (opts: any) => {
+      await new Promise<void>(resolve => opts.abortSignal.addEventListener('abort', () => resolve(), { once: true }));
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      throw err;
+    });
+    const process = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled: async () => humanCancelled,
+      getTicketDetails: vi.fn(async () => ({
+        isAlreadyAnswered: false, hasRequestedHuman: false, message: 'check logs',
+        readCustomerMessages: [{ cursors: ['messaging:m1'] }], visibleCustomerCursors: new Set(['messaging:m1']),
+      })),
+      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [], runPiSupportAgent,
+      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
+      prepareBrowserRelay, releaseBrowserRelayPrepare,
+      recordJobOutcome: vi.fn(), markJobCancelled: vi.fn(), markJobFailed: vi.fn(),
+      sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    });
+
+    const running = process({ job_id: 'job-takeover-release', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, abortController);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(prepareBrowserRelay).toHaveBeenCalledOnce();
+    expect(releaseBrowserRelayPrepare).not.toHaveBeenCalled();
+
+    humanCancelled = true;
+    await vi.advanceTimersByTimeAsync(1000);
+    await running;
+
+    expect(prewarmSignal?.aborted).toBe(true);
+    expect(releaseBrowserRelayPrepare).toHaveBeenCalledExactlyOnceWith('https://relay.test', 'relay-key', 5868);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    warn.mockRestore();
+    log.mockRestore();
+  }
+});
+
+it('releases prewarm on agent error, skips release when relay reported unsupported, and protects a successor job', async () => {
+  vi.useFakeTimers();
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const baseDetails = async () => ({
+      isAlreadyAnswered: false, hasRequestedHuman: false, message: 'help',
+      readCustomerMessages: [{ cursors: ['messaging:m1'] }],
+      unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'help', attachments: [] }],
+      visibleCustomerCursors: new Set(['messaging:m1']),
+    });
+
+    // 1) Prewarm fails with network error: job still delivers cleanly (best-effort).
+    const releaseOnOk = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: false }));
+    const deliverOnOk = vi.fn(async () => ({ outcome: 'delivered', deliveryId: 'd1', delivery: {}, jobStatus: 'completed' }));
+    const markJobFailedOnOk = vi.fn();
+    const okProcess = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled: async () => false, getTicketDetails: baseDetails,
+      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [],
+      runPiSupportAgent: async () => ({ reply: 'ok', trace: { toolCalls: [] } }),
+      deliverWithCustomerCoverage: deliverOnOk,
+      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
+      prepareBrowserRelay: vi.fn(async () => { throw new Error('relay unreachable'); }),
+      releaseBrowserRelayPrepare: releaseOnOk,
+      recordJobOutcome: vi.fn(), markJobCancelled: vi.fn(), markJobFailed: markJobFailedOnOk,
+      sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    });
+    await okProcess({ job_id: 'job-prewarm-neterr', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    expect(deliverOnOk).toHaveBeenCalledOnce();
+    expect(markJobFailedOnOk).not.toHaveBeenCalled();
+    expect(releaseOnOk).not.toHaveBeenCalled();
+
+    // 2) Agent fails after successful prewarm -> releases tab in finally.
+    const releaseOnFail = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: true }));
+    const failProcess = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled: async () => false, getTicketDetails: baseDetails,
+      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [],
+      runPiSupportAgent: async () => { throw new Error('model crashed'); },
+      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
+      prepareBrowserRelay: vi.fn(async () => ({ ok: true, ticket_id: 5868, status: 'prepared' })),
+      releaseBrowserRelayPrepare: releaseOnFail,
+      recordJobOutcome: vi.fn(), markJobFailed: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    });
+    await failProcess({ job_id: 'job-agent-fail', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    expect(releaseOnFail).toHaveBeenCalledExactlyOnceWith('https://relay.test', 'relay-key', 5868);
+
+    // 3) Older relay returned unsupported -> no unnecessary DELETE on failure.
+    const releaseOnUnsupported = vi.fn(async () => ({ ok: false, ticket_id: 5868, released: false }));
+    const unsupportedProcess = workerJob({
+      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled: async () => false, getTicketDetails: baseDetails,
+      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [],
+      runPiSupportAgent: async () => {
+        await Promise.resolve();
+        throw new Error('model crashed');
+      },
+      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
+      prepareBrowserRelay: vi.fn(async () => ({ ok: false, ticket_id: 5868, status: 'unsupported' })),
+      releaseBrowserRelayPrepare: releaseOnUnsupported,
+      recordJobOutcome: vi.fn(), markJobFailed: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    });
+    await unsupportedProcess({ job_id: 'job-unsupported', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    expect(releaseOnUnsupported).not.toHaveBeenCalled();
+
+    // 4) Successor job for the same ticket already active -> finishing job does NOT release successor's tab.
+    const activeJobs = new Map([['w2', { jobId: 'job-successor', ticketId: 5868 }]]);
+    const releaseWithSuccessor = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: true }));
+    const supersededProcess = workerJob({
+      activeJobs, MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
+      isTicketHumanCancelled: async () => false, getTicketDetails: baseDetails,
+      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
+      openConnectorService: {}, allTools: [],
+      runPiSupportAgent: async () => { throw new Error('old run failed'); },
+      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
+      prepareBrowserRelay: vi.fn(async () => ({ ok: true, ticket_id: 5868, status: 'prepared' })),
+      releaseBrowserRelayPrepare: releaseWithSuccessor,
+      recordJobOutcome: vi.fn(), markJobFailed: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    });
+    await supersededProcess({ job_id: 'job-old', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    expect(releaseWithSuccessor).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    errorSpy.mockRestore();
+    warnSpy.mockRestore();
+    logSpy.mockRestore();
   }
 });

@@ -16,7 +16,7 @@ import { ModelTurnTimeout } from './model-turn-watchdog.js';
 import { runPiSupportAgent } from './agent.js';
 import { ModelConfig, parseModelConfig } from './model-config.js';
 import { sumRoundTokens } from './round-telemetry.js';
-import { findPublicDeliveryEvidence, sendBrowserRelay } from './relay.js';
+import { findPublicDeliveryEvidence, prepareBrowserRelay, releaseBrowserRelayPrepare, sendBrowserRelay } from './relay.js';
 import { loadConversation } from './conversation.js';
 import { deliverInternalDraft, formatInternalDraft } from './internal-draft-delivery.js';
 import { detectCustomerLanguage } from './reply-policy.js';
@@ -89,6 +89,9 @@ const rawDbUrl = cleanEnv(process.env.DATABASE_URL);
 const DATABASE_URL = rawDbUrl.replace(/^postgresql\+[a-zA-Z0-9_]+:\/\//, 'postgresql://');
 const BROWSER_RELAY_URL = cleanEnv(process.env.CASEWORK_BROWSER_RELAY_URL) || 'https://zendesk.smlershou.top/zendesk-browser-relay';
 const BROWSER_RELAY_KEY = cleanEnv(process.env.CASEWORK_BROWSER_RELAY_API_KEY);
+const BROWSER_RELAY_PREWARM_ENABLED = !/^(?:0|false|no|off)$/i.test(
+  cleanEnv(process.env.CASEWORK_BROWSER_RELAY_PREWARM_ENABLED) || 'true',
+);
 const ZENDESK_BASE_URL = cleanEnv(process.env.ZENDESK_BASE_URL);
 const ZENDESK_EMAIL = cleanEnv(process.env.ZENDESK_EMAIL);
 const ZENDESK_API_TOKEN = cleanEnv(process.env.ZENDESK_API_TOKEN);
@@ -423,9 +426,62 @@ async function main() {
       job.event_id?.startsWith('mention:') ||
       job.expected_event_id?.startsWith('mention:')
     );
+    const publicReplyAllowed = !isMentionJob;
 
     let activeTrace: any = null;
     let monitorTimer: ReturnType<typeof setInterval> | undefined;
+    let prewarmAbort: AbortController | undefined;
+    let prewarmNeedsRelease = false;
+    let prewarmReleasePromise: Promise<void> | undefined;
+
+    const hasOtherActiveJobForTicket = () => {
+      for (const ctx of activeJobs.values()) {
+        if (ctx.ticketId === job.ticket_id && ctx.jobId !== job.job_id) return true;
+      }
+      return false;
+    };
+
+    const releasePrewarm = (reason: string): Promise<void> => {
+      prewarmAbort?.abort();
+      if (prewarmReleasePromise) return prewarmReleasePromise;
+      if (!prewarmNeedsRelease) return Promise.resolve();
+      prewarmNeedsRelease = false;
+      if (hasOtherActiveJobForTicket()) return Promise.resolve();
+      prewarmReleasePromise = releaseBrowserRelayPrepare(BROWSER_RELAY_URL, BROWSER_RELAY_KEY, job.ticket_id)
+        .then(result => {
+          if (result.released) {
+            console.log(`[Worker] Released prewarmed relay tab for ticket #${job.ticket_id} (${reason}).`);
+          }
+        })
+        .catch((err: any) => {
+          console.warn(`[Worker] Failed to release prewarmed relay tab for ticket #${job.ticket_id} (${reason}):`, err?.message ?? err);
+        });
+      return prewarmReleasePromise;
+    };
+
+    const startPrewarm = () => {
+      if (!publicReplyAllowed || !BROWSER_RELAY_PREWARM_ENABLED || !BROWSER_RELAY_URL || !BROWSER_RELAY_KEY) return;
+      prewarmAbort = new AbortController();
+      prewarmNeedsRelease = true;
+      void prepareBrowserRelay(BROWSER_RELAY_URL, BROWSER_RELAY_KEY, job.ticket_id, {
+        signal: prewarmAbort.signal,
+      })
+        .then(result => {
+          if (!result.ok) {
+            // Relay keeps a tab open only when it confirms prepared / already_prepared.
+            prewarmNeedsRelease = false;
+          }
+          console.log(
+            `[Worker] Browser relay prewarm for ticket #${job.ticket_id}: status=${result.status}` +
+            `${result.total_duration_ms !== undefined ? ` (${result.total_duration_ms}ms)` : ''}` +
+            `${result.error ? ` error=${result.error}` : ''}`,
+          );
+        })
+        .catch((err: any) => {
+          if (prewarmAbort?.signal.aborted) return;
+          console.warn(`[Worker] Browser relay prewarm failed for ticket #${job.ticket_id}:`, err?.message ?? err);
+        });
+    };
 
     // The job is cancelled once a newer customer message is seen; queueing the
     // successor is follow-up work. If it fails, the run is still cancelled (not
@@ -556,7 +612,6 @@ async function main() {
 
       // If this is a mention job, extract the operator's note instructions
       let effectiveCustomerMessage = initialDetails.message;
-      const publicReplyAllowed = !isMentionJob;
       if (isMentionJob) {
         try {
           const evRes = await pool.query(
@@ -596,6 +651,7 @@ async function main() {
         stopReason ??= reason;
         stopDetails ??= details;
         if (abort) abortController.abort();
+        void releasePrewarm(reason);
       };
       // Monitor reads and the final check never overlap.
       let readQueue: Promise<unknown> = Promise.resolve();
@@ -799,6 +855,9 @@ async function main() {
         const lease = { jobId: job.job_id, ticketId: job.ticket_id, leaseOwner: job.lease_owner };
         const preparation = await prepareModelEndpoint(pool, endpointKey, lease);
         if (preparation.outcome !== 'ready') return;
+        // Prewarm the Zendesk ticket tab in parallel with investigation so /send
+        // can reuse the hydrated composer. Strictly read-only and best-effort.
+        startPrewarm();
         console.log(`[Worker] Running Pi Agent for ticket #${job.ticket_id} (Model: ${modelConfig.model}${isMentionJob ? ', Trigger: operator mention' : ''})`);
         const toolDirectory = await describeReadToolDirectory(openConnectorService);
         // Public jobs continue the latest complete investigation of this ticket
@@ -1073,6 +1132,8 @@ async function main() {
         return;
       }
 
+      // Browser Relay closes the ticket tab on a confirmed /send.
+      prewarmNeedsRelease = false;
       console.log(`[Worker] Confirmed public delivery ${delivered.deliveryId} for ticket #${job.ticket_id}`);
       await recordJobOutcome({
         jobId: job.job_id, ticketId: job.ticket_id, generation: job.generation,
@@ -1107,6 +1168,7 @@ async function main() {
     } finally {
       clearInterval(monitorTimer);
       clearInterval(leaseTimer);
+      await releasePrewarm('job_exit');
     }
   }
 
