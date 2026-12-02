@@ -294,7 +294,7 @@ export function extractDualTrackOutputs(rawText: string): DualTrackOutput {
     let internalContent = section(internalIdx, internalMarker);
     const preambleDecision = rawText.substring(0, Math.min(...starts)).split('\n')
       .map(line => line.trim()).find(isReviewDecisionLine);
-    if (preambleDecision && !isReviewDecisionLine(internalContent.split('\n')[0].trim())) {
+    if (preambleDecision && !isReviewDecisionLine(splitReviewDecisionLine(internalContent).decisionLine)) {
       internalContent = `${preambleDecision}\n${internalContent}`.trim();
     }
     return {

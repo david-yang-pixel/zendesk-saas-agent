@@ -52,7 +52,7 @@ it('fails closed on missing, rejected or unsupported review decisions', () => {
   expect(validateReplyReview(JSON.stringify({ approved: true, claimMode: 'qualified', answersLatestQuestion: true,
     requestsOnlyMissingDetails: true, usesApplicableEvidence: true, avoidsRepeatingAttempted: true, providesActionableNextStep: true }) + '\nSome note', new Set())).toBe('Some note');
   expect(validateReplyReview(
-    'CONVERSATION_ONLY\n' + JSON.stringify({
+    '\nCONVERSATION_ONLY\nCONVERSATION_ONLY\n\n' + JSON.stringify({
       approved: true, claimMode: 'conversation', answersLatestQuestion: true,
       requestsOnlyMissingDetails: true, usesApplicableEvidence: true, claimEvidence: [],
     }) + '\nReviewed form-only contact message.',

@@ -59,7 +59,15 @@ const CONNECTION_LIST_PAGE_SIZE = 50;
 const ACTION_SEARCH_PAGE_SIZE = 20;
 // Directory-time native action classification cache; execute_action still checks live get_action_guide.
 const NATIVE_ACTION_CAPABILITY_TTL_MS = 60 * 60_000;
+const NATIVE_ACTION_DENIAL_TTL_MS = 5 * 60_000;
 const NATIVE_CAPABILITY_CONCURRENCY = 6;
+const DEFINITIVE_GUIDE_DENIAL_CODES = new Set([
+  'connection_operation_not_allowed',
+  'connection_not_allowed',
+  'action_not_allowed',
+  'unknown_action',
+  'policy_denied',
+]);
 const customMcpToolCache = new WeakMap<
   McpServiceConfig,
   Map<string, { expiresAt: number; tools: Promise<any[]> }>
@@ -355,18 +363,53 @@ async function mapConcurrent<T, R>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T) => Promise<R>,
+  signal?: AbortSignal,
 ): Promise<R[]> {
   if (!items.length) return [];
   const results = new Array<R>(items.length);
   let nextIndex = 0;
+  let abortedError: unknown;
   const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     while (nextIndex < items.length) {
+      if (abortedError !== undefined) return;
+      if (signal?.aborted) {
+        abortedError = signal.reason ?? new DOMException('Aborted', 'AbortError');
+        return;
+      }
       const index = nextIndex++;
-      results[index] = await worker(items[index]);
+      try {
+        results[index] = await worker(items[index]);
+      } catch (error) {
+        if (abortedError === undefined) abortedError = error;
+        return;
+      }
     }
   });
   await Promise.all(runners);
+  if (abortedError !== undefined) throw abortedError;
   return results;
+}
+
+function clampPageLimit(limit: unknown, max: number): number | undefined {
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) return undefined;
+  return Math.min(Math.max(1, Math.trunc(limit)), max);
+}
+
+function jitteredTtl(baseMs: number): number {
+  return Math.round(baseMs * (0.9 + Math.random() * 0.2));
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      error => { signal.removeEventListener('abort', onAbort); reject(error); },
+    );
+  });
 }
 
 function nextPageCursor(payload: Record<string, any>): string | undefined {
@@ -441,6 +484,7 @@ async function isNativeActionReadAllowed(
   connectionName: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
+  signal?.throwIfAborted();
   let cache = nativeActionCapabilityCache.get(config);
   if (!cache) {
     cache = new Map();
@@ -450,6 +494,12 @@ async function isNativeActionReadAllowed(
   const now = Date.now();
   let cached = cache.get(cacheKey);
   if (!cached || cached.expiresAt <= now) {
+    const entry = {
+      expiresAt: now + jitteredTtl(NATIVE_ACTION_CAPABILITY_TTL_MS),
+      readAllowed: Promise.resolve(false),
+    };
+    // Do not bind a single caller's AbortSignal to the shared cached fetch;
+    // callers race against their own signal below so one abort cannot poison the cache.
     const readAllowed = readWithRetry(boundedSignal => callMcpTool(
       config.endpoint,
       config.apiKey,
@@ -457,19 +507,31 @@ async function isNativeActionReadAllowed(
       { actionId, connectionName },
       boundedSignal,
       config.protocolVersion,
-    ), signal).then((guide) => {
+    )).then((guide) => {
       const payload = parseJsonTextResult(guide);
-      if (payload.ok !== true) return false;
+      if (payload.ok !== true) {
+        const code = typeof payload.error?.code === 'string' ? payload.error.code : '';
+        if (DEFINITIVE_GUIDE_DENIAL_CODES.has(code)) {
+          entry.expiresAt = Date.now() + jitteredTtl(NATIVE_ACTION_DENIAL_TTL_MS);
+          return false;
+        }
+        throw new Error(String(payload.error?.message || `OpenConnector get_action_guide failed for ${actionId}`));
+      }
       const capability = asRecord(asRecord(payload.data)?.capability);
-      return capability?.operationType === 'read' && capability?.policy?.allowed !== false;
+      if (capability?.policy?.allowed === false) {
+        entry.expiresAt = Date.now() + jitteredTtl(NATIVE_ACTION_DENIAL_TTL_MS);
+        return false;
+      }
+      return capability?.operationType === 'read';
     });
-    cached = { expiresAt: now + NATIVE_ACTION_CAPABILITY_TTL_MS, readAllowed };
+    entry.readAllowed = readAllowed;
+    cached = entry;
     cache.set(cacheKey, cached);
     readAllowed.catch(() => {
       if (cache?.get(cacheKey)?.readAllowed === readAllowed) cache.delete(cacheKey);
     });
   }
-  return cached.readAllowed;
+  return awaitWithSignal(cached.readAllowed, signal);
 }
 
 export async function callOpenConnectorTool(
@@ -492,22 +554,38 @@ export async function callOpenConnectorTool(
     // OpenConnector requires a service filter on list_connections; fan out over
     // allowed apps from list_apps while keeping list_apps hidden from the model.
     const services = await listAllowedAppServices(config, signal);
-    const connections = (await Promise.all(
-      services.map(service => listConnectionsForService(config, service, signal)),
-    )).flat();
+    const settled = await mapConcurrent(services, NATIVE_CAPABILITY_CONCURRENCY, async service => {
+      try {
+        return { ok: true as const, service, connections: await listConnectionsForService(config, service, signal) };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return { ok: false as const, service, error };
+      }
+    }, signal);
+    const failed = settled.filter(item => !item.ok);
+    if (services.length > 0 && failed.length === services.length) {
+      throw failed[0].error;
+    }
+    if (failed.length > 0) {
+      console.warn(
+        `[OpenConnector] Skipping ${failed.length}/${services.length} services during list_connections:`,
+        failed.map(item => item.service).join(', '),
+      );
+    }
+    const connections = settled.flatMap(item => item.ok ? item.connections : []);
     return agentVisibleResult({}, { ok: true, data: connections });
   }
 
-  if (toolName === 'list_connections' && typeof params.limit === 'number' && params.limit > CONNECTION_LIST_PAGE_SIZE) {
-    requestParams = { ...params, limit: CONNECTION_LIST_PAGE_SIZE };
+  if (toolName === 'list_connections' && params.limit !== undefined) {
+    const limit = clampPageLimit(params.limit, CONNECTION_LIST_PAGE_SIZE);
+    if (limit !== undefined) requestParams = { ...params, limit };
   }
 
   if (toolName === 'search_actions') {
     const service = requiredString(params.service, 'service filter');
+    // Upstream schema requires `query`; fallback to `service` keeps internal/legacy callers valid.
     const query = typeof params.query === 'string' && params.query.trim() ? params.query.trim() : service;
-    const limit = typeof params.limit === 'number' && params.limit > ACTION_SEARCH_PAGE_SIZE
-      ? ACTION_SEARCH_PAGE_SIZE
-      : params.limit;
+    const limit = clampPageLimit(params.limit, ACTION_SEARCH_PAGE_SIZE);
     requestParams = {
       ...params,
       service,
@@ -860,6 +938,7 @@ async function fetchReadToolDirectory(
     const seenCursors = new Set<string>();
     const seenActionIds = new Set<string>();
     do {
+      // Querying by the service id matches every `<service>.*` action on OpenConnector.
       const result = await callOpenConnectorTool(config, 'search_actions', {
         service: nativeService,
         query: nativeService,
@@ -900,10 +979,18 @@ async function fetchReadToolDirectory(
       cursor = nextCursor;
     } while (cursor);
     if (needsGuideCheck.length) {
-      const checks = await mapConcurrent(needsGuideCheck, NATIVE_CAPABILITY_CONCURRENCY, async candidate => ({
-        candidate,
-        allowed: await isNativeActionReadAllowed(config, candidate.actionId, candidate.connectionName, signal),
-      }));
+      const checks = await mapConcurrent(needsGuideCheck, NATIVE_CAPABILITY_CONCURRENCY, async candidate => {
+        signal?.throwIfAborted();
+        try {
+          return {
+            candidate,
+            allowed: await isNativeActionReadAllowed(config, candidate.actionId, candidate.connectionName, signal),
+          };
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          return { candidate, allowed: false };
+        }
+      }, signal);
       for (const { candidate, allowed } of checks) {
         if (!allowed) continue;
         entries.push({

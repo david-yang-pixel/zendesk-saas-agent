@@ -699,6 +699,198 @@ describe('OpenConnector read-tool directory freshness', () => {
     expect(second.map(entry => entry.actionId)).toEqual(['linear.list_linear_teams']);
     expect(guideCalls).toBe(3);
   });
+
+  it('keeps directory refresh alive on a transient get_action_guide failure and retries it on the next refresh', async () => {
+    let transientAttempts = 0;
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const { name, arguments: args } = JSON.parse(String(init.body)).params;
+      if (name === 'list_apps') return mcpResponse({ ok: true, data: [{ service: 'linear' }], nextCursor: null });
+      if (name === 'list_connections') return mcpResponse({ ok: true, data: [{ connectionName: 'default', available: true }], nextCursor: null });
+      if (name === 'search_actions') {
+        return mcpResponse({
+          ok: true,
+          data: [
+            { id: 'linear.list_linear_teams', description: 'List teams', available: true },
+            { id: 'linear.search_issues', description: 'Search issues', available: true },
+          ],
+          nextCursor: null,
+        });
+      }
+      if (name === 'get_action_guide') {
+        if (args.actionId === 'linear.list_linear_teams') {
+          return mcpResponse({ ok: true, data: { capability: { operationType: 'read', policy: { allowed: true } } } });
+        }
+        transientAttempts++;
+        if (transientAttempts === 1) {
+          return mcpResponse({ ok: false, error: { code: 'rate_limited', message: 'slow down' } });
+        }
+        return mcpResponse({ ok: true, data: { capability: { operationType: 'read', policy: { allowed: true } } } });
+      }
+      throw new Error(`Unexpected request: ${name}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
+
+    const first = await refreshReadToolDirectory(config);
+    expect(first.map(entry => entry.actionId)).toEqual(['linear.list_linear_teams']);
+    expect(transientAttempts).toBe(1);
+
+    // Transient failure was evicted, so the next refresh retries and picks it up.
+    const second = await refreshReadToolDirectory(config);
+    expect(second.map(entry => entry.actionId)).toEqual(['linear.list_linear_teams', 'linear.search_issues']);
+    expect(transientAttempts).toBe(2);
+  });
+
+  it('keys native action capability cache per connection and expires cached entries after TTL', async () => {
+    vi.useFakeTimers();
+    try {
+      let guideCalls = 0;
+      const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+        const { name, arguments: args } = JSON.parse(String(init.body)).params;
+        if (name === 'list_apps') return mcpResponse({ ok: true, data: [{ service: 'linear' }], nextCursor: null });
+        if (name === 'list_connections') {
+          return mcpResponse({
+            ok: true,
+            data: [
+              { connectionName: 'team-a', available: true },
+              { connectionName: 'team-b', available: true },
+            ],
+            nextCursor: null,
+          });
+        }
+        if (name === 'search_actions') {
+          return mcpResponse({ ok: true, data: [{ id: 'linear.list_linear_teams', available: true }], nextCursor: null });
+        }
+        if (name === 'get_action_guide') {
+          guideCalls++;
+          return args.connectionName === 'team-a'
+            ? mcpResponse({ ok: true, data: { capability: { operationType: 'read', policy: { allowed: true } } } })
+            : mcpResponse({ ok: false, error: { code: 'connection_operation_not_allowed', message: 'denied' } });
+        }
+        throw new Error(`Unexpected request: ${name}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
+
+      const first = await refreshReadToolDirectory(config);
+      expect(first.map(entry => `${entry.connectionName}/${entry.actionId}`)).toEqual(['team-a/linear.list_linear_teams']);
+      expect(guideCalls).toBe(2);
+
+      // Denials expire after ~5 minutes (+10% jitter max = 5.5m) while read grants stay cached for ~1h.
+      vi.advanceTimersByTime(6 * 60_000);
+      await refreshReadToolDirectory(config);
+      expect(guideCalls).toBe(3);
+
+      // After 70 minutes (> 1h + 10% jitter), both entries expire and re-check.
+      vi.advanceTimersByTime(70 * 60_000);
+      await refreshReadToolDirectory(config);
+      expect(guideCalls).toBe(5);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('pages list_apps, list_connections and search_actions via top-level nextCursor, deduplicates actions, and rejects cursor loops', async () => {
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const { name, arguments: args } = JSON.parse(String(init.body)).params;
+      if (name === 'list_apps') {
+        return mcpResponse(args.cursor === '1'
+          ? { ok: true, data: [{ service: 'notion' }], nextCursor: null }
+          : { ok: true, data: [{ service: 'feishu' }], nextCursor: '1' });
+      }
+      if (name === 'list_connections') {
+        if (args.service === 'feishu') {
+          return mcpResponse(args.cursor === '1'
+            ? { ok: true, data: [{ connectionName: 'dify', available: true }], nextCursor: null }
+            : { ok: true, data: [{ connectionName: 'personal', available: true }, { connectionName: 'offline', available: false }], nextCursor: '1' });
+        }
+        return mcpResponse({ ok: true, data: [{ connectionName: 'default', available: true }], nextCursor: null });
+      }
+      if (name === 'search_actions' && args.service === 'feishu') {
+        return mcpResponse(args.cursor === 'p2'
+          ? { ok: true, data: [
+            { id: 'feishu.search_docs', operationType: 'read', description: 'Duplicate across pages' },
+            { id: 'feishu.get_task', description: 'Compact item needing guide check', available: true },
+          ], nextCursor: null }
+          : { ok: true, data: [
+            { id: 'feishu.search_docs', operationType: 'read', description: 'First copy' },
+          ], nextCursor: 'p2' });
+      }
+      if (name === 'search_actions' && args.service === 'notion') {
+        return mcpResponse({ ok: true, data: [{ id: 'notion.search', operationType: 'read' }], nextCursor: null });
+      }
+      if (name === 'get_action_guide' && args.actionId === 'feishu.get_task') {
+        return mcpResponse({ ok: true, data: { capability: { operationType: 'read', policy: { allowed: true } } } });
+      }
+      throw new Error(`Unexpected request: ${name} ${JSON.stringify(args)}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
+
+    const entries = await refreshReadToolDirectory(config);
+    expect(entries.map(entry => `${entry.service}/${entry.connectionName}/${entry.actionId}`)).toEqual([
+      'feishu/dify/feishu.get_task',
+      'feishu/dify/feishu.search_docs',
+      'notion/default/notion.search',
+    ]);
+
+    // Cursor loop must fail loudly instead of looping forever.
+    const loopFetch = vi.fn(async (_url: string, init: RequestInit) => {
+      const { name } = JSON.parse(String(init.body)).params;
+      if (name === 'list_apps') return mcpResponse({ ok: true, data: [{ service: 'linear' }], nextCursor: 'same' });
+      throw new Error(`Unexpected request: ${name}`);
+    });
+    vi.stubGlobal('fetch', loopFetch);
+    await expect(refreshReadToolDirectory(createOpenConnectorServiceConfig('https://loop.example/mcp', 'token')))
+      .rejects.toThrow(/invalid app cursor/);
+  });
+
+  it('keeps healthy services when one service fails during unscoped list_connections, and clamps search_actions/list_connections limits', async () => {
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      const { name, arguments: args } = JSON.parse(String(init.body)).params;
+      if (name === 'list_apps') return mcpResponse({ ok: true, data: [{ service: 'feishu' }, { service: 'linear' }], nextCursor: null });
+      if (name === 'list_connections' && args.service === 'feishu') {
+        return new Response('upstream unavailable', { status: 500 });
+      }
+      if (name === 'list_connections' && args.service === 'linear') {
+        return mcpResponse({
+          ok: true,
+          data: [
+            { connectionName: 'default', available: true },
+            { connectionName: 'disabled', available: false },
+            { service: 'other', connectionName: 'wrong-svc', available: true },
+          ],
+          nextCursor: null,
+        });
+      }
+      if (name === 'search_actions') {
+        return mcpResponse({ ok: true, data: [{ id: 'linear.search_issues', available: true }], nextCursor: null });
+      }
+      throw new Error(`Unexpected request: ${name} ${JSON.stringify(args)}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const config = createOpenConnectorServiceConfig('https://connector.example/mcp', 'runtime-token');
+
+    const connections = await callOpenConnectorTool(config, 'list_connections', {});
+    expect(connections.structuredContent.data).toEqual([{ service: 'linear', connectionName: 'default' }]);
+
+    await callOpenConnectorTool(config, 'search_actions', { service: 'linear', query: '  ', limit: 99 });
+    await callOpenConnectorTool(config, 'search_actions', { service: 'linear', limit: 0 });
+    await callOpenConnectorTool(config, 'list_connections', { service: 'linear', limit: 999 });
+    const searchArgs = fetchMock.mock.calls
+      .map(([, init]) => JSON.parse(String(init?.body)).params)
+      .filter(params => params.name === 'search_actions')
+      .map(params => params.arguments);
+    expect(searchArgs).toEqual([
+      { service: 'linear', query: 'linear', limit: 20 },
+      { service: 'linear', query: 'linear', limit: 1 },
+    ]);
+    const listArgs = fetchMock.mock.calls
+      .map(([, init]) => JSON.parse(String(init?.body)).params)
+      .filter(params => params.name === 'list_connections' && params.arguments.service === 'linear')
+      .map(params => params.arguments);
+    expect(listArgs.at(-1)?.limit).toBe(50);
+  });
 });
 
 describe('OpenConnector read-tool directory prompt', () => {

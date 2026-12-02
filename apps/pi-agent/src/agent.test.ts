@@ -313,6 +313,11 @@ describe('finalOutputIssues', () => {
       customerReply: 'Hi Rafael, thanks for sharing your workspace details. What can we help you with in Dify?',
       internalNote: 'CONVERSATION_ONLY\n{"approved":true,"claimMode":"conversation"}\nReviewed.',
     }, true, 'en')).toEqual([]);
+    // Does not duplicate a preamble review JSON when INTERNAL NOTE already carries CONVERSATION_ONLY + JSON.
+    const extracted = extractDualTrackOutputs(
+      '{"approved":true}\n=== INTERNAL NOTE ===\nCONVERSATION_ONLY\n{"approved":true,"claimMode":"conversation"}\nReviewed.\n=== CUSTOMER REPLY ===\nHello!',
+    );
+    expect(extracted.internalNote?.startsWith('CONVERSATION_ONLY\n{"approved":true')).toBe(true);
   });
 
   it('leaves an empty reply to the delivery gate', () => {
