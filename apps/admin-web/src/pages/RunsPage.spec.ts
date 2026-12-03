@@ -247,4 +247,55 @@ describe('RunsPage Trace Player', () => {
     expect(rows[1].classes()).toContain('active')
     expect(rows[0].classes()).not.toContain('active')
   })
+
+  it('uses an accessible dialog to confirm skip and record staff resolution', async () => {
+    const skipped: string[] = []
+    const resolved: Array<[string, string]> = []
+    const fixture = apiFixture()
+    fixture.skipJob = async (jobId) => {
+      skipped.push(jobId)
+      return { ok: true, job_id: jobId, message: 'skipped' }
+    }
+    fixture.resolveDeliveryByStaff = async (id, messageId) => {
+      resolved.push([id, messageId])
+      return { status: 'resolved' }
+    }
+    fixture.getTrace = async () => ({
+      ...mockTraceDetail,
+      delivery: {
+        channel: 'browser-relay',
+        status: 'uncertain',
+        delivery_id: 'del-99',
+        total_duration_ms: 820,
+      },
+    })
+
+    const wrapper = mount(RunsPage, {
+      attachTo: document.body,
+      global: { provide: { [ADMIN_API_KEY as symbol]: fixture } },
+    })
+    await flushPromises()
+
+    await wrapper.find('button[title="跳过工单"]').trigger('click')
+    const skipDialog = document.body.querySelector('[role="dialog"]')
+    expect(skipDialog?.textContent).toContain('跳过该工单？')
+    ;(skipDialog?.querySelector('button[type="submit"]') as HTMLButtonElement).click()
+    await flushPromises()
+    expect(skipped).toEqual(['job-3726'])
+
+    const staffBtn = wrapper.findAll('button').find((b) => b.text().includes('登记人工处理'))
+    expect(staffBtn).toBeTruthy()
+    await staffBtn!.trigger('click')
+    const staffDialog = document.body.querySelector('[role="dialog"]')
+    expect(staffDialog?.textContent).toContain('登记人工处理结果')
+    const input = staffDialog?.querySelector('input#dialog-prompt-input') as HTMLInputElement
+    input.value = 'msg-55123'
+    input.dispatchEvent(new Event('input'))
+    await flushPromises()
+    ;(staffDialog?.querySelector('button[type="submit"]') as HTMLButtonElement).click()
+    await flushPromises()
+    expect(resolved).toEqual([['del-99', 'msg-55123']])
+
+    wrapper.unmount()
+  })
 })

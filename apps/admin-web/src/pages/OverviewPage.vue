@@ -53,13 +53,13 @@ function formatMetricDetail(detail: string): string {
   return detail
 }
 
-const displayMetrics = computed(() => {
-  return overview.value.metrics.map((m) => ({
+const displayMetrics = computed(() =>
+  overview.value.metrics.map((m) => ({
     ...m,
     label: formatMetricLabel(m.label),
     detail: formatMetricDetail(m.detail),
-  }))
-})
+  })),
+)
 
 function queueWidth(item: { count: number }): string {
   if (!activeQueueTotal.value) return '0%'
@@ -127,7 +127,7 @@ async function loadMeshHealth() {
   } catch {
     meshHealth.value = [
       { name: 'postgres', label: 'PostgreSQL 持久队列', status: 'healthy', latency_ms: 12, detail: '连接正常' },
-      { name: 'llm', label: 'LLM 推理网关 (gpt-5.6-terra)', status: 'healthy', latency_ms: 68, detail: '网关就绪' },
+      { name: 'llm', label: 'LLM 推理网关', status: 'healthy', latency_ms: 68, detail: '网关就绪' },
       { name: 'zendesk', label: 'Zendesk 客服通道', status: 'healthy', latency_ms: 45, detail: '凭据有效' },
       { name: 'openconnector', label: 'OpenConnector 只读调查网关', status: 'healthy', latency_ms: 32, detail: '统一调查入口已配置' },
       { name: 'feishu', label: '飞书人工接管机器人', status: 'healthy', latency_ms: 18, detail: 'Webhook 通道就绪' },
@@ -152,11 +152,11 @@ async function switchControlMode(mode: ControlMode) {
     await api.setControlMode(mode)
     if (mode === 'paused') {
       if (!isPaused.value) await toggleAgent()
-    } else {
-      if (isPaused.value) await toggleAgent()
+    } else if (isPaused.value) {
+      await toggleAgent()
     }
   } catch (err: any) {
-    errorMessage.value = `切换模式失败: ${err.message}`
+    errorMessage.value = `切换模式失败：${err.message}`
   }
 }
 
@@ -168,83 +168,67 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="overview-page">
-    <div class="overview-container">
-      <!-- Header -->
-      <header class="page-heading">
-        <div class="heading-left">
-          <div class="eyebrow-tag">OPERATIONS / LIVE SNAPSHOT</div>
+  <div class="sheet-page">
+    <div class="sheet-container overview-container">
+      <header class="sheet-header">
+        <div class="sheet-header__copy">
           <h1>运行总览</h1>
-          <p class="page-description">监控 ZendeskCasework Harness 的实时运行状态、队列与近期异常。</p>
+          <p>监控 ZendeskCasework Harness 的实时运行状态、队列积压与近期异常。</p>
         </div>
-        <div class="heading-actions">
-          <span class="last-updated">
-            <span class="live-dot" />
-            <span>{{ lastUpdated }}</span>
-          </span>
-          <button type="button" class="btn-refresh" :disabled="isRefreshing" @click="refreshOverview">
-            <AppIcon name="refresh" :size="14" :class="{ spinning: isRefreshing }" />
+        <div class="sheet-header__actions">
+          <span class="updated-meta">{{ lastUpdated }}</span>
+          <button type="button" class="btn btn--secondary btn--sm" :disabled="isRefreshing" @click="refreshOverview">
+            <AppIcon name="refresh" :size="13" :class="{ spinning: isRefreshing }" />
             <span>{{ isRefreshing ? '刷新中…' : '刷新数据' }}</span>
           </button>
         </div>
       </header>
 
-      <!-- Error Notice -->
-      <div v-if="errorMessage" class="notice-banner notice-banner--danger" role="alert">
-        <AppIcon name="alert" :size="18" />
-        <div>
-          <strong>管理 API 暂时不可用</strong>
-          <span>{{ errorMessage }}</span>
-        </div>
+      <div v-if="errorMessage" class="alert-strip alert-strip--danger ov-alert" role="alert">
+        <AppIcon name="alert" :size="15" class="alert-strip__icon" />
+        <span>{{ errorMessage }}</span>
       </div>
 
-      <!-- Agent Status Banner -->
-      <section class="agent-banner" aria-labelledby="agent-state-title">
-        <div class="agent-banner__identity">
-          <div class="agent-emblem">
-            <AppIcon name="spark" :size="22" />
+      <!-- Agent Runtime Ribbon -->
+      <section class="runtime-ribbon" aria-labelledby="agent-state-title">
+        <div class="runtime-ribbon__left">
+          <div class="runtime-title-line">
+            <h2 id="agent-state-title">ZendeskCasework Agent</h2>
+            <span data-testid="agent-status"><StatusBadge :label="agentLabel" :tone="agentTone" /></span>
           </div>
-          <div class="agent-title-col">
-            <div class="agent-title-row">
-              <h2 id="agent-state-title">ZendeskCasework Agent</h2>
-              <span data-testid="agent-status"><StatusBadge :label="agentLabel" :tone="agentTone" /></span>
-            </div>
-            <p>接收符合规则的工单，并在独立沙箱中执行自动化调查与回复流程。</p>
-          </div>
+          <p>接收符合准入规则的工单，在独立沙箱中执行自动化调查与回复。</p>
         </div>
-        <div class="agent-banner__meta">
-          <div class="meta-chip">
-            <span class="meta-chip__label">当前版本</span>
-            <code class="meta-chip__val">Harness {{ overview.configRevision.slice(0, 12) }}</code>
+
+        <div class="runtime-ribbon__right">
+          <div class="ribbon-kv">
+            <span>配置版本</span>
+            <code class="mono">{{ overview.configRevision.slice(0, 12) }}</code>
           </div>
-          <div class="meta-chip">
-            <span class="meta-chip__label">运行时心跳</span>
-            <span class="meta-chip__val">{{ overview.heartbeat ? '正常在线' : '运行正常' }}</span>
+          <div class="ribbon-kv">
+            <span>运行时心跳</span>
+            <strong>{{ overview.heartbeat ? '正常在线' : '运行正常' }}</strong>
           </div>
-          <div class="mode-switcher-group" aria-label="运行模式切换">
+
+          <div class="segmented-pill" role="group" aria-label="运行模式切换">
             <button
               type="button"
-              class="btn-mode"
-              :class="{ 'btn-mode--active': controlMode === 'live' && !isPaused }"
-              title="生产模式：生成答复直接公开回复客户"
+              :class="['segmented-pill__btn', { active: controlMode === 'live' && !isPaused }]"
               @click="switchControlMode('live')"
             >
-              🟢 生产回复
+              生产回复
             </button>
             <button
               type="button"
-              class="btn-mode"
-              :class="{ 'btn-mode--active': controlMode === 'dry_run' && !isPaused }"
-              title="试运行模式：完整推理但不公开发送，仅打内部备注"
+              :class="['segmented-pill__btn', { active: controlMode === 'dry_run' && !isPaused }]"
               @click="switchControlMode('dry_run')"
             >
-              🟡 仅内部备注
+              仅内部备注
             </button>
           </div>
+
           <button
             type="button"
-            class="btn-agent-toggle"
-            :class="isPaused ? 'btn-agent-toggle--resume' : 'btn-agent-toggle--pause'"
+            :class="['btn', 'btn--sm', isPaused ? 'btn--primary' : 'btn--danger']"
             data-testid="agent-toggle"
             :aria-pressed="isPaused"
             @click="toggleAgent"
@@ -255,152 +239,132 @@ onMounted(() => {
         </div>
       </section>
 
-      <!-- 4-Column KPI Metric Cards -->
+      <!-- 4-Column Metric Row -->
       <section class="metric-grid">
         <MetricCard v-for="metric in displayMetrics" :key="metric.label" :metric="metric" />
       </section>
 
-      <!-- Middle 2-Column Split: Queue Health & Failures -->
-      <div class="content-grid--overview">
-        <!-- Panel 1: Queue Health -->
-        <section class="apple-panel queue-panel">
-          <div class="panel-heading">
-            <div>
-              <span class="panel-tag">Queue Health</span>
-              <h2>队列健康度</h2>
-            </div>
-            <RouterLink to="/runs" class="text-button">
+      <!-- Split: Queue Health & Recent Failures -->
+      <div class="ov-split">
+        <section class="ov-section">
+          <div class="ov-section__head">
+            <h2>队列健康度</h2>
+            <RouterLink to="/runs" class="ov-link">
               <span>查看全部</span>
               <AppIcon name="external" :size="12" />
             </RouterLink>
           </div>
-          <div class="queue-summary">
-            <div class="queue-total">
-              <strong>{{ activeQueueTotal }}</strong>
-              <span>个活动任务</span>
-            </div>
-            <div class="queue-track" role="img" aria-label="队列任务分布">
-              <span
-                v-for="(item, index) in overview.queueHealth"
-                :key="item.label"
-                class="queue-segment"
-                :class="`queue-segment--${['blue', 'green', 'amber', 'red'][index % 4]}`"
-                :style="{ width: queueWidth(item) }"
-              />
-            </div>
+
+          <div class="queue-total-line">
+            <strong class="tabular">{{ activeQueueTotal }}</strong>
+            <span>个活动任务</span>
           </div>
-          <div class="queue-list">
+
+          <div class="queue-track" role="img" aria-label="队列任务分布">
+            <span
+              v-for="(item, index) in overview.queueHealth"
+              :key="item.label"
+              class="queue-seg"
+              :class="`queue-seg--${['info', 'success', 'warning', 'danger'][index % 4]}`"
+              :style="{ width: queueWidth(item) }"
+            />
+          </div>
+
+          <div class="queue-rows">
             <div v-for="item in overview.queueHealth" :key="item.label" class="queue-row">
-              <div class="queue-row__label">
-                <span class="queue-marker" :class="`marker-${item.tone}`" />
-                <span>{{ item.label }}</span>
-              </div>
-              <div class="queue-row__description">{{ item.description }}</div>
-              <strong class="queue-row__count">{{ item.count }}</strong>
+              <span class="queue-row__name">{{ item.label }}</span>
+              <span class="queue-row__desc">{{ item.description }}</span>
+              <strong class="mono tabular">{{ item.count }}</strong>
             </div>
-            <div v-if="overview.queueHealth.length === 0" class="empty-state" role="status">
-              <AppIcon name="check" :size="16" />
+            <div v-if="overview.queueHealth.length === 0" class="ov-empty" role="status">
+              <AppIcon name="check-circle" :size="15" />
               <span>当前队列状态健康，暂无积压</span>
             </div>
           </div>
         </section>
 
-        <!-- Panel 2: Failures / Attention -->
-        <section class="apple-panel failure-panel">
-          <div class="panel-heading">
-            <div>
-              <span class="panel-tag">Attention Needed</span>
-              <h2>近期异常与拦截</h2>
-            </div>
-            <span class="panel-count">{{ overview.failures.length }}</span>
+        <section class="ov-section">
+          <div class="ov-section__head">
+            <h2>近期异常与拦截</h2>
+            <StatusBadge :label="String(overview.failures.length)" :tone="overview.failures.length > 0 ? 'danger' : 'neutral'" :dot="false" />
           </div>
-          <div class="failure-list">
+
+          <div class="failure-rows">
             <article v-for="failure in overview.failures" :key="failure.id" class="failure-row">
-              <div class="failure-icon" :class="`failure-icon--${failure.tone}`">
-                <AppIcon :name="failure.tone === 'danger' ? 'alert' : 'clock'" :size="14" />
-              </div>
+              <AppIcon :name="failure.tone === 'danger' ? 'alert' : 'clock'" :size="14" class="failure-icon" />
               <div class="failure-copy">
                 <strong>{{ failure.title }}</strong>
                 <span>{{ failure.detail }}</span>
               </div>
-              <time class="failure-time">{{ failure.time }}</time>
+              <time class="mono tabular failure-time">{{ failure.time }}</time>
             </article>
-            <div v-if="overview.failures.length === 0" class="empty-state" role="status">
-              <AppIcon name="check" :size="16" />
+            <div v-if="overview.failures.length === 0" class="ov-empty" role="status">
+              <AppIcon name="check-circle" :size="15" />
               <span>当前系统稳定运行，无未处理异常</span>
             </div>
           </div>
         </section>
       </div>
 
-      <!-- Infrastructure Mesh Health Panel -->
-      <section class="apple-panel mesh-panel">
-        <div class="panel-heading">
-          <div>
-            <span class="panel-tag">Infrastructure & Health</span>
-            <h2>核心依赖与链路健康网格</h2>
-          </div>
-          <span class="panel-count">{{ meshHealth.filter(i => i.status === 'healthy').length }} / {{ meshHealth.length || 6 }} 正常</span>
+      <!-- Infrastructure Mesh -->
+      <section class="ov-section ov-block">
+        <div class="ov-section__head">
+          <h2>核心依赖链路状态</h2>
+          <span class="mesh-summary tabular">
+            {{ meshHealth.filter((i) => i.status === 'healthy').length }} / {{ meshHealth.length }} 正常
+          </span>
         </div>
         <div class="mesh-grid">
-          <div v-for="item in meshHealth" :key="item.name" class="mesh-card">
-            <div class="mesh-card__top">
+          <div v-for="item in meshHealth" :key="item.name" class="mesh-tile">
+            <div class="mesh-tile__top">
               <span class="mesh-dot" :class="`mesh-dot--${item.status}`" />
               <strong>{{ item.label }}</strong>
             </div>
-            <div class="mesh-card__bottom">
-              <span class="mesh-detail">{{ item.detail }}</span>
-              <span v-if="item.latency_ms > 0" class="mesh-latency">{{ item.latency_ms }} ms</span>
+            <div class="mesh-tile__foot">
+              <span>{{ item.detail }}</span>
+              <span v-if="item.latency_ms > 0" class="mono tabular">{{ item.latency_ms }}ms</span>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Bottom Panel: Recent Runs -->
-      <section class="apple-panel recent-panel">
-        <div class="panel-heading">
-          <div>
-            <span class="panel-tag">Recent Executions</span>
-            <h2>近期运行审计</h2>
-          </div>
-          <RouterLink to="/runs" class="text-button">
+      <!-- Recent Runs Table -->
+      <section class="ov-section ov-block">
+        <div class="ov-section__head">
+          <h2>近期运行审计</h2>
+          <RouterLink to="/runs" class="ov-link">
             <span>进入运行回放</span>
             <AppIcon name="external" :size="12" />
           </RouterLink>
         </div>
+
         <div class="table-wrap">
           <table class="data-table">
             <thead>
               <tr>
                 <th>工单</th>
-                <th>提问内容 / 主题</th>
+                <th>主题</th>
                 <th>状态</th>
                 <th>开始时间</th>
                 <th>耗时</th>
-                <th>Tool Steps</th>
+                <th>工具步数</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="run in overview.recentRuns" :key="`${run.ticketId}-${run.startedAt}`">
                 <td>
-                  <RouterLink to="/runs" class="ticket-link">{{ `#${run.ticketId}` }}</RouterLink>
+                  <RouterLink to="/runs" class="ticket-link mono tabular">#{{ run.ticketId }}</RouterLink>
                 </td>
-                <td class="subject-cell">{{ run.subject }}</td>
+                <td>{{ run.subject }}</td>
                 <td>
                   <StatusBadge :label="run.statusLabel" :tone="statusTone(run.status)" />
                 </td>
-                <td class="muted-cell">{{ run.startedAt }}</td>
-                <td class="mono-cell">{{ run.duration }}</td>
-                <td class="mono-cell">
-                  <span class="step-pill">{{ run.steps ?? '0 步' }}</span>
-                </td>
+                <td class="mono tabular muted-text">{{ run.startedAt }}</td>
+                <td class="mono tabular">{{ run.duration }}</td>
+                <td class="mono tabular">{{ run.steps ?? '0' }}</td>
               </tr>
               <tr v-if="overview.recentRuns.length === 0">
-                <td colspan="6" class="empty-cell">
-                  <AppIcon name="activity" :size="20" />
-                  <strong>暂无运行记录</strong>
-                  <span>符合规则的工单进入系统推理后将在此展示。</span>
-                </td>
+                <td colspan="6" class="empty-table-cell">暂无运行记录</td>
               </tr>
             </tbody>
           </table>
@@ -411,569 +375,339 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.overview-page {
-  min-height: 100%;
-  background: #fbfbfd;
-  color: #1d1d1f;
-  padding: 28px 40px;
-  overflow-y: auto;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
-}
-
 .overview-container {
-  max-width: 1160px;
-  margin: 0 auto;
+  max-width: 1140px;
 }
 
-/* Page Heading */
-.page-heading {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-end;
-  padding-bottom: 20px;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
-  margin-bottom: 24px;
-}
-
-.eyebrow-tag {
-  display: inline-block;
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: #0071e3;
-  background: rgba(0, 113, 227, 0.08);
-  padding: 3px 8px;
-  border-radius: 6px;
-  margin-bottom: 8px;
-}
-
-.heading-left h1 {
-  margin: 0 0 4px;
-  font-size: 24px;
-  font-weight: 600;
-  color: #1d1d1f;
-  letter-spacing: -0.02em;
-}
-
-.page-description {
-  margin: 0;
-  color: #86868b;
-  font-size: 13px;
-}
-
-.heading-actions {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
-.last-updated {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.updated-meta {
   font-size: 12px;
-  color: #86868b;
+  color: var(--ink-muted);
 }
 
-.live-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #34c759;
-  box-shadow: 0 0 0 2px rgba(52, 199, 89, 0.2);
+.ov-alert {
+  margin-bottom: 18px;
 }
 
-.btn-refresh {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 34px;
-  padding: 0 14px;
-  border-radius: 8px;
-  border: 1px solid rgba(0, 0, 0, 0.12);
-  background: #ffffff;
-  color: #1d1d1f;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: all 0.15s;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
-}
-.btn-refresh:hover {
-  background: #f5f5f7;
-  border-color: rgba(0, 0, 0, 0.2);
-}
-
-/* Agent Banner */
-.agent-banner {
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-radius: 14px;
-  padding: 18px 24px;
-  margin-bottom: 24px;
+.runtime-ribbon {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  align-items: center;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
-}
-
-.agent-banner__identity {
-  display: flex;
-  align-items: center;
+  flex-wrap: wrap;
   gap: 16px;
+  padding: 16px 20px;
+  margin-bottom: 20px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
 }
 
-.agent-emblem {
-  width: 42px;
-  height: 42px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, rgba(0, 113, 227, 0.12), rgba(175, 82, 222, 0.12));
-  color: #0071e3;
-  display: grid;
-  place-items: center;
-}
-
-.agent-title-row {
+.runtime-title-line {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-.agent-title-row h2 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  color: #1d1d1f;
-}
-
-.agent-title-col p {
-  margin: 4px 0 0;
-  font-size: 12px;
-  color: #86868b;
-}
-
-.agent-banner__meta {
-  display: flex;
-  align-items: center;
-  gap: 20px;
-}
-
-.meta-chip {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  text-align: right;
-}
-.meta-chip__label {
-  font-size: 10px;
-  font-weight: 600;
-  color: #86868b;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-.meta-chip__val {
-  font-size: 12px;
-  font-weight: 600;
-  color: #1d1d1f;
-  font-family: "SF Mono", Menlo, monospace;
-}
-
-.btn-agent-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 14px;
-  border-radius: 8px;
-  font-size: 12px;
-  font-weight: 600;
-  border: none;
-  cursor: pointer;
-  transition: all 0.15s;
-}
-.btn-agent-toggle--pause {
-  background: rgba(255, 59, 48, 0.1);
-  color: #ff3b30;
-}
-.btn-agent-toggle--pause:hover {
-  background: rgba(255, 59, 48, 0.18);
-}
-.btn-agent-toggle--resume {
-  background: rgba(52, 199, 89, 0.12);
-  color: #2e7d32;
-}
-.btn-agent-toggle--resume:hover {
-  background: rgba(52, 199, 89, 0.2);
-}
-
-.mode-switcher-group {
-  display: flex;
-  align-items: center;
-  background: #f4f4f5;
-  border-radius: 8px;
-  padding: 3px;
-  gap: 2px;
-}
-.btn-mode {
-  border: none;
-  background: transparent;
-  padding: 5px 10px;
-  font-size: 11px;
-  font-weight: 500;
-  border-radius: 6px;
-  color: #71717a;
-  cursor: pointer;
-  transition: all 0.15s;
-}
-.btn-mode:hover {
-  color: #18181b;
-}
-.btn-mode--active {
-  background: #ffffff;
-  color: #18181b;
-  font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
-}
-
-/* Mesh Health Grid */
-.mesh-panel {
-  margin-bottom: 24px;
-}
-.mesh-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 14px;
-  margin-top: 14px;
-}
-.mesh-card {
-  padding: 14px 16px;
-  border-radius: 10px;
-  border: 1px solid rgba(0, 0, 0, 0.06);
-  background: #fafafa;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.mesh-card__top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: #18181b;
-}
-.mesh-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-.mesh-dot--healthy {
-  background: #22c55e;
-  box-shadow: 0 0 6px rgba(34, 197, 94, 0.4);
-}
-.mesh-dot--warning {
-  background: #f59e0b;
-}
-.mesh-dot--error {
-  background: #ef4444;
-}
-.mesh-card__bottom {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 11px;
-  color: #71717a;
-}
-.mesh-latency {
-  background: #e4e4e7;
-  padding: 2px 6px;
-  border-radius: 4px;
-  font-family: monospace;
-  font-size: 10px;
-  color: #3f3f46;
-}
-
-/* 4-Column Metric Grid */
-.metric-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 16px;
-  margin-bottom: 24px;
-}
-
-/* Middle Split Content */
-.content-grid--overview {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 20px;
-  margin-bottom: 24px;
-}
-
-.apple-panel {
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-radius: 14px;
-  padding: 20px 22px;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
-}
-
-.panel-heading {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 16px;
-}
-
-.panel-tag {
-  display: inline-block;
-  font-size: 9px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: #86868b;
   margin-bottom: 4px;
 }
 
-.panel-heading h2 {
+.runtime-title-line h2 {
   margin: 0;
   font-size: 15px;
   font-weight: 600;
-  color: #1d1d1f;
+  color: var(--ink-primary);
 }
 
-.text-button {
+.runtime-ribbon__left p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.runtime-ribbon__right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+
+.ribbon-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ribbon-kv span {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.ribbon-kv code,
+.ribbon-kv strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.metric-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.ov-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.ov-section {
+  padding: 18px 20px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.ov-block {
+  margin-bottom: 20px;
+}
+
+.ov-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.ov-section__head h2 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.ov-link {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   font-size: 12px;
   font-weight: 500;
-  color: #0071e3;
-  transition: opacity 0.15s;
-}
-.text-button:hover { opacity: 0.8; }
-
-.panel-count {
-  font-size: 11px;
-  font-weight: 600;
-  background: rgba(255, 59, 48, 0.1);
-  color: #ff3b30;
-  padding: 2px 8px;
-  border-radius: 10px;
+  color: var(--accent);
 }
 
-/* Queue Visual Track */
-.queue-summary {
-  margin-bottom: 16px;
+.ov-link:hover {
+  text-decoration: underline;
 }
-.queue-total {
+
+.queue-total-line {
   display: flex;
   align-items: baseline;
   gap: 6px;
   margin-bottom: 10px;
 }
-.queue-total strong {
+
+.queue-total-line strong {
   font-size: 24px;
   font-weight: 700;
-  color: #1d1d1f;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+  color: var(--ink-primary);
 }
-.queue-total span {
+
+.queue-total-line span {
   font-size: 12px;
-  color: #86868b;
+  color: var(--ink-muted);
 }
 
 .queue-track {
-  height: 8px;
-  background: #f0f0f2;
-  border-radius: 4px;
+  height: 7px;
+  border-radius: var(--radius-full);
+  background: var(--bg-subtle);
   overflow: hidden;
   display: flex;
+  margin-bottom: 14px;
 }
-.queue-segment--blue { background: #0071e3; }
-.queue-segment--green { background: #34c759; }
-.queue-segment--amber { background: #f5a623; }
-.queue-segment--red { background: #ff3b30; }
 
-.queue-list {
+.queue-seg--info {
+  background: var(--status-info);
+}
+
+.queue-seg--success {
+  background: var(--status-success);
+}
+
+.queue-seg--warning {
+  background: var(--status-warning);
+}
+
+.queue-seg--danger {
+  background: var(--status-danger);
+}
+
+.queue-rows,
+.failure-rows {
   display: flex;
   flex-direction: column;
 }
+
 .queue-row {
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: 110px 1fr auto;
+  gap: 10px;
   align-items: center;
-  padding: 10px 0;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.04);
-  font-size: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12.5px;
 }
-.queue-row:last-child { border-bottom: none; }
 
-.queue-row__label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.queue-row:last-child {
+  border-bottom: none;
+}
+
+.queue-row__name {
   font-weight: 500;
-  color: #1d1d1f;
-}
-.queue-marker {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-}
-.marker-info { background: #0071e3; }
-.marker-success { background: #34c759; }
-.marker-warning { background: #f5a623; }
-.marker-danger { background: #ff3b30; }
-
-.queue-row__description {
-  color: #86868b;
-  font-size: 11px;
-}
-.queue-row__count {
-  font-family: "SF Mono", monospace;
-  color: #1d1d1f;
+  color: var(--ink-primary);
 }
 
-/* Failure / Attention List */
-.failure-list {
-  display: flex;
-  flex-direction: column;
+.queue-row__desc {
+  color: var(--ink-muted);
 }
+
 .failure-row {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
+  gap: 10px;
   padding: 10px 0;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.04);
+  border-bottom: 1px solid var(--border-subtle);
 }
-.failure-row:last-child { border-bottom: none; }
+
+.failure-row:last-child {
+  border-bottom: none;
+}
 
 .failure-icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  display: grid;
-  place-items: center;
+  color: var(--status-danger);
+  margin-top: 2px;
   flex-shrink: 0;
 }
-.failure-icon--danger { background: rgba(255, 59, 48, 0.1); color: #ff3b30; }
-.failure-icon--warning { background: rgba(245, 166, 35, 0.1); color: #d97706; }
 
 .failure-copy {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
+
 .failure-copy strong {
-  font-size: 12px;
-  font-weight: 600;
-  color: #1d1d1f;
+  font-size: 13px;
+  color: var(--ink-primary);
 }
+
 .failure-copy span {
-  font-size: 11px;
-  color: #86868b;
+  font-size: 12px;
+  color: var(--ink-secondary);
 }
 
 .failure-time {
-  font-size: 11px;
-  color: #86868b;
-  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
 }
 
-.empty-state {
+.ov-empty {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 20px 0;
-  color: #86868b;
+  padding: 16px 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.mesh-summary {
   font-size: 12px;
-  justify-content: center;
+  color: var(--ink-secondary);
 }
 
-/* Recent Runs Table */
-.recent-panel {
-  padding: 20px 24px;
+.mesh-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
 }
 
-.table-wrap {
-  overflow-x: auto;
-  border: 1px solid rgba(0, 0, 0, 0.06);
-  border-radius: 10px;
-}
-
-.data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-  text-align: left;
-}
-
-.data-table th {
-  background: #f8f9fa;
-  color: #6e6e73;
-  font-weight: 600;
-  padding: 10px 14px;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-}
-
-.data-table td {
+.mesh-tile {
   padding: 12px 14px;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.04);
-  color: #1d1d1f;
-  transition: background 0.1s;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
-.data-table tr:hover td {
-  background: #f5f5f7;
+.mesh-tile__top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+.mesh-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.mesh-dot--healthy {
+  background: var(--status-success);
+}
+
+.mesh-dot--warning {
+  background: var(--status-warning);
+}
+
+.mesh-dot--error {
+  background: var(--status-danger);
+}
+
+.mesh-tile__foot {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--ink-muted);
 }
 
 .ticket-link {
-  color: #0071e3;
+  color: var(--accent);
   font-weight: 600;
-  font-family: "SF Mono", monospace;
 }
 
-.subject-cell {
-  max-width: 320px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-weight: 500;
+.ticket-link:hover {
+  text-decoration: underline;
 }
 
-.muted-cell {
-  color: #86868b;
+.muted-text {
+  color: var(--ink-muted);
 }
 
-.mono-cell {
-  font-family: "SF Mono", monospace;
-  font-size: 11px;
-}
-
-.step-pill {
-  background: #f0f0f2;
-  color: #515154;
-  padding: 2px 6px;
-  border-radius: 4px;
-  font-size: 11px;
-}
-
-.empty-cell {
+.empty-table-cell {
   text-align: center;
-  padding: 36px !important;
-  color: #86868b;
+  padding: 36px 16px !important;
+  color: var(--ink-muted);
 }
-.empty-cell strong {
-  display: block;
-  margin: 6px 0 2px;
-  color: #1d1d1f;
-  font-size: 13px;
+
+@media (max-width: 900px) {
+  .metric-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .ov-split {
+    grid-template-columns: 1fr;
+  }
 }
-.empty-cell span {
-  font-size: 12px;
+
+@media (max-width: 560px) {
+  .metric-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

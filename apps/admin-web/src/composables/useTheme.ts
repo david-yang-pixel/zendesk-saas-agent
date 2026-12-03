@@ -1,4 +1,4 @@
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 
 export type ThemeMode = 'light' | 'dark' | 'auto'
 
@@ -23,7 +23,7 @@ function resolveSystemTheme(): 'light' | 'dark' {
 
 const currentTheme = ref<ThemeMode>(getSavedTheme())
 const activeAppearance = ref<'light' | 'dark'>(
-  currentTheme.value === 'auto' ? resolveSystemTheme() : currentTheme.value
+  currentTheme.value === 'auto' ? resolveSystemTheme() : currentTheme.value,
 )
 
 function applyTheme(theme: ThemeMode) {
@@ -35,13 +35,16 @@ function applyTheme(theme: ThemeMode) {
     if (typeof document !== 'undefined') {
       document.documentElement.setAttribute('data-theme', appearance)
       document.documentElement.style.colorScheme = appearance
+      const themeMeta = document.querySelector('meta[name="theme-color"]')
+      if (themeMeta) {
+        themeMeta.setAttribute('content', appearance === 'dark' ? '#111318' : '#F7F6F3')
+      }
     }
   } catch {
     // ignore
   }
 }
 
-// Initial apply
 if (typeof document !== 'undefined') {
   applyTheme(currentTheme.value)
   if (typeof window !== 'undefined' && window.matchMedia) {

@@ -8,8 +8,8 @@ withDefaults(defineProps<{ label: string; tone?: StatusTone; dot?: boolean }>(),
 </script>
 
 <template>
-  <span class="status-badge" :class="`status-${tone}`">
-    <span v-if="dot" class="status-dot" aria-hidden="true" />
-    {{ label }}
+  <span class="status-badge" :class="`status-badge--${tone}`">
+    <span v-if="dot" class="status-badge__dot" aria-hidden="true" />
+    <span>{{ label }}</span>
   </span>
 </template>

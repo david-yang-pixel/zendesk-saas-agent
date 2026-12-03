@@ -6,94 +6,125 @@ defineProps<{ metric: MetricCardData }>()
 </script>
 
 <template>
-  <article class="metric-card" data-testid="metric-card">
-    <div class="metric-card__top">
-      <span class="metric-icon" :class="`metric-icon--${metric.accent}`">
-        <AppIcon :name="metric.icon" :size="18" />
+  <article class="metric-tile" data-testid="metric-card">
+    <div class="metric-tile__head">
+      <span class="metric-tile__label">{{ metric.label }}</span>
+      <span class="metric-tile__icon" :class="`metric-tile__icon--${metric.accent}`">
+        <AppIcon :name="metric.icon" :size="15" />
       </span>
-      <span v-if="metric.trend" class="metric-trend" :class="`trend-${metric.trendTone ?? 'neutral'}`">
-        <AppIcon v-if="metric.trendTone === 'success'" name="arrow-up" :size="12" />
+    </div>
+    <div class="metric-tile__value-row">
+      <strong class="metric-tile__value tabular">{{ metric.value }}</strong>
+      <span v-if="metric.trend" class="metric-tile__trend" :class="`trend--${metric.trendTone ?? 'neutral'}`">
+        <AppIcon v-if="metric.trendTone === 'success'" name="arrow-up" :size="11" />
         {{ metric.trend }}
       </span>
     </div>
-    <p class="metric-label">{{ metric.label }}</p>
-    <p class="metric-value">{{ metric.value }}</p>
-    <p class="metric-detail">{{ metric.detail }}</p>
+    <p class="metric-tile__detail">{{ metric.detail }}</p>
   </article>
 </template>
 
 <style scoped>
-.metric-card {
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-radius: 14px;
-  padding: 20px 22px;
+.metric-tile {
+  padding: 16px 18px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
   display: flex;
   flex-direction: column;
-  transition: all 0.15s ease;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.02);
-}
-.metric-card:hover {
-  border-color: rgba(0, 0, 0, 0.16);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.06);
-  transform: translateY(-1px);
+  gap: 8px;
 }
 
-.metric-card__top {
+.metric-tile__head {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  margin-bottom: 14px;
+  justify-content: space-between;
+  gap: 8px;
 }
 
-.metric-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
+.metric-tile__label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.metric-tile__icon {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
   display: grid;
   place-items: center;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
 }
-.metric-icon--blue { background: rgba(0, 113, 227, 0.1); color: #0071e3; }
-.metric-icon--green { background: rgba(52, 199, 89, 0.12); color: #34c759; }
-.metric-icon--amber { background: rgba(245, 166, 35, 0.12); color: #d97706; }
-.metric-icon--violet { background: rgba(175, 82, 222, 0.12); color: #af52de; }
-.metric-icon--red { background: rgba(255, 59, 48, 0.12); color: #ff3b30; }
 
-.metric-trend {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 3px 8px;
-  border-radius: 12px;
+.metric-tile__icon--blue {
+  background: var(--status-info-soft);
+  color: var(--status-info);
+}
+
+.metric-tile__icon--green {
+  background: var(--status-success-soft);
+  color: var(--status-success);
+}
+
+.metric-tile__icon--amber {
+  background: var(--status-warning-soft);
+  color: var(--status-warning);
+}
+
+.metric-tile__icon--violet {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.metric-tile__value-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.metric-tile__value {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  color: var(--ink-primary);
+}
+
+.metric-tile__trend {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-}
-.trend-success { background: rgba(52, 199, 89, 0.12); color: #2e7d32; }
-.trend-warning { background: rgba(245, 166, 35, 0.12); color: #b45309; }
-.trend-danger { background: rgba(255, 59, 48, 0.12); color: #c62828; }
-.trend-neutral { background: rgba(0, 0, 0, 0.05); color: #6e6e73; }
-
-.metric-label {
-  margin: 0 0 6px;
-  font-size: 12px;
-  font-weight: 500;
-  color: #86868b;
-  letter-spacing: -0.01em;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: var(--radius-full);
+  font-size: 11px;
+  font-weight: 600;
 }
 
-.metric-value {
-  margin: 0 0 4px;
-  font-size: 32px;
-  font-weight: 700;
-  color: #1d1d1f;
-  letter-spacing: -0.03em;
-  line-height: 1.15;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+.trend--success {
+  background: var(--status-success-soft);
+  color: var(--status-success);
 }
 
-.metric-detail {
+.trend--warning {
+  background: var(--status-warning-soft);
+  color: var(--status-warning);
+}
+
+.trend--danger {
+  background: var(--status-danger-soft);
+  color: var(--status-danger);
+}
+
+.trend--neutral {
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+}
+
+.metric-tile__detail {
   margin: 0;
   font-size: 12px;
-  color: #6e6e73;
+  color: var(--ink-muted);
 }
 </style>

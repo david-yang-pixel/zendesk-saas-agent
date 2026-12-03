@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, provide, ref } from 'vue'
+import { computed, inject, onMounted, provide, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppIcon from './components/AppIcon.vue'
 import AdminAccess from './components/AdminAccess.vue'
@@ -14,9 +14,9 @@ const { isDark, toggleTheme } = useTheme()
 
 const localizedNavItems = computed(() => [
   { label: t('nav.runs'), path: '/runs', icon: 'runs' as const },
-  { label: t('nav.model'), path: '/model', icon: 'spark' as const },
-  { label: t('nav.rules'), path: '/rules', icon: 'rules' as const },
-  { label: t('nav.tools'), path: '/tools', icon: 'database' as const },
+  { label: t('nav.model'), path: '/model', icon: 'cpu' as const },
+  { label: t('nav.rules'), path: '/rules', icon: 'shield' as const },
+  { label: t('nav.tools'), path: '/tools', icon: 'server' as const },
 ])
 
 const currentLabel = computed(() => {
@@ -33,11 +33,14 @@ function getStoredSidebarCollapsed(): boolean {
     if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
       return localStorage.getItem('zd_sidebar_collapsed') === 'true'
     }
-  } catch {}
+  } catch {
+    // ignore
+  }
   return false
 }
 
 const isCollapsed = ref(getStoredSidebarCollapsed())
+const mobileMenuOpen = ref(false)
 
 function toggleSidebar() {
   isCollapsed.value = !isCollapsed.value
@@ -45,8 +48,17 @@ function toggleSidebar() {
     if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
       localStorage.setItem('zd_sidebar_collapsed', String(isCollapsed.value))
     }
-  } catch {}
+  } catch {
+    // ignore
+  }
 }
+
+watch(
+  () => route.path,
+  () => {
+    mobileMenuOpen.value = false
+  },
+)
 
 const api = inject(ADMIN_API_KEY, createAdminApiClient())
 provide(ADMIN_API_KEY, api)
@@ -90,9 +102,13 @@ onMounted(async () => {
 </script>
 
 <template>
-  <main v-if="authState === 'loading'" class="access-page" aria-busy="true" aria-label="正在验证管理会话">
-    <div class="access-loading"><span class="pulse-dot" aria-hidden="true" />正在验证安全会话…</div>
+  <main v-if="authState === 'loading'" class="auth-checking" aria-busy="true" :aria-label="t('auth.checking')">
+    <div class="auth-checking__card">
+      <AppIcon name="refresh" :size="15" class="spinning" />
+      <span>{{ t('auth.checking') }}</span>
+    </div>
   </main>
+
   <AdminAccess
     v-else-if="authState === 'signed-out' || session?.forcePasswordChange"
     :api="api"
@@ -101,115 +117,174 @@ onMounted(async () => {
     @authenticated="authenticated"
     @password-changed="passwordChanged"
   />
-  <div v-else class="app-shell">
-    <aside :class="['sidebar', { collapsed: isCollapsed }]">
-      <div class="brand-lockup">
-        <div class="brand-mark" aria-hidden="true" title="Zendesk Agent" @click="toggleSidebar"><span>Z</span></div>
-        <div class="brand-meta" v-show="!isCollapsed">
-          <span class="brand-name">{{ t('brand.name') }}</span>
-          <span class="brand-pill">Admin</span>
+
+  <div v-else class="studio-shell">
+    <div
+      v-if="mobileMenuOpen"
+      class="rail-backdrop"
+      aria-hidden="true"
+      @click="mobileMenuOpen = false"
+    />
+
+    <!-- Soft Framed Side Navigation Rail -->
+    <aside :class="['side-rail', { collapsed: isCollapsed, 'mobile-open': mobileMenuOpen }]">
+      <div class="rail-brand">
+        <div class="rail-brand__left">
+          <button
+            type="button"
+            class="brand-mark"
+            :title="isCollapsed ? t('nav.expand') : t('brand.name')"
+            :aria-label="isCollapsed ? t('nav.expand') : t('brand.name')"
+            @click="toggleSidebar"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M5 7h14L5 17h14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+              <circle cx="19" cy="7" r="2" fill="#A5B4FC" />
+            </svg>
+          </button>
+          <div v-show="!isCollapsed" class="rail-brand__copy">
+            <span class="rail-brand__name">{{ t('brand.name') }}</span>
+            <span class="rail-brand__sub">{{ t('workspace.title') }}</span>
+          </div>
         </div>
       </div>
 
-      <nav class="primary-nav" aria-label="主导航">
+      <nav class="rail-nav" aria-label="主导航">
         <RouterLink
           v-for="item in localizedNavItems"
           :key="item.path"
           :to="item.path"
-          class="nav-item"
+          class="rail-nav__item"
           :data-nav="item.path.slice(1)"
-          :title="item.label"
+          :title="isCollapsed ? item.label : undefined"
         >
-          <span class="nav-item__icon"><AppIcon :name="item.icon" :size="18" /></span>
-          <span class="nav-item__label">{{ item.label }}</span>
+          <span class="rail-nav__icon"><AppIcon :name="item.icon" :size="16" /></span>
+          <span class="rail-nav__label">{{ item.label }}</span>
         </RouterLink>
       </nav>
 
-      <div class="sidebar-spacer" />
+      <div class="rail-spacer" />
 
-      <!-- Sidebar Rail Toggle Button -->
-      <div class="sidebar-toggle-row">
-        <button
-          type="button"
-          class="sidebar-toggle-btn"
-          :title="isCollapsed ? '展开导航栏' : '收起为极简图标轨'"
-          :aria-label="isCollapsed ? '展开导航栏' : '收起为极简图标轨'"
-          @click="toggleSidebar"
-        >
-          <AppIcon name="sidebar" :size="16" />
-          <span class="toggle-text" v-show="!isCollapsed">折叠菜单</span>
-        </button>
-      </div>
-
-      <div class="sidebar-footer">
-        <div class="avatar" :title="session?.username">{{ session?.username?.slice(0, 1).toUpperCase() }}</div>
-        <div class="user-copy" v-show="!isCollapsed">
-          <strong>{{ session?.username }}</strong>
-          <span>{{ t('user.admin') }}</span>
+      <!-- Compact Preferences & Account Dock -->
+      <div class="rail-bottom">
+        <div v-show="!isCollapsed" class="rail-env-row">
+          <span class="env-badge">
+            <span class="env-badge__dot" aria-hidden="true" />
+            <span>{{ t('workspace.env') }}</span>
+          </span>
         </div>
-        <button type="button" class="icon-button icon-button--muted" :aria-label="t('user.logout')" :title="t('user.logout')" @click="signOut">
-          <AppIcon name="logout" :size="16" />
-        </button>
-      </div>
-    </aside>
 
-    <main class="main-content">
-      <header class="topbar">
-        <div class="topbar-left">
-          <button
-            type="button"
-            class="topbar-collapse-btn"
-            :title="isCollapsed ? '展开侧边栏' : '收起为极简图标轨'"
-            :aria-label="isCollapsed ? '展开侧边栏' : '收起为极简图标轨'"
-            @click="toggleSidebar"
-          >
-            <AppIcon name="sidebar" :size="16" />
-          </button>
-          <div class="breadcrumbs" aria-label="当前页面">
-            <strong>{{ currentLabel }}</strong>
-          </div>
-        </div>
-        <div class="topbar-actions">
-          <span class="environment-chip"><span class="pulse-dot" aria-hidden="true" />{{ t('workspace.env') }}</span>
-
-          <!-- Language Selector Pill -->
-          <div class="lang-switch-pill" role="group" aria-label="Language Selector">
+        <div class="rail-prefs">
+          <div v-show="!isCollapsed" class="segmented-pill" role="group" aria-label="Language Selector">
             <button
               type="button"
-              :class="['lang-btn', { active: locale === 'zh-CN' }]"
-              @click="setLocale('zh-CN')"
+              :class="['segmented-pill__btn', { active: locale === 'zh-CN' }]"
               title="切换至简体中文"
+              @click="setLocale('zh-CN')"
             >
               {{ t('lang.zh') }}
             </button>
             <button
               type="button"
-              :class="['lang-btn', { active: locale === 'en-US' }]"
-              @click="setLocale('en-US')"
+              :class="['segmented-pill__btn', { active: locale === 'en-US' }]"
               title="Switch to English"
+              @click="setLocale('en-US')"
             >
               {{ t('lang.en') }}
             </button>
           </div>
 
-          <!-- Theme Toggle Button -->
           <button
             type="button"
-            class="theme-toggle-btn"
+            class="theme-btn"
             :title="isDark ? t('theme.light') : t('theme.dark')"
-            @click="toggleTheme"
             aria-label="Toggle Theme"
+            @click="toggleTheme"
           >
-            <AppIcon :name="isDark ? 'sun' : 'moon'" :size="16" />
+            <AppIcon :name="isDark ? 'sun' : 'moon'" :size="15" />
           </button>
-
-          <span class="topbar-account">{{ session?.username }}</span>
         </div>
+
+        <button
+          type="button"
+          class="rail-collapse-btn"
+          :title="isCollapsed ? t('nav.expand') : t('nav.collapse')"
+          :aria-label="isCollapsed ? t('nav.expand') : t('nav.collapse')"
+          @click="toggleSidebar"
+        >
+          <AppIcon name="sidebar" :size="15" />
+          <span v-show="!isCollapsed">{{ t('nav.collapse') }}</span>
+        </button>
+
+        <div class="rail-account">
+          <div class="rail-avatar" :title="session?.username">{{ session?.username?.slice(0, 1).toUpperCase() }}</div>
+          <div v-show="!isCollapsed" class="rail-user-copy">
+            <strong>{{ session?.username }}</strong>
+            <span>{{ t('user.admin') }}</span>
+          </div>
+          <button
+            type="button"
+            class="icon-btn"
+            :aria-label="t('user.logout')"
+            :title="t('user.logout')"
+            @click="signOut"
+          >
+            <AppIcon name="logout" :size="15" />
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Full-Height Framed Floating Studio Canvas (No Redundant Topbar!) -->
+    <div class="studio-frame">
+      <header class="mobile-bar">
+        <div class="mobile-bar__left">
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="打开导航菜单"
+            @click="mobileMenuOpen = !mobileMenuOpen"
+          >
+            <AppIcon name="menu" :size="17" />
+          </button>
+          <span>{{ currentLabel }}</span>
+        </div>
+        <button
+          type="button"
+          class="theme-btn"
+          :title="isDark ? t('theme.light') : t('theme.dark')"
+          aria-label="Toggle Theme"
+          @click="toggleTheme"
+        >
+          <AppIcon :name="isDark ? 'sun' : 'moon'" :size="15" />
+        </button>
       </header>
 
-      <div class="page-container">
+      <div class="workspace-viewport">
         <RouterView />
       </div>
-    </main>
+    </div>
   </div>
 </template>
+
+<style scoped>
+.auth-checking {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
+}
+
+.auth-checking__card {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  font-size: 13px;
+}
+</style>
