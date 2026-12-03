@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
-import StatusBadge from '../components/StatusBadge.vue'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
+import EmptyState from '../components/EmptyState.vue'
 import { ADMIN_API_KEY } from '../api/client'
 import type { AdminApiClient } from '../api/client'
 import { useI18n } from '../composables/useI18n'
@@ -84,10 +85,84 @@ const loadingList = ref(false)
 const loadingDetail = ref(false)
 const errorMessage = ref('')
 const actionMessage = ref('')
+const actionTone = ref<'info' | 'success' | 'danger'>('info')
 const thinkingExpanded = ref(true)
 const isProcessingLogExpanded = ref(false)
+const queueDrawerOpen = ref(false)
 const selectedCoverage = computed(() => selectedDetail.value?.ticket_coverage)
 let detailRequest = 0
+
+const currentIndex = computed(() => traceList.value.findIndex((i) => i.job_id === selectedJobId.value))
+const canGoPrev = computed(() => currentIndex.value > 0)
+const canGoNext = computed(() => currentIndex.value >= 0 && currentIndex.value < traceList.value.length - 1)
+
+function goPrevTicket() {
+  if (!canGoPrev.value) return
+  const item = traceList.value[currentIndex.value - 1]
+  if (item) selectTicket(item.ticket_id, item.job_id, false)
+}
+
+function goNextTicket() {
+  if (!canGoNext.value) return
+  const item = traceList.value[currentIndex.value + 1]
+  if (item) selectTicket(item.ticket_id, item.job_id, false)
+}
+
+// Modal dialog state
+type DialogAction = 'skip' | 'escalate' | 'staff-resolution' | null
+const dialogAction = ref<DialogAction>(null)
+const dialogTargetJobId = ref<string | undefined>(undefined)
+
+const dialogConfig = computed(() => {
+  if (dialogAction.value === 'skip') {
+    return {
+      title: t('runs.confirm.skip_title'),
+      description: t('runs.confirm.skip_desc'),
+      confirmLabel: t('runs.confirm.skip_ok'),
+      tone: 'danger' as const,
+      inputLabel: '',
+      inputPlaceholder: '',
+    }
+  }
+  if (dialogAction.value === 'escalate') {
+    return {
+      title: t('runs.confirm.escalate_title'),
+      description: t('runs.confirm.escalate_desc'),
+      confirmLabel: t('runs.confirm.escalate_ok'),
+      tone: 'danger' as const,
+      inputLabel: '',
+      inputPlaceholder: '',
+    }
+  }
+  if (dialogAction.value === 'staff-resolution') {
+    return {
+      title: t('runs.delivery.staff_title'),
+      description: t('runs.delivery.staff_prompt'),
+      confirmLabel: t('common.confirm'),
+      tone: 'primary' as const,
+      inputLabel: locale.value === 'zh-CN' ? 'Zendesk 公开消息 ID' : 'Zendesk Public Message ID',
+      inputPlaceholder: t('runs.delivery.staff_placeholder'),
+    }
+  }
+  return {
+    title: '',
+    description: '',
+    confirmLabel: t('common.confirm'),
+    tone: 'primary' as const,
+    inputLabel: '',
+    inputPlaceholder: '',
+  }
+})
+
+function showActionNotice(msg: string, tone: 'info' | 'success' | 'danger' = 'info', autoClear = true) {
+  actionMessage.value = msg
+  actionTone.value = tone
+  if (autoClear) {
+    setTimeout(() => {
+      if (actionMessage.value === msg) actionMessage.value = ''
+    }, 4500)
+  }
+}
 
 function formatPendingAge(seconds?: number | null): string {
   if (seconds == null) return t('runs.coverage.unknown')
@@ -134,8 +209,9 @@ watch(autoRefreshLogs, (enabled) => {
 })
 
 watch(activeTab, (tab) => {
-  if (tab === 'console' && liveLogs.value.length === 0) {
-    loadLiveLogs()
+  if (tab === 'console') {
+    queueDrawerOpen.value = false
+    if (liveLogs.value.length === 0) loadLiveLogs()
   }
 })
 
@@ -178,7 +254,7 @@ async function loadTraces() {
     })
     traceList.value = res.items || []
     if (traceList.value.length > 0 && selectedTicketId.value === null) {
-      selectTicket(traceList.value[0].ticket_id, traceList.value[0].job_id)
+      selectTicket(traceList.value[0].ticket_id, traceList.value[0].job_id, false)
     }
   } catch (err: any) {
     errorMessage.value = err.message || '获取工单推演流水失败'
@@ -192,15 +268,15 @@ async function refreshTraces() {
   const jobId = selectedJobId.value
   await loadTraces()
   if (ticketId !== null && ticketId === selectedTicketId.value && jobId === selectedJobId.value) {
-    await selectTicket(ticketId, jobId ?? undefined)
+    await selectTicket(ticketId, jobId ?? undefined, false)
   }
 }
 
-// A ticket can have several runs; each list row opens its own run.
-async function selectTicket(ticketId: number, jobId?: string) {
+async function selectTicket(ticketId: number, jobId?: string, closeDrawer = true) {
   const request = ++detailRequest
   selectedTicketId.value = ticketId
   selectedJobId.value = jobId ?? null
+  if (closeDrawer) queueDrawerOpen.value = false
   loadingDetail.value = true
   selectedDetail.value = null
   isProcessingLogExpanded.value = false
@@ -214,69 +290,86 @@ async function selectTicket(ticketId: number, jobId?: string) {
   }
 }
 
-async function resolveDeliveryByStaff() {
+function openStaffResolutionDialog() {
   const delivery = selectedDetail.value?.delivery
   if (delivery?.status !== 'uncertain' || !delivery.delivery_id || !api.resolveDeliveryByStaff) return
-  const messageId = window.prompt(t('runs.delivery.staff_prompt'))?.trim()
-  if (!messageId) return
-  try {
-    await api.resolveDeliveryByStaff(delivery.delivery_id, messageId)
-    await refreshTraces()
-  } catch (error: any) {
-    actionMessage.value = error.message
+  dialogAction.value = 'staff-resolution'
+}
+
+function requestSkipJob(jobId?: string) {
+  dialogTargetJobId.value = jobId || selectedDetail.value?.job_id
+  if (!dialogTargetJobId.value) return
+  dialogAction.value = 'skip'
+}
+
+function requestEscalateJob(jobId?: string) {
+  dialogTargetJobId.value = jobId || selectedDetail.value?.job_id
+  if (!dialogTargetJobId.value) return
+  dialogAction.value = 'escalate'
+}
+
+async function handleDialogConfirm(value: string) {
+  const action = dialogAction.value
+  const targetId = dialogTargetJobId.value
+  dialogAction.value = null
+  dialogTargetJobId.value = undefined
+
+  if (action === 'staff-resolution') {
+    const delivery = selectedDetail.value?.delivery
+    if (!delivery?.delivery_id || !api.resolveDeliveryByStaff || !value) return
+    try {
+      await api.resolveDeliveryByStaff(delivery.delivery_id, value)
+      showActionNotice(locale.value === 'zh-CN' ? '已登记人工处理结果。' : 'Staff resolution recorded.', 'success')
+      await refreshTraces()
+    } catch (error: any) {
+      showActionNotice(error.message || '登记失败', 'danger', false)
+    }
+    return
+  }
+
+  if (action === 'skip' && targetId) {
+    showActionNotice('正在标记跳过…', 'info', false)
+    try {
+      await api.skipJob(targetId)
+      showActionNotice('已终止并跳过该工单。', 'success')
+      await loadTraces()
+      if (selectedTicketId.value) {
+        await selectTicket(selectedTicketId.value, selectedJobId.value ?? undefined, false)
+      }
+    } catch (err: any) {
+      showActionNotice(`跳过失败：${err.message}`, 'danger', false)
+    }
+    return
+  }
+
+  if (action === 'escalate' && targetId) {
+    showActionNotice('正在转交人工…', 'info', false)
+    try {
+      await api.escalateJob(targetId)
+      showActionNotice('已转交人工并触发飞书告警。', 'success')
+      await loadTraces()
+      if (selectedTicketId.value) {
+        await selectTicket(selectedTicketId.value, selectedJobId.value ?? undefined, false)
+      }
+    } catch (err: any) {
+      showActionNotice(`转交人工失败：${err.message}`, 'danger', false)
+    }
   }
 }
 
 async function retryCurrentJob() {
   if (!selectedDetail.value) return
   const jobId = selectedDetail.value.job_id
-  actionMessage.value = '正在重新入队...'
+  showActionNotice('正在重新入队…', 'info', false)
   try {
     await api.retryJob(jobId)
-    actionMessage.value = '已重新入队！Pi Agent 即将重新推理。'
+    showActionNotice('已重新入队，Pi Agent 即将重新推理。', 'success')
     await loadTraces()
     if (selectedTicketId.value) {
-      await selectTicket(selectedTicketId.value, selectedJobId.value ?? undefined)
+      await selectTicket(selectedTicketId.value, selectedJobId.value ?? undefined, false)
     }
-    setTimeout(() => { actionMessage.value = ''; }, 4000)
   } catch (err: any) {
-    actionMessage.value = `重试失败: ${err.message}`
-  }
-}
-
-async function skipCurrentJob(jobId?: string) {
-  const targetId = jobId || selectedDetail.value?.job_id
-  if (!targetId) return
-  if (!window.confirm('确定要终止并跳过该工单吗？系统将释放租约并标记为已跳过，避免再次排队。')) return
-  actionMessage.value = '正在标记跳过...'
-  try {
-    await api.skipJob(targetId)
-    actionMessage.value = '已终止并跳过该工单！'
-    await loadTraces()
-    if (selectedTicketId.value) {
-      await selectTicket(selectedTicketId.value, selectedJobId.value ?? undefined)
-    }
-    setTimeout(() => { actionMessage.value = ''; }, 4000)
-  } catch (err: any) {
-    actionMessage.value = `跳过失败: ${err.message}`
-  }
-}
-
-async function escalateCurrentJob(jobId?: string) {
-  const targetId = jobId || selectedDetail.value?.job_id
-  if (!targetId) return
-  if (!window.confirm('确定要手动转交人工处理吗？系统将标记转人工并向飞书群推送告警卡片。')) return
-  actionMessage.value = '正在转交人工...'
-  try {
-    await api.escalateJob(targetId)
-    actionMessage.value = '已成功转交人工并触发飞书告警！'
-    await loadTraces()
-    if (selectedTicketId.value) {
-      await selectTicket(selectedTicketId.value, selectedJobId.value ?? undefined)
-    }
-    setTimeout(() => { actionMessage.value = ''; }, 4000)
-  } catch (err: any) {
-    actionMessage.value = `转交人工失败: ${err.message}`
+    showActionNotice(`重试失败：${err.message}`, 'danger', false)
   }
 }
 
@@ -286,7 +379,12 @@ const copiedKey = ref('')
 
 const toolCallSteps = computed(() => {
   if (!selectedDetail.value?.steps) return []
-  return selectedDetail.value.steps.filter(s => s.type === 'tool_call' || s.toolName)
+  return selectedDetail.value.steps.filter((s) => s.type === 'tool_call' || s.toolName)
+})
+
+const thinkingSteps = computed(() => {
+  if (!selectedDetail.value?.steps) return []
+  return selectedDetail.value.steps.filter((s) => s.type === 'thinking')
 })
 
 function isToolExpanded(idx: number): boolean {
@@ -316,15 +414,15 @@ function copyText(text: string, key: string) {
 }
 
 function serviceBadgeClass(service?: string): string {
-  if (service === 'db-gateway' || service === 'db') return 'badge-db'
-  if (service === 'signoz') return 'badge-signoz'
-  if (service === 'docs') return 'badge-docs'
-  if (service === 'zendesk') return 'badge-zd'
-  if (service === 'source') return 'badge-source'
-  if (service === 'github') return 'badge-github'
-  if (service === 'feishu') return 'badge-feishu'
-  if (service?.includes('relay')) return 'badge-relay'
-  return 'badge-default'
+  if (service === 'db-gateway' || service === 'db') return 'svc--db'
+  if (service === 'signoz') return 'svc--signoz'
+  if (service === 'docs') return 'svc--docs'
+  if (service === 'zendesk') return 'svc--zd'
+  if (service === 'source') return 'svc--source'
+  if (service === 'github') return 'svc--github'
+  if (service === 'feishu') return 'svc--feishu'
+  if (service?.includes('relay')) return 'svc--relay'
+  return 'svc--default'
 }
 
 function isTabular(val: any): boolean {
@@ -343,1608 +441,2004 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="runs-page-container">
-    <!-- Sub Header with Segmented Control -->
-    <header class="runs-nav-bar">
-      <div class="nav-tabs">
+  <div class="runs-stage-root">
+    <!-- Integrated Command Bar -->
+    <header class="stage-bar">
+      <div class="stage-bar__left">
         <button
+          v-if="activeTab === 'tickets'"
           type="button"
-          :class="['tab-btn', { active: activeTab === 'tickets' }]"
-          @click="activeTab = 'tickets'"
+          :class="['queue-trigger', { active: queueDrawerOpen }]"
+          :aria-expanded="queueDrawerOpen"
+          @click="queueDrawerOpen = !queueDrawerOpen"
         >
-          <AppIcon name="runs" :size="14" />
-          <span>{{ t('runs.tab.tickets') }}</span>
-          <span class="tab-badge" v-if="traceList.length > 0">{{ traceList.length }}</span>
+          <AppIcon name="inbox" :size="14" />
+          <span>{{ t('runs.sidebar.title') }}</span>
+          <span v-if="traceList.length > 0" class="queue-trigger__count tabular">{{ traceList.length }}</span>
+          <AppIcon name="chevron" :size="13" :class="['queue-trigger__caret', { open: queueDrawerOpen }]" />
         </button>
-        <button
-          type="button"
-          :class="['tab-btn', { active: activeTab === 'console' }]"
-          @click="activeTab = 'console'"
-        >
-          <AppIcon name="terminal" :size="14" />
-          <span>{{ t('runs.tab.console') }}</span>
-          <span class="pulse-indicator"></span>
-        </button>
+
+        <div v-if="activeTab === 'tickets' && selectedDetail" class="ticket-nav-pill hero-title-line">
+          <button type="button" class="stepper-btn" :disabled="!canGoPrev" aria-label="上一条工单" @click="goPrevTicket">
+            <AppIcon name="arrow-up" :size="13" />
+          </button>
+          <span class="ticket-nav-id mono tabular">#{{ selectedDetail.ticket_id }}</span>
+          <span :class="['status-pill', selectedDetail.status]">{{ selectedDetail.status }}</span>
+          <button type="button" class="stepper-btn" :disabled="!canGoNext" aria-label="下一条工单" @click="goNextTicket">
+            <AppIcon name="arrow-down" :size="13" />
+          </button>
+        </div>
+      </div>
+
+      <div class="stage-bar__right">
+        <div class="segmented-pill" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'tickets'"
+            :class="['segmented-pill__btn', 'mode-tab', { active: activeTab === 'tickets' }]"
+            @click="activeTab = 'tickets'"
+          >
+            <AppIcon name="message" :size="13" />
+            <span>{{ t('runs.tab.tickets') }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'console'"
+            :class="['segmented-pill__btn', 'mode-tab', { active: activeTab === 'console' }]"
+            @click="activeTab = 'console'"
+          >
+            <AppIcon name="terminal" :size="13" />
+            <span>{{ t('runs.tab.console') }}</span>
+            <span v-if="autoRefreshLogs" class="live-dot" aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </header>
 
-    <!-- Tab 1: Ticket Traces Workspace -->
-    <div v-show="activeTab === 'tickets'" class="trace-workspace">
-      <!-- Left Column: Tickets Stream -->
-      <aside class="trace-sidebar">
+    <!-- Tab 1: Full-Canvas Ticket Stage + Floating Queue Drawer -->
+    <div v-show="activeTab === 'tickets'" class="stage-body">
+      <!-- Backdrop for Floating Queue Drawer -->
+      <div
+        v-if="queueDrawerOpen"
+        class="queue-backdrop"
+        aria-hidden="true"
+        @click="queueDrawerOpen = false"
+      />
+
+      <!-- Floating Collapsible Queue Drawer (Always mounted for instant open & test access) -->
+      <aside :class="['floating-queue', { open: queueDrawerOpen }]" :aria-hidden="!queueDrawerOpen">
         <div class="trace-sidebar__header">
-          <div class="header-title-row">
-            <h3>{{ t('runs.sidebar.title') }}</h3>
-            <button class="btn-icon" :title="t('runs.console.refresh_btn')" @click="refreshTraces" :disabled="loadingList">
-              <AppIcon name="refresh" :size="15" />
-            </button>
+          <div class="queue-head-row">
+            <div class="queue-head-title">
+              <h2>{{ t('runs.sidebar.title') }}</h2>
+              <span class="queue-total-tag tabular">{{ traceList.length }}</span>
+            </div>
+            <div class="queue-head-actions">
+              <button
+                type="button"
+                class="btn-icon icon-btn"
+                :title="t('runs.console.refresh_btn')"
+                :aria-label="t('runs.console.refresh_btn')"
+                :disabled="loadingList"
+                @click="refreshTraces"
+              >
+                <AppIcon name="refresh" :size="14" :class="{ spinning: loadingList }" />
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label="收起工单队列"
+                @click="queueDrawerOpen = false"
+              >
+                <AppIcon name="x" :size="15" />
+              </button>
+            </div>
           </div>
-          <div class="search-box">
-            <AppIcon name="search" :size="14" class="search-icon" />
+
+          <div class="search-field">
+            <AppIcon name="search" :size="14" class="search-field__icon" />
             <input
               v-model="query"
               type="text"
+              class="search-field__input"
               :placeholder="t('runs.search.placeholder')"
               @input="loadTraces"
             />
+            <button
+              v-if="query"
+              type="button"
+              class="search-field__clear"
+              aria-label="清除搜索"
+              @click="query = ''; loadTraces()"
+            >
+              <AppIcon name="x" :size="12" />
+            </button>
           </div>
-          <div class="filter-pills">
+
+          <div class="filter-strip" role="group" aria-label="状态筛选">
             <button
-              :class="['pill', { active: statusFilter === 'all' }]"
+              type="button"
+              :class="['filter-chip', { active: statusFilter === 'all' }]"
               @click="statusFilter = 'all'; loadTraces()"
-            >{{ t('runs.filter.all') }}</button>
+            >
+              {{ t('runs.filter.all') }}
+            </button>
             <button
-              :class="['pill', { active: statusFilter === 'completed' }]"
+              type="button"
+              :class="['filter-chip', { active: statusFilter === 'completed' }]"
               @click="statusFilter = 'completed'; loadTraces()"
-            >{{ t('runs.filter.completed') }}</button>
+            >
+              {{ t('runs.filter.completed') }}
+            </button>
             <button
-              :class="['pill', { active: statusFilter === 'running' }]"
+              type="button"
+              :class="['filter-chip', { active: statusFilter === 'running' }]"
               @click="statusFilter = 'running'; loadTraces()"
-            >{{ t('runs.filter.running') }}</button>
+            >
+              {{ t('runs.filter.running') }}
+            </button>
             <button
-              :class="['pill', { active: statusFilter === 'failed' }]"
+              type="button"
+              :class="['filter-chip', { active: statusFilter === 'failed' }]"
               @click="statusFilter = 'failed'; loadTraces()"
-            >{{ t('runs.filter.failed') }}</button>
+            >
+              {{ t('runs.filter.failed') }}
+            </button>
           </div>
         </div>
 
-        <div class="ticket-list" v-if="!loadingList && traceList.length > 0">
-          <div
+        <div v-if="errorMessage" class="queue-error" role="alert">
+          <AppIcon name="alert" :size="14" />
+          <span>{{ errorMessage }}</span>
+        </div>
+
+        <div v-if="!loadingList && traceList.length > 0" class="ticket-list">
+          <button
             v-for="item in traceList"
             :key="item.job_id"
+            type="button"
             :class="['ticket-item', { active: selectedJobId === item.job_id }]"
             @click="selectTicket(item.ticket_id, item.job_id)"
           >
             <div class="ticket-item__top">
-              <span class="ticket-id">#{{ item.ticket_id }}</span>
-              <span :class="['status-dot', item.status]"></span>
-              <span class="status-tag">{{ item.status }}</span>
-              <span class="duration-badge">{{ item.duration }}</span>
+              <span class="ticket-id mono tabular">#{{ item.ticket_id }}</span>
+              <span :class="['run-state-tag', `state-${item.status}`]">
+                <span class="run-state-tag__dot" aria-hidden="true" />
+                {{ item.status }}
+              </span>
+              <span class="ticket-duration mono tabular">{{ item.duration }}</span>
             </div>
-            <div class="ticket-email" v-if="item.requester_email">{{ item.requester_email }}</div>
-            <div class="ticket-preview">{{ item.customer_message || item.reply_preview || ('工单 #' + item.ticket_id) }}</div>
-            <div class="ticket-meta">
-              <span class="meta-tag" v-if="item.tool_calls_count > 0">🛠️ {{ item.tool_calls_count }} 工具</span>
-              <span class="meta-tag" v-if="item.delivery_status">🚀 {{ item.delivery_status }}</span>
-              <span class="meta-time">{{ item.created_at.slice(11, 19) }}</span>
+
+            <div class="ticket-preview">
+              {{ item.customer_message || item.reply_preview || ('工单 #' + item.ticket_id) }}
             </div>
+
+            <div class="ticket-subline">
+              <span v-if="item.requester_email" class="ticket-email">{{ item.requester_email }}</span>
+              <span class="ticket-time mono tabular">{{ item.created_at.slice(11, 19) }}</span>
+            </div>
+
+            <div v-if="item.tool_calls_count > 0 || item.delivery_status" class="ticket-chips">
+              <span v-if="item.tool_calls_count > 0" class="mini-chip">
+                <AppIcon name="wrench" :size="11" />
+                <span class="tabular">{{ item.tool_calls_count }} {{ locale === 'zh-CN' ? '工具' : 'tools' }}</span>
+              </span>
+              <span v-if="item.delivery_status" class="mini-chip" :class="{ 'mini-chip--accent': item.delivery_status === 'sent' }">
+                <AppIcon name="send" :size="11" />
+                <span>{{ item.delivery_status }}</span>
+              </span>
+            </div>
+
             <div class="ticket-coverage-summary">
               <span>
                 {{ t('runs.coverage.list_latest') }}
                 <template v-if="item.ticket_coverage?.latest_customer_seq != null">#{{ item.ticket_coverage.latest_customer_seq }}</template>
               </span>
-              <strong :class="{ 'coverage-pending': item.ticket_coverage?.status === 'pending' }">
+              <strong :class="{ 'coverage-pending': item.ticket_coverage?.status === 'pending', 'coverage-answered': item.ticket_coverage?.status === 'answered' }">
                 {{ t('runs.coverage.' + (item.ticket_coverage?.status ?? 'unknown')) }}
               </strong>
-              <span v-if="item.ticket_coverage?.status === 'pending' && item.ticket_coverage.pending_age_seconds != null">
+              <span v-if="item.ticket_coverage?.status === 'pending' && item.ticket_coverage.pending_age_seconds != null" class="tabular">
                 {{ formatPendingAge(item.ticket_coverage.pending_age_seconds) }}
               </span>
-              <span v-if="item.ticket_coverage?.human_takeover">{{ t('runs.coverage.takeover') }}</span>
+              <span v-if="item.ticket_coverage?.human_takeover" class="cov-takeover">
+                {{ t('runs.coverage.takeover') }}
+              </span>
             </div>
-          </div>
+          </button>
         </div>
 
-        <div class="empty-list" v-else-if="!loadingList">
-          <AppIcon name="runs" :size="24" />
-          <p>{{ t('runs.empty.tickets') }}</p>
-        </div>
+        <EmptyState
+          v-else-if="!loadingList"
+          compact
+          icon="inbox"
+          :title="t('runs.empty.tickets')"
+          :description="t('runs.empty.tickets_hint')"
+        />
 
-        <div class="loading-state" v-else>
-          <p>{{ t('runs.loading.tickets') }}</p>
+        <div v-else class="pane-loading">
+          <AppIcon name="refresh" :size="16" class="spinning" />
+          <span>{{ t('runs.loading.tickets') }}</span>
         </div>
       </aside>
 
-      <!-- Right Column: Interactive Trace Player -->
-      <main class="trace-player">
-        <div v-if="actionMessage" class="action-banner">{{ actionMessage }}</div>
+      <!-- Full-Canvas 2-Column Intercom-Style Stage -->
+      <div v-if="selectedDetail" class="conversation-grid">
+        <!-- Left Main Canvas: Asymmetric Customer ↔ Agent Conversation & Reasoning -->
+        <main class="transcript-pane">
+          <div class="transcript-inner">
+            <div v-if="actionMessage" :class="['alert-strip', `alert-strip--${actionTone}`, 'stage-toast']" role="status">
+              <AppIcon :name="actionTone === 'danger' ? 'alert' : actionTone === 'success' ? 'check-circle' : 'activity'" :size="15" class="alert-strip__icon" />
+              <span>{{ actionMessage }}</span>
+            </div>
 
-        <div v-if="selectedDetail" class="trace-content">
-          <!-- Hero Header -->
-          <header class="player-hero">
-            <div class="hero-main">
-              <div class="hero-title-line">
-                <h2>工单 #{{ selectedDetail.ticket_id }} {{ t('runs.hero.audit') }}</h2>
+            <!-- Bubble 1: Customer Inquiry (Left-Aligned) -->
+            <article class="chat-turn chat-turn--customer">
+              <div class="chat-avatar chat-avatar--customer" aria-hidden="true">
+                {{ (selectedDetail.requester_email || 'C').slice(0, 1).toUpperCase() }}
+              </div>
+              <div class="chat-bubble chat-bubble--customer">
+                <header class="bubble-head">
+                  <div class="bubble-who">
+                    <strong>{{ t('runs.step.customer') }}</strong>
+                    <span class="bubble-sub">{{ selectedDetail.requester_email || '未知客户' }}</span>
+                  </div>
+                  <div class="bubble-tools">
+                    <time class="mono tabular">{{ selectedDetail.created_at }}</time>
+                    <button
+                      v-if="selectedDetail.customer_message"
+                      type="button"
+                      class="copy-btn"
+                      @click="copyText(selectedDetail.customer_message, 'customer-msg')"
+                    >
+                      <AppIcon :name="copiedKey === 'customer-msg' ? 'check' : 'copy'" :size="12" />
+                      <span>{{ copiedKey === 'customer-msg' ? t('common.copied') : t('common.copy') }}</span>
+                    </button>
+                  </div>
+                </header>
+                <div class="bubble-body">
+                  {{ selectedDetail.customer_message || '未获取到客户原始消息' }}
+                </div>
+              </div>
+            </article>
+
+            <!-- System Notice / Mode B Interception -->
+            <div v-if="selectedDetail.error" :class="['system-event-card', `event-${selectedDetail.status}`]">
+              <div class="system-event-card__head">
+                <div class="system-event-card__title">
+                  <AppIcon :name="selectedDetail.status === 'cancelled' ? 'shield' : 'alert'" :size="15" />
+                  <strong>{{ selectedDetail.status === 'cancelled' ? '模式 B：人工优先保护拦截' : '系统排障与执行状态提示' }}</strong>
+                </div>
                 <span :class="['status-pill', selectedDetail.status]">{{ selectedDetail.status }}</span>
               </div>
-              <div class="hero-sub">
-                <span>{{ t('runs.hero.customer') }}: <strong>{{ selectedDetail.requester_email || '未知客户' }}</strong></span>
-                <span class="divider">·</span>
-                <span>{{ t('runs.hero.model') }}: <strong>{{ selectedDetail.model || '-' }}</strong></span>
-                <span class="divider">·</span>
-                <span>{{ t('runs.hero.duration') }}: <strong>{{ selectedDetail.duration }}</strong></span>
+              <p class="system-event-card__body">{{ selectedDetail.error }}</p>
+            </div>
+
+            <!-- Centered Interactive Agent Reasoning & Tools Accordion -->
+            <section
+              v-if="(selectedDetail.steps && selectedDetail.steps.length > 0) || !selectedDetail.error"
+              class="process-capsule"
+            >
+              <div
+                class="process-capsule__bar"
+                role="button"
+                tabindex="0"
+                :aria-expanded="isProcessingLogExpanded"
+                @click="isProcessingLogExpanded = !isProcessingLogExpanded"
+                @keydown.enter.prevent="isProcessingLogExpanded = !isProcessingLogExpanded"
+                @keydown.space.prevent="isProcessingLogExpanded = !isProcessingLogExpanded"
+              >
+                <div class="process-capsule__meta">
+                  <span class="capsule-icon"><AppIcon name="zap" :size="13" /></span>
+                  <strong>{{ t('runs.step.processing') }}</strong>
+                  <span v-if="toolCallSteps.length > 0" class="capsule-pill capsule-pill--accent tabular">
+                    {{ toolCallSteps.length }} {{ t('runs.step.tools_count') }}
+                  </span>
+                  <span v-else class="capsule-pill capsule-pill--success">
+                    {{ t('runs.step.direct_resolve') }}
+                  </span>
+                  <span v-if="thinkingSteps.length > 0" class="capsule-pill">
+                    {{ locale === 'zh-CN' ? '含思考链' : 'Reasoning' }}
+                  </span>
+                  <span v-if="selectedDetail.duration" class="capsule-pill mono tabular">
+                    {{ selectedDetail.duration }}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="btn-toggle-processing-log"
+                  @click.stop="isProcessingLogExpanded = !isProcessingLogExpanded"
+                >
+                  {{ isProcessingLogExpanded ? t('runs.step.processing_collapse') : t('runs.step.processing_expand') }}
+                </button>
+              </div>
+
+              <div v-show="isProcessingLogExpanded" class="processing-log-body">
+                <!-- Thinking Chain -->
+                <div
+                  v-for="(step, idx) in thinkingSteps"
+                  :key="'th-' + idx"
+                  class="span-card span-card--thinking"
+                >
+                  <div class="span-card__head" @click="thinkingExpanded = !thinkingExpanded">
+                    <div class="span-card__title">
+                      <AppIcon name="cpu" :size="13" />
+                      <strong>{{ t('runs.step.thinking') }}</strong>
+                    </div>
+                    <button type="button" class="link-toggle-btn" @click.stop="thinkingExpanded = !thinkingExpanded">
+                      {{ thinkingExpanded ? (locale === 'zh-CN' ? '折叠' : 'Collapse') : (locale === 'zh-CN' ? '展开' : 'Expand') }}
+                    </button>
+                  </div>
+                  <div v-if="thinkingExpanded" class="thinking-content">
+                    <pre>{{ step.thinking }}</pre>
+                  </div>
+                </div>
+
+                <!-- Tool Call Spans -->
+                <div
+                  v-for="(step, idx) in toolCallSteps"
+                  :key="'tc-' + idx"
+                  class="span-card"
+                >
+                  <div class="span-card__head" @click="toggleToolExpand(idx)">
+                    <div class="tool-meta">
+                      <span :class="['service-badge', serviceBadgeClass(step.service)]">{{ step.service || 'MCP' }}</span>
+                      <strong class="tool-name mono">{{ step.toolName }}</strong>
+                      <span :class="['span-status', step.status === 'failed' ? 'span-status--fail' : 'span-status--ok']">
+                        {{ step.status === 'failed' ? 'Failed' : 'Succeeded' }}
+                      </span>
+                      <span v-if="step.call_id || step.toolCallId" class="call-id-tag mono">
+                        #{{ step.call_id || step.toolCallId }}
+                      </span>
+                    </div>
+                    <div class="header-right">
+                      <span class="step-index tabular">{{ t('runs.step.tools') }} #{{ idx + 1 }}</span>
+                      <button type="button" class="link-toggle-btn tool-toggle-btn" @click.stop="toggleToolExpand(idx)">
+                        {{ isToolExpanded(idx) ? (locale === 'zh-CN' ? '折叠' : 'Collapse') : (locale === 'zh-CN' ? '展开' : 'Expand') }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div v-show="isToolExpanded(idx)" class="tool-io-grid">
+                    <!-- Arguments -->
+                    <div class="io-col">
+                      <div class="io-header">
+                        <span class="io-label">
+                          <AppIcon name="sliders" :size="12" />
+                          <span>{{ locale === 'zh-CN' ? '输入参数 (Arguments)' : 'Input Arguments' }}</span>
+                        </span>
+                        <button
+                          v-if="step.arguments && (typeof step.arguments === 'string' || Object.keys(step.arguments).length > 0)"
+                          type="button"
+                          class="copy-btn"
+                          @click="copyText(typeof step.arguments === 'string' ? step.arguments : (step.arguments?.query || JSON.stringify(step.arguments, null, 2)), 'arg-' + idx)"
+                        >
+                          <AppIcon :name="copiedKey === 'arg-' + idx ? 'check' : 'copy'" :size="11" />
+                          <span>{{ copiedKey === 'arg-' + idx ? (locale === 'zh-CN' ? '已复制' : 'Copied') : (locale === 'zh-CN' ? '复制' : 'Copy') }}</span>
+                        </button>
+                      </div>
+                      <pre v-if="typeof step.arguments?.query === 'string'" class="code-well code-well--sql">{{ step.arguments.query }}</pre>
+                      <pre v-else-if="step.arguments && (typeof step.arguments === 'string' || Object.keys(step.arguments).length > 0)" class="code-well">{{ typeof step.arguments === 'string' ? step.arguments : JSON.stringify(step.arguments, null, 2) }}</pre>
+                      <div v-else class="empty-io-hint">
+                        {{ locale === 'zh-CN' ? '无输入参数（无参调用）' : 'No input arguments' }}
+                      </div>
+                    </div>
+
+                    <!-- Execution Output -->
+                    <div class="io-col">
+                      <div class="io-header">
+                        <span class="io-label">
+                          <AppIcon name="database" :size="12" />
+                          <span>{{ locale === 'zh-CN' ? '执行结果 (Output)' : 'Execution Output' }}</span>
+                          <span v-if="isTabular(step.result)" class="io-count tabular">
+                            {{ step.result.length }} {{ locale === 'zh-CN' ? '条记录' : 'rows' }}
+                          </span>
+                        </span>
+                        <button
+                          v-if="step.result"
+                          type="button"
+                          class="copy-btn"
+                          @click="copyText(typeof step.result === 'string' ? step.result : JSON.stringify(step.result, null, 2), 'res-' + idx)"
+                        >
+                          <AppIcon :name="copiedKey === 'res-' + idx ? 'check' : 'copy'" :size="11" />
+                          <span>{{ copiedKey === 'res-' + idx ? (locale === 'zh-CN' ? '已复制' : 'Copied') : (locale === 'zh-CN' ? '复制' : 'Copy') }}</span>
+                        </button>
+                      </div>
+
+                      <div v-if="isTabular(step.result)" class="result-table-wrap">
+                        <table class="result-table">
+                          <thead>
+                            <tr>
+                              <th v-for="h in getTableHeaders(step.result)" :key="h">{{ h }}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr v-for="(row, rIdx) in (isTableExpanded(idx) ? step.result : step.result.slice(0, 10))" :key="rIdx">
+                              <td v-for="h in getTableHeaders(step.result)" :key="h">{{ row[h] }}</td>
+                            </tr>
+                          </tbody>
+                        </table>
+                        <div v-if="step.result.length > 10" class="table-more">
+                          <button type="button" class="link-toggle-btn" @click="toggleTableExpand(idx)">
+                            {{ isTableExpanded(idx) ? (locale === 'zh-CN' ? '收起多余记录' : 'Show less') : (locale === 'zh-CN' ? `展开全部 ${step.result.length} 条记录` : `Show all ${step.result.length} rows`) }}
+                          </button>
+                        </div>
+                      </div>
+
+                      <pre v-else-if="step.result" class="code-well">{{ typeof step.result === 'string' ? step.result : JSON.stringify(step.result, null, 2) }}</pre>
+
+                      <div v-else class="empty-io-hint">
+                        {{ locale === 'zh-CN' ? '执行完成，无返回数据' : 'Execution succeeded with empty output' }}
+                      </div>
+                    </div>
+
+                    <!-- Evidence Tags -->
+                    <div v-if="step.evidence_ids && step.evidence_ids.length > 0" class="evidence-row">
+                      <span class="evidence-label">{{ locale === 'zh-CN' ? '关联证据' : 'Evidence' }}</span>
+                      <span v-for="ev in step.evidence_ids" :key="ev" class="evidence-chip mono">{{ ev }}</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Direct Reasoning Fallback (0 tools called) -->
+                <div v-if="toolCallSteps.length === 0" class="span-card span-card--direct">
+                  <div class="span-card__head">
+                    <div class="tool-meta">
+                      <span :class="['service-badge', selectedDetail.status === 'failed' ? 'svc--signoz' : 'svc--zd']">
+                        {{ selectedDetail.status === 'failed' ? (locale === 'zh-CN' ? '未记录工具流水' : 'No Trace Recorded') : (locale === 'zh-CN' ? '端到端直接推理' : 'Direct Reasoning') }}
+                      </span>
+                      <strong class="direct-title">
+                        {{ selectedDetail.status === 'failed'
+                          ? (locale === 'zh-CN' ? '任务异常终止（未持久化调用明细）' : 'Run Interrupted before Trace Persisted')
+                          : (selectedDetail.status === 'cancelled'
+                            ? (locale === 'zh-CN' ? '任务已打断（未持久化完整流水）' : 'Run Cancelled before Finalization')
+                            : (locale === 'zh-CN' ? '基于知识库与规则解答' : 'Knowledge-Grounded Resolution'))
+                        }}
+                      </strong>
+                    </div>
+                    <span class="capsule-pill">
+                      {{ selectedDetail.status === 'failed'
+                        ? (locale === 'zh-CN' ? '异常退出' : 'Interrupted')
+                        : (locale === 'zh-CN' ? '未触发外部 MCP 工具' : 'No External MCP')
+                      }}
+                    </span>
+                  </div>
+                  <p class="direct-desc">
+                    {{ selectedDetail.status === 'failed'
+                      ? (locale === 'zh-CN'
+                        ? '该工单任务在终态持久化前发生异常中断或打断，历史推理中途执行的工具调用未完整落盘至流水记录表。'
+                        : 'The job failed or was interrupted before trace telemetry could be fully committed.')
+                      : (selectedDetail.status === 'cancelled'
+                        ? (locale === 'zh-CN'
+                          ? '该工单在推理途中收到新事件或被人工优先保护接管打断，未持久化完整工具调用记录。'
+                          : 'The job was cancelled or intercepted before completing tool telemetry.')
+                        : (locale === 'zh-CN'
+                          ? '本工单诉求明确，AI 经推理后已直接在内置客服知识库与业务规则中命中解决方案，未触发额外的外部工具调用。'
+                          : 'The inquiry was resolved directly via internal guidelines without requiring external tool invocations.'))
+                    }}
+                  </p>
+                </div>
+              </div>
+            </section>
+
+            <!-- Bubble 2: Agent Final Reply / Internal Draft (Right-Aligned) -->
+            <article v-if="selectedDetail.final_reply" class="chat-turn chat-turn--agent">
+              <div
+                :class="[
+                  'chat-bubble',
+                  selectedDetail.reply_kind === 'internal_draft' ? 'chat-bubble--draft' : 'chat-bubble--agent',
+                ]"
+              >
+                <header class="bubble-head">
+                  <div class="bubble-who">
+                    <strong>{{ t(selectedDetail.reply_kind === 'internal_draft' ? 'runs.step.internal_draft' : 'runs.step.reply') }}</strong>
+                    <span v-if="selectedDetail.reply_kind === 'internal_draft'" class="draft-tag">
+                      {{ t('runs.step.internal_draft_tag') }}
+                    </span>
+                  </div>
+                  <button type="button" class="copy-btn" @click="copyText(selectedDetail.final_reply, 'final-reply')">
+                    <AppIcon :name="copiedKey === 'final-reply' ? 'check' : 'copy'" :size="12" />
+                    <span>{{ copiedKey === 'final-reply' ? t('common.copied') : t('common.copy') }}</span>
+                  </button>
+                </header>
+
+                <pre class="reply-pre">{{ selectedDetail.final_reply }}</pre>
+
+                <!-- Attached Delivery Receipt Strip -->
+                <footer v-if="selectedDetail.delivery" class="delivery-footer">
+                  <div class="delivery-footer__head">
+                    <span class="delivery-footer__title">
+                      <AppIcon name="send" :size="12" />
+                      <span>{{ t('runs.step.delivery') }}</span>
+                    </span>
+                    <span
+                      :class="[
+                        'delivery-state',
+                        selectedDetail.delivery.status === 'sent' ? 'delivery-state--sent' : '',
+                        selectedDetail.delivery.status === 'uncertain' ? 'delivery-state--uncertain' : '',
+                      ]"
+                    >
+                      {{ selectedDetail.delivery.status }}
+                    </span>
+                  </div>
+
+                  <div class="delivery-kv-row">
+                    <span>{{ selectedDetail.delivery.channel }}</span>
+                    <span class="mono tabular">{{ selectedDetail.delivery.total_duration_ms ?? '—' }}ms</span>
+                    <span v-if="selectedDetail.delivery.timings?.channel_ms" class="mono tabular">
+                      渠道切换 {{ selectedDetail.delivery.timings.channel_ms }}ms
+                    </span>
+                    <code v-if="selectedDetail.delivery.delivery_id" class="mono">
+                      {{ t('runs.delivery.id') }} {{ selectedDetail.delivery.delivery_id }}
+                    </code>
+                  </div>
+
+                  <button
+                    v-if="selectedDetail.delivery.status === 'uncertain' && selectedDetail.delivery.delivery_id && api.resolveDeliveryByStaff"
+                    type="button"
+                    class="btn btn--secondary btn--sm delivery-staff-btn"
+                    @click="openStaffResolutionDialog"
+                  >
+                    <AppIcon name="user-check" :size="13" />
+                    <span>{{ t('runs.delivery.staff_action') }}</span>
+                  </button>
+                </footer>
+              </div>
+
+              <div class="chat-avatar chat-avatar--agent" aria-hidden="true">
+                <AppIcon name="cpu" :size="14" />
+              </div>
+            </article>
+
+            <!-- Standalone Delivery Card if no final_reply text was rendered -->
+            <div v-else-if="selectedDetail.delivery" class="standalone-delivery">
+              <div class="delivery-footer__head">
+                <span class="delivery-footer__title">
+                  <AppIcon name="send" :size="12" />
+                  <span>{{ t('runs.step.delivery') }}</span>
+                </span>
+                <span class="delivery-state">{{ selectedDetail.delivery.status }}</span>
+              </div>
+              <div class="delivery-kv-row">
+                <span>{{ selectedDetail.delivery.channel }}</span>
+                <span class="mono tabular">{{ selectedDetail.delivery.total_duration_ms ?? '—' }}ms</span>
+                <code v-if="selectedDetail.delivery.delivery_id" class="mono">{{ selectedDetail.delivery.delivery_id }}</code>
               </div>
             </div>
-            <div class="hero-actions">
-              <button class="btn-action" :title="t('runs.btn.retry')" @click="retryCurrentJob">
-                <AppIcon name="refresh" :size="14" />
-                <span>{{ t('runs.btn.retry') }}</span>
-              </button>
-              <button class="btn-action btn-skip" :title="t('runs.btn.skip')" @click="skipCurrentJob()">
-                <span>{{ t('runs.btn.skip') }}</span>
-              </button>
-              <button class="btn-action btn-escalate" :title="t('runs.btn.escalate')" @click="escalateCurrentJob()">
-                <span>{{ t('runs.btn.escalate') }}</span>
-              </button>
+          </div>
+        </main>
+
+        <!-- Right Sticky Audit & Operator Dossier -->
+        <aside class="dossier-rail">
+          <div class="dossier-section">
+            <div class="dossier-head">
+              <h3>工单 #{{ selectedDetail.ticket_id }} {{ t('runs.hero.audit') }}</h3>
               <a
                 :href="'https://langgenius.zendesk.com/agent/tickets/' + selectedDetail.ticket_id"
                 target="_blank"
-                class="btn-action btn-secondary"
+                rel="noopener noreferrer"
+                class="zd-ext-link"
               >
                 <span>{{ t('runs.btn.zd_origin') }}</span>
-                <AppIcon name="external" :size="13" />
+                <AppIcon name="external" :size="12" />
               </a>
             </div>
-          </header>
 
-          <section class="ticket-coverage" aria-labelledby="ticket-coverage-title">
+            <div class="dossier-actions">
+              <button type="button" class="btn btn--primary btn--sm" :title="t('runs.btn.retry')" @click="retryCurrentJob">
+                <AppIcon name="refresh" :size="13" />
+                <span>{{ t('runs.btn.retry') }}</span>
+              </button>
+              <button type="button" class="btn btn--secondary btn--sm" :title="t('runs.btn.skip')" @click="requestSkipJob()">
+                <AppIcon name="stop-circle" :size="13" />
+                <span>{{ t('runs.btn.skip') }}</span>
+              </button>
+              <button type="button" class="btn btn--danger btn--sm dossier-actions__wide" :title="t('runs.btn.escalate')" @click="requestEscalateJob()">
+                <AppIcon name="shield-alert" :size="13" />
+                <span>{{ t('runs.btn.escalate') }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Ticket Coverage Dossier Block -->
+          <section
+            :class="[
+              'dossier-section',
+              'ticket-coverage',
+              selectedCoverage?.status === 'pending' ? 'ticket-coverage--pending' : '',
+              selectedCoverage?.status === 'answered' ? 'ticket-coverage--answered' : '',
+            ]"
+            aria-labelledby="ticket-coverage-title"
+          >
             <div class="ticket-coverage-heading">
               <h3 id="ticket-coverage-title">{{ t('runs.coverage.title') }}</h3>
-              <strong :class="{ 'coverage-pending': selectedCoverage?.status === 'pending' }">
+              <strong :class="{ 'coverage-pending': selectedCoverage?.status === 'pending', 'coverage-answered': selectedCoverage?.status === 'answered' }">
                 {{ t('runs.coverage.' + (selectedCoverage?.status ?? 'unknown')) }}
               </strong>
             </div>
-            <dl>
-              <div>
+
+            <dl class="dossier-dl">
+              <div class="dossier-dl__row">
                 <dt>{{ t('runs.coverage.latest') }}</dt>
-                <dd>{{ selectedCoverage?.latest_customer_seq == null ? t('runs.coverage.unknown') : `#${selectedCoverage.latest_customer_seq}` }}</dd>
+                <dd class="mono tabular">{{ selectedCoverage?.latest_customer_seq == null ? t('runs.coverage.unknown') : `#${selectedCoverage.latest_customer_seq}` }}</dd>
               </div>
-              <div v-if="selectedCoverage?.status === 'pending'">
+              <div v-if="selectedCoverage?.status === 'pending'" class="dossier-dl__row">
                 <dt>{{ t('runs.coverage.pending_age') }}</dt>
-                <dd>{{ formatPendingAge(selectedCoverage.pending_age_seconds) }}</dd>
+                <dd class="tabular">{{ formatPendingAge(selectedCoverage.pending_age_seconds) }}</dd>
               </div>
-              <div v-if="selectedCoverage?.answered_customer_seq != null">
+              <div v-if="selectedCoverage?.answered_customer_seq != null" class="dossier-dl__row">
                 <dt>{{ t('runs.coverage.answered_message') }}</dt>
-                <dd>#{{ selectedCoverage.answered_customer_seq }}</dd>
+                <dd class="mono tabular">#{{ selectedCoverage.answered_customer_seq }}</dd>
               </div>
-              <div>
+              <div class="dossier-dl__row">
                 <dt>{{ t('runs.coverage.answered_job') }}</dt>
-                <dd>{{ selectedCoverage?.answered_by_job_id ?? t('runs.coverage.unknown') }}</dd>
+                <dd class="mono">{{ selectedCoverage?.answered_by_job_id ?? t('runs.coverage.unknown') }}</dd>
               </div>
-              <div>
+              <div class="dossier-dl__row">
                 <dt>{{ t('runs.coverage.takeover') }}</dt>
                 <dd>{{ t(selectedCoverage?.human_takeover == null ? 'runs.coverage.unknown' : selectedCoverage.human_takeover ? 'runs.coverage.takeover_active' : 'runs.coverage.takeover_inactive') }}</dd>
               </div>
             </dl>
           </section>
 
-          <!-- Timeline Stream -->
-          <div class="timeline-stream">
-            <!-- Step 1: Customer Incoming -->
-            <div class="stream-node">
-              <div class="node-marker marker-inbound">📥</div>
-              <div class="node-body card">
-                <div class="card-header">
-                  <span class="step-title">{{ t('runs.step.customer') }}</span>
-                  <span class="timestamp">{{ selectedDetail.created_at }}</span>
-                </div>
-                <div class="customer-message-box">
-                  {{ selectedDetail.customer_message || '未获取到客户原始消息' }}
-                </div>
+          <!-- Run Metadata Block -->
+          <div class="dossier-section">
+            <h3 class="dossier-subhead">{{ locale === 'zh-CN' ? '执行摘要' : 'Run Summary' }}</h3>
+            <dl class="dossier-dl">
+              <div class="dossier-dl__row">
+                <dt>{{ t('runs.hero.customer') }}</dt>
+                <dd>{{ selectedDetail.requester_email || '未知客户' }}</dd>
               </div>
-            </div>
-
-            <!-- Step Notice (if error or cancelled protection) -->
-            <div class="stream-node" v-if="selectedDetail.error">
-              <div class="node-marker marker-notice">{{ selectedDetail.status === 'cancelled' ? '🛡️' : '⚠️' }}</div>
-              <div :class="['node-body', 'card', 'card-notice', selectedDetail.status]">
-                <div class="card-header">
-                  <span class="step-title">{{ selectedDetail.status === 'cancelled' ? '模式 B：人工优先保护拦截' : '系统排障/执行状态提示' }}</span>
-                  <span :class="['status-pill', selectedDetail.status]">{{ selectedDetail.status }}</span>
-                </div>
-                <div class="notice-box">
-                  {{ selectedDetail.error }}
-                </div>
+              <div class="dossier-dl__row">
+                <dt>{{ t('runs.hero.model') }}</dt>
+                <dd class="mono">{{ selectedDetail.model || '—' }}</dd>
               </div>
-            </div>
-
-            <!-- Step 2: Processing Details (Collapsible by default) -->
-            <div class="stream-node processing-node" v-if="(selectedDetail.steps && selectedDetail.steps.length > 0) || !selectedDetail.error">
-              <div class="node-marker marker-processing">⚡</div>
-              <div class="node-body card card-processing-log">
-                <!-- Clickable Collapsible Bar -->
-                <div class="card-header cursor-pointer processing-header" @click="isProcessingLogExpanded = !isProcessingLogExpanded">
-                  <div class="processing-meta">
-                    <span class="processing-icon">
-                      <AppIcon name="spark" :size="14" />
-                    </span>
-                    <strong class="processing-title">{{ t('runs.step.processing') }}</strong>
-                    <span class="badge-tool-count" v-if="toolCallSteps.length > 0">
-                      {{ toolCallSteps.length }} {{ t('runs.step.tools_count') }}
-                    </span>
-                    <span class="badge-tool-count badge-direct" v-else>
-                      {{ t('runs.step.direct_resolve') }}
-                    </span>
-                    <span class="badge-thinking-tag" v-if="selectedDetail.steps && selectedDetail.steps.some(s => s.type === 'thinking')">
-                      {{ locale === 'zh-CN' ? '含思考链' : 'Reasoning' }}
-                    </span>
-                    <span class="badge-duration" v-if="selectedDetail.duration">
-                      {{ selectedDetail.duration }}
-                    </span>
-                  </div>
-                  <div class="header-right">
-                    <button type="button" class="btn-toggle-processing-log">
-                      {{ isProcessingLogExpanded ? t('runs.step.processing_collapse') : t('runs.step.processing_expand') }}
-                    </button>
-                  </div>
-                </div>
-
-                <!-- Collapsible Body: Only visible when clicked -->
-                <div class="processing-log-body" v-show="isProcessingLogExpanded">
-                  <!-- Reasoning / Thinking -->
-                  <div
-                    class="inner-step-card card card-thinking"
-                    v-for="(step, idx) in (selectedDetail.steps || []).filter(s => s.type === 'thinking')"
-                    :key="'th-' + idx"
-                  >
-                    <div class="card-header thinking-toggle" @click="thinkingExpanded = !thinkingExpanded">
-                      <div class="thinking-label">
-                        <AppIcon name="spark" :size="14" />
-                        <strong>{{ t('runs.step.thinking') }}</strong>
-                      </div>
-                      <button class="btn-text">{{ thinkingExpanded ? (locale === 'zh-CN' ? '折叠' : 'Collapse') : (locale === 'zh-CN' ? '展开' : 'Expand') }}</button>
-                    </div>
-                    <div class="thinking-content" v-if="thinkingExpanded">
-                      <pre>{{ step.thinking }}</pre>
-                    </div>
-                  </div>
-
-                  <!-- Tool Calls -->
-                  <div
-                    class="inner-step-card card card-tool"
-                    v-for="(step, idx) in toolCallSteps"
-                    :key="'tc-' + idx"
-                  >
-                    <div class="card-header cursor-pointer" @click="toggleToolExpand(idx)">
-                      <div class="tool-meta">
-                        <span :class="['service-badge', serviceBadgeClass(step.service)]">{{ step.service || 'MCP' }}</span>
-                        <strong class="tool-name">{{ step.toolName }}</strong>
-                        <span :class="['status-pill', step.status === 'failed' ? 'pill-fail' : 'pill-ok']">
-                          {{ step.status === 'failed' ? 'Failed' : 'Succeeded' }}
-                        </span>
-                        <span v-if="step.call_id || step.toolCallId" class="call-id-tag">
-                          #{{ step.call_id || step.toolCallId }}
-                        </span>
-                      </div>
-                      <div class="header-right">
-                        <span class="step-index">{{ t('runs.step.tools') }} #{{ idx + 1 }}</span>
-                        <button type="button" class="btn-text tool-toggle-btn" @click.stop="toggleToolExpand(idx)">
-                          {{ isToolExpanded(idx) ? (locale === 'zh-CN' ? '折叠' : 'Collapse') : (locale === 'zh-CN' ? '展开' : 'Expand') }}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div class="tool-expanded-body" v-show="isToolExpanded(idx)">
-                      <!-- Tool Arguments -->
-                      <div class="code-block input-block">
-                        <div class="code-header-bar">
-                          <span class="code-label-title">
-                            <AppIcon name="sliders" :size="12" />
-                            {{ locale === 'zh-CN' ? '输入参数 (Arguments)' : 'Input Arguments' }}
-                          </span>
-                          <button
-                            v-if="step.arguments && (typeof step.arguments === 'string' || Object.keys(step.arguments).length > 0)"
-                            type="button"
-                            class="btn-copy-sm"
-                            @click="copyText(typeof step.arguments === 'string' ? step.arguments : (step.arguments?.query || JSON.stringify(step.arguments, null, 2)), 'arg-' + idx)"
-                          >
-                            {{ copiedKey === 'arg-' + idx ? (locale === 'zh-CN' ? '已复制 ✓' : 'Copied ✓') : (locale === 'zh-CN' ? '复制' : 'Copy') }}
-                          </button>
-                        </div>
-                        <pre v-if="typeof step.arguments?.query === 'string'" class="code-pre sql-pre">{{ step.arguments.query }}</pre>
-                        <pre v-else-if="step.arguments && (typeof step.arguments === 'string' || Object.keys(step.arguments).length > 0)" class="code-pre">{{ typeof step.arguments === 'string' ? step.arguments : JSON.stringify(step.arguments, null, 2) }}</pre>
-                        <div v-else class="empty-param-hint">
-                          {{ locale === 'zh-CN' ? '无输入参数（无参调用）' : 'No input arguments' }}
-                        </div>
-                      </div>
-
-                      <!-- Tool Results: Table or JSON -->
-                      <div class="result-block">
-                        <div class="code-header-bar">
-                          <span class="code-label-title">
-                            <AppIcon name="overview" :size="12" />
-                            {{ locale === 'zh-CN' ? '执行结果 (Output)' : 'Execution Output' }}
-                            <span v-if="isTabular(step.result)" class="badge-count">
-                              {{ step.result.length }} {{ locale === 'zh-CN' ? '条记录' : 'records' }}
-                            </span>
-                          </span>
-                          <button
-                            v-if="step.result"
-                            type="button"
-                            class="btn-copy-sm"
-                            @click="copyText(typeof step.result === 'string' ? step.result : JSON.stringify(step.result, null, 2), 'res-' + idx)"
-                          >
-                            {{ copiedKey === 'res-' + idx ? (locale === 'zh-CN' ? '已复制 ✓' : 'Copied ✓') : (locale === 'zh-CN' ? '复制' : 'Copy') }}
-                          </button>
-                        </div>
-
-                        <!-- Render Table if Tabular -->
-                        <div class="apple-table-wrap" v-if="isTabular(step.result)">
-                          <table class="apple-table">
-                            <thead>
-                              <tr>
-                                <th v-for="h in getTableHeaders(step.result)" :key="h">{{ h }}</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              <tr v-for="(row, rIdx) in (isTableExpanded(idx) ? step.result : step.result.slice(0, 10))" :key="rIdx">
-                                <td v-for="h in getTableHeaders(step.result)" :key="h">{{ row[h] }}</td>
-                              </tr>
-                            </tbody>
-                          </table>
-                          <div class="table-more" v-if="step.result.length > 10">
-                            <button type="button" class="btn-more-rows" @click="toggleTableExpand(idx)">
-                              {{ isTableExpanded(idx) ? (locale === 'zh-CN' ? '收起多余记录' : 'Show less') : (locale === 'zh-CN' ? `展开全部 ${step.result.length} 条记录` : `Show all ${step.result.length} records`) }}
-                            </button>
-                          </div>
-                        </div>
-
-                        <!-- Render Formatted Code -->
-                        <pre v-else-if="step.result" class="json-pre code-pre">{{ typeof step.result === 'string' ? step.result : JSON.stringify(step.result, null, 2) }}</pre>
-
-                        <div v-else class="empty-param-hint">
-                          {{ locale === 'zh-CN' ? '执行完成，无返回数据 (Empty output)' : 'Execution succeeded with empty output' }}
-                        </div>
-                      </div>
-
-                      <!-- Evidence tags -->
-                      <div class="evidence-block" v-if="step.evidence_ids && step.evidence_ids.length > 0">
-                        <span class="evidence-label">{{ locale === 'zh-CN' ? '关联证据 (Evidence):' : 'Evidence:' }}</span>
-                        <span v-for="ev in step.evidence_ids" :key="ev" class="evidence-tag">{{ ev }}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <!-- Direct Reasoning / Fallback Node (When 0 tools called) -->
-                  <div class="inner-step-card card card-direct" v-if="toolCallSteps.length === 0">
-                    <div class="card-header">
-                      <div class="tool-meta">
-                        <span :class="['service-badge', selectedDetail.status === 'failed' ? 'badge-signoz' : 'badge-direct']">
-                          {{ selectedDetail.status === 'failed' ? (locale === 'zh-CN' ? '未记录工具流水' : 'No Trace Recorded') : (locale === 'zh-CN' ? '端到端直接推理' : 'Direct Reasoning') }}
-                        </span>
-                        <strong class="tool-name">
-                          {{ selectedDetail.status === 'failed'
-                            ? (locale === 'zh-CN' ? '任务异常终止（未持久化调用明细）' : 'Run Interrupted before Trace Persisted')
-                            : (selectedDetail.status === 'cancelled'
-                              ? (locale === 'zh-CN' ? '任务已打断（未持久化完整流水）' : 'Run Cancelled before Finalization')
-                              : (locale === 'zh-CN' ? '基于知识库与规则解答' : 'Knowledge-Grounded Resolution'))
-                          }}
-                        </strong>
-                      </div>
-                      <span class="direct-tag">
-                        {{ selectedDetail.status === 'failed'
-                          ? (locale === 'zh-CN' ? '异常退出' : 'Interrupted')
-                          : (locale === 'zh-CN' ? '未触发外部 MCP 工具' : 'No External MCP')
-                        }}
-                      </span>
-                    </div>
-                    <div class="direct-desc">
-                      {{ selectedDetail.status === 'failed'
-                        ? (locale === 'zh-CN'
-                          ? '该工单任务在终态持久化前发生异常中断或打断，历史推理中途执行的工具调用未完整落盘至流水记录表。'
-                          : 'The job failed or was interrupted before trace telemetry could be fully committed.')
-                        : (selectedDetail.status === 'cancelled'
-                          ? (locale === 'zh-CN'
-                            ? '该工单在推理途中收到新事件或被人工优先保护接管打断，未持久化完整工具调用记录。'
-                            : 'The job was cancelled or intercepted before completing tool telemetry.')
-                          : (locale === 'zh-CN'
-                            ? '本工单诉求明确，AI 经深度思考后已直接在内置客服知识库与业务规则中命中最佳解决方案，未记录额外的外部工具调用。'
-                            : 'The inquiry was resolved directly via internal guidelines without requiring additional external tool invocations.'))
-                      }}
-                    </div>
-                  </div>
-                </div>
+              <div class="dossier-dl__row">
+                <dt>{{ t('runs.hero.duration') }}</dt>
+                <dd class="mono tabular">{{ selectedDetail.duration }}</dd>
               </div>
-            </div>
-
-            <!-- Step 4: Final English Customer Reply -->
-            <div class="stream-node" v-if="selectedDetail.final_reply">
-              <div class="node-marker marker-reply">📝</div>
-              <div class="node-body card card-reply">
-                <div class="card-header">
-                  <span class="step-title">{{ t(selectedDetail.reply_kind === 'internal_draft' ? 'runs.step.internal_draft' : 'runs.step.reply') }}</span>
-                  <span v-if="selectedDetail.reply_kind === 'internal_draft'" class="lang-tag">{{ t('runs.step.internal_draft_tag') }}</span>
-                </div>
-                <div class="reply-content">
-                  <pre class="reply-pre">{{ selectedDetail.final_reply }}</pre>
-                </div>
+              <div class="dossier-dl__row">
+                <dt>Job ID</dt>
+                <dd class="mono">{{ selectedDetail.job_id }}</dd>
               </div>
-            </div>
-
-            <!-- Step 5: Browser Relay Delivery Breakdown -->
-            <div class="stream-node" v-if="selectedDetail.delivery">
-              <div class="node-marker marker-delivery">🚀</div>
-              <div class="node-body card card-delivery">
-                <div class="card-header">
-                  <span class="step-title">{{ t('runs.step.delivery') }}</span>
-                  <span class="delivery-status" :class="{ sent: selectedDetail.delivery.status === 'sent' }">{{ selectedDetail.delivery.status }}</span>
-                </div>
-                <p v-if="selectedDetail.delivery.delivery_id">{{ t('runs.delivery.id') }} <code>{{ selectedDetail.delivery.delivery_id }}</code></p>
-                <button v-if="selectedDetail.delivery.status === 'uncertain' && selectedDetail.delivery.delivery_id && api.resolveDeliveryByStaff"
-                  class="btn-action" @click="resolveDeliveryByStaff">{{ t('runs.delivery.staff_action') }}</button>
-                <div class="delivery-flow">
-                  <div class="flow-step">
-                    <small>通道</small>
-                    <strong>{{ selectedDetail.delivery.channel }}</strong>
-                  </div>
-                  <div class="flow-arrow">→</div>
-                  <div class="flow-step">
-                    <small>总投递耗时</small>
-                    <strong>{{ selectedDetail.delivery.total_duration_ms || '-' }}ms</strong>
-                  </div>
-                  <div class="flow-arrow" v-if="selectedDetail.delivery.timings?.channel_ms">→</div>
-                  <div class="flow-step" v-if="selectedDetail.delivery.timings?.channel_ms">
-                    <small>渠道切换</small>
-                    <strong>{{ selectedDetail.delivery.timings.channel_ms }}ms</strong>
-                  </div>
-                </div>
-              </div>
-            </div>
+            </dl>
           </div>
-        </div>
+        </aside>
+      </div>
 
-        <div class="empty-player" v-else-if="!loadingDetail">
-          <AppIcon name="runs" :size="48" />
-          <h3>{{ t('runs.empty.player.title') }}</h3>
-          <p>{{ t('runs.empty.player.desc') }}</p>
-        </div>
+      <div v-else-if="!loadingDetail" class="empty-stage">
+        <EmptyState
+          icon="runs"
+          :title="t('runs.empty.player.title')"
+          :description="t('runs.empty.player.desc')"
+        >
+          <template #action>
+            <button type="button" class="btn btn--secondary btn--sm" @click="queueDrawerOpen = true">
+              <AppIcon name="inbox" :size="13" />
+              <span>打开工单推演流水</span>
+            </button>
+          </template>
+        </EmptyState>
+      </div>
 
-        <div class="loading-state" v-else>
-          <p>{{ t('runs.loading.detail') }}</p>
-        </div>
-      </main>
+      <div v-else class="pane-loading">
+        <AppIcon name="refresh" :size="18" class="spinning" />
+        <span>{{ t('runs.loading.detail') }}</span>
+      </div>
     </div>
 
     <!-- Tab 2: Container Live Logs Console -->
     <div v-show="activeTab === 'console'" class="console-workspace">
       <div class="console-toolbar">
-        <div class="toolbar-left">
-          <span class="docker-badge">DOCKER LIVE</span>
-          <div class="level-filters">
-            <button :class="['level-pill', { active: logLevel === 'all' }]" @click="logLevel = 'all'">{{ t('runs.console.level.all') }}</button>
-            <button :class="['level-pill warn', { active: logLevel === 'warn' }]" @click="logLevel = 'warn'">{{ t('runs.console.level.warn') }}</button>
-            <button :class="['level-pill error', { active: logLevel === 'error' }]" @click="logLevel = 'error'">{{ t('runs.console.level.error') }}</button>
+        <div class="toolbar-group">
+          <div class="level-tabs" role="group" aria-label="日志级别">
+            <button type="button" :class="['level-tab', { active: logLevel === 'all' }]" @click="logLevel = 'all'">
+              {{ t('runs.console.level.all') }}
+            </button>
+            <button type="button" :class="['level-tab level-tab--warn', { active: logLevel === 'warn' }]" @click="logLevel = 'warn'">
+              {{ t('runs.console.level.warn') }}
+            </button>
+            <button type="button" :class="['level-tab level-tab--error', { active: logLevel === 'error' }]" @click="logLevel = 'error'">
+              {{ t('runs.console.level.error') }}
+            </button>
           </div>
           <div class="console-search">
-            <AppIcon name="search" :size="13" class="search-icon" />
+            <AppIcon name="search" :size="13" class="console-search__icon" />
             <input v-model="logFilter" type="text" :placeholder="t('runs.console.search')" />
           </div>
         </div>
-        <div class="toolbar-right">
-          <label class="auto-refresh-label">
-            <input type="checkbox" v-model="autoRefreshLogs" />
+
+        <div class="toolbar-group">
+          <label class="console-check">
+            <input v-model="autoRefreshLogs" type="checkbox" />
             <span>{{ t('runs.console.auto_refresh') }}</span>
           </label>
-          <button class="btn-tool-refresh" :disabled="loadingLogs" @click="loadLiveLogs">
+          <button type="button" class="console-btn" :disabled="loadingLogs" @click="loadLiveLogs">
             <AppIcon name="refresh" :size="13" :class="{ spinning: loadingLogs }" />
             <span>{{ loadingLogs ? t('runs.console.reading') : t('runs.console.refresh_btn') }}</span>
           </button>
-          <span class="log-count">{{ filteredLogs.length }} / {{ liveLogs.length }} 行</span>
+          <span class="log-count mono tabular">{{ filteredLogs.length }} / {{ liveLogs.length }}</span>
         </div>
       </div>
 
       <div class="terminal-view">
         <div v-if="filteredLogs.length === 0" class="terminal-empty">
-          <p>{{ t('runs.console.empty') }}</p>
+          <AppIcon name="terminal" :size="20" />
+          <span>{{ t('runs.console.empty') }}</span>
         </div>
-        <div
-          v-for="(line, idx) in filteredLogs"
-          :key="idx"
-          :class="['log-row', getLineClass(line)]"
-        >
-          <span class="row-num">{{ idx + 1 }}</span>
-          <span class="row-text">{{ line }}</span>
+        <div v-for="(line, idx) in filteredLogs" :key="idx" :class="['log-row', getLineClass(line)]">
+          <span class="row-num mono tabular">{{ idx + 1 }}</span>
+          <span class="row-text mono">{{ line }}</span>
         </div>
       </div>
     </div>
+
+    <ConfirmDialog
+      :open="dialogAction !== null"
+      :title="dialogConfig.title"
+      :description="dialogConfig.description"
+      :confirm-label="dialogConfig.confirmLabel"
+      :cancel-label="t('common.cancel')"
+      :tone="dialogConfig.tone"
+      :input-label="dialogConfig.inputLabel"
+      :input-placeholder="dialogConfig.inputPlaceholder"
+      @confirm="handleDialogConfirm"
+      @cancel="dialogAction = null"
+    />
   </div>
 </template>
 
 <style scoped>
-.trace-workspace {
-  display: flex;
-  height: 100%;
-  overflow: hidden;
-  background: var(--surface);
-  color: var(--ink);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
-}
-
-/* Sidebar */
-.trace-sidebar {
-  width: 320px;
-  flex: 0 0 320px;
-  border-right: 1px solid var(--line);
+.runs-stage-root {
+  position: relative;
   display: flex;
   flex-direction: column;
-  background: var(--canvas);
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+/* Integrated Stage Command Bar */
+.stage-bar {
+  height: 52px;
+  flex: 0 0 52px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  z-index: 20;
+}
+
+.stage-bar__left,
+.stage-bar__right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.queue-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.queue-trigger:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-canvas);
+}
+
+.queue-trigger.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.queue-trigger__count {
+  padding: 1px 7px;
+  border-radius: var(--radius-full);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.queue-trigger.active .queue-trigger__count {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.queue-trigger__caret {
+  color: var(--ink-muted);
+  transition: transform 0.16s ease;
+}
+
+.queue-trigger__caret.open {
+  transform: rotate(180deg);
+}
+
+.ticket-nav-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.stepper-btn {
+  width: 24px;
+  height: 24px;
+  display: inline-grid;
+  place-items: center;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-secondary);
+}
+
+.stepper-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
+}
+
+.ticket-nav-id {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  padding: 0 2px;
+}
+
+.mode-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-success);
+}
+
+/* Stage Body */
+.stage-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+/* Floating Queue Drawer */
+.queue-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(17, 19, 24, 0.18);
+  backdrop-filter: blur(1px);
+  z-index: 24;
+}
+
+.floating-queue {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  bottom: 14px;
+  width: min(368px, calc(100% - 28px));
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-float);
+  z-index: 30;
+  overflow: hidden;
+  transform: translateX(calc(-100% - 24px));
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
+}
+
+.floating-queue.open {
+  transform: translateX(0);
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .trace-sidebar__header {
-  padding: 16px;
-  border-bottom: 1px solid var(--line);
+  padding: 14px 14px 12px;
+  border-bottom: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  background: var(--canvas);
+  gap: 10px;
+  background: var(--bg-canvas);
 }
 
-.header-title-row {
+.queue-head-row {
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
 }
 
-.header-title-row h3 {
+.queue-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.queue-head-title h2 {
   margin: 0;
-  font-size: 15px;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.queue-total-tag {
+  padding: 1px 7px;
+  border-radius: var(--radius-full);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11px;
   font-weight: 600;
-  color: var(--ink);
-  letter-spacing: -0.01em;
 }
 
-.btn-icon {
-  background: transparent;
-  border: none;
-  color: var(--muted);
-  padding: 4px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.15s;
-}
-.btn-icon:hover {
-  color: var(--ink);
-  background: var(--surface-hover);
+.queue-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 
-.search-box {
+.search-field {
   position: relative;
   display: flex;
   align-items: center;
 }
-.search-icon {
+
+.search-field__icon {
   position: absolute;
   left: 10px;
-  color: var(--muted);
+  color: var(--ink-muted);
+  pointer-events: none;
 }
-.search-box input {
+
+.search-field__input {
   width: 100%;
   height: 34px;
-  padding-left: 32px;
-  padding-right: 10px;
-  border-radius: 8px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface);
-  color: var(--ink);
-  font-size: 12px;
+  padding: 0 28px 0 32px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 12.5px;
   outline: none;
-  transition: border-color 0.15s;
-}
-.search-box input:focus {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 3px var(--blue-soft);
 }
 
-.filter-pills {
-  display: flex;
-  gap: 6px;
+.search-field__input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
-.pill {
-  flex: 1;
+
+.search-field__clear {
+  position: absolute;
+  right: 6px;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  border-radius: var(--radius-xs);
+}
+
+.filter-strip {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 3px;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.filter-chip {
   height: 26px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 11px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.15s;
-}
-.pill:hover {
-  background: var(--surface-hover);
-  color: var(--ink);
-}
-.pill.active {
-  background: var(--ink);
-  color: var(--surface);
-  border-color: var(--ink);
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
 }
 
-/* Ticket List */
+.filter-chip.active {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.queue-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 12px 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--status-danger-soft);
+  color: var(--status-danger);
+  font-size: 12px;
+}
+
 .ticket-list {
   flex: 1;
   overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .ticket-item {
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--line);
-  cursor: pointer;
-  background: var(--surface);
-  transition: background 0.12s;
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 13px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
 }
+
 .ticket-item:hover {
-  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  background: var(--bg-canvas);
 }
+
 .ticket-item.active {
-  background: var(--surface-soft);
-  border-left: 3px solid var(--blue);
-  box-shadow: inset 0 0 0 1px var(--blue-soft);
+  border-color: var(--accent);
+  background: var(--accent-softer);
+  box-shadow: 0 0 0 1px var(--accent-border);
 }
 
 .ticket-item__top {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 4px;
 }
+
 .ticket-id {
-  font-weight: 700;
   font-size: 13px;
-  color: #0071e3;
+  font-weight: 700;
+  color: var(--accent);
 }
-.status-dot {
+
+.run-state-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.run-state-tag__dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #86868b;
+  background: var(--ink-muted);
 }
-.status-dot.completed { background: #34c759; }
-.status-dot.running { background: #0071e3; }
-.status-dot.failed { background: #ff3b30; }
 
-.status-tag {
-  font-size: 10px;
-  color: #86868b;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-.duration-badge {
+.run-state-tag.state-completed .run-state-tag__dot { background: var(--status-success); }
+.run-state-tag.state-running .run-state-tag__dot { background: var(--status-info); }
+.run-state-tag.state-failed .run-state-tag__dot { background: var(--status-danger); }
+.run-state-tag.state-queued .run-state-tag__dot,
+.run-state-tag.state-awaiting_customer .run-state-tag__dot { background: var(--status-warning); }
+
+.ticket-duration {
   margin-left: auto;
-  font-size: 11px;
-  color: #86868b;
-  font-family: ui-monospace, monospace;
-}
-
-.ticket-email {
-  font-size: 11px;
-  color: var(--muted);
-  margin-bottom: 3px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
 }
 
 .ticket-preview {
-  font-size: 12px;
-  color: var(--ink-soft);
-  white-space: nowrap;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
-  margin-bottom: 8px;
 }
 
-.ticket-meta {
+.ticket-subline {
   display: flex;
-  gap: 8px;
   align-items: center;
-  font-size: 10px;
-  color: var(--muted);
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
 }
-.meta-tag {
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  padding: 2px 6px;
-  border-radius: 4px;
-  color: var(--ink-soft);
+
+.ticket-email {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.meta-time {
-  margin-left: auto;
-  font-family: ui-monospace, monospace;
+
+.ticket-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mini-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.mini-chip--accent {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .ticket-coverage-summary {
   display: flex;
   flex-wrap: wrap;
-  gap: 3px 8px;
-  margin-top: 6px;
+  align-items: center;
+  gap: 4px 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.coverage-pending { color: var(--status-warning); }
+.coverage-answered { color: var(--status-success); }
+
+.cov-takeover {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--status-warning-soft);
+  color: var(--status-warning);
   font-size: 11px;
-  color: var(--ink-soft);
+  font-weight: 600;
 }
 
-.coverage-pending {
-  color: var(--amber);
-}
-
-/* Player Column */
-.trace-player {
+/* Full-Canvas 2-Column Conversation Stage */
+.conversation-grid {
   flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 310px;
+  height: 100%;
+  overflow: hidden;
+}
+
+.transcript-pane {
   overflow-y: auto;
-  padding: 24px 36px;
-  background: var(--surface);
+  background: var(--bg-canvas);
+  padding: 26px 32px 56px;
 }
 
-.action-banner {
-  padding: 10px 16px;
-  border-radius: 8px;
-  background: var(--blue-soft);
-  color: var(--blue);
-  border: 1px solid rgba(0, 113, 227, 0.2);
-  font-size: 13px;
-  margin-bottom: 16px;
-}
-
-.player-hero {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding-bottom: 18px;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 24px;
-}
-
-.hero-title-line {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-.hero-title-line h2 {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--ink);
-  letter-spacing: -0.02em;
-}
-
-.status-pill {
-  padding: 3px 8px;
-  border-radius: 12px;
-  font-size: 10px;
-  font-weight: 600;
-  text-transform: uppercase;
-}
-.status-pill.completed { background: var(--green-soft); color: var(--green); }
-.status-pill.running { background: var(--blue-soft); color: var(--blue); }
-.status-pill.failed { background: var(--red-soft); color: var(--red); }
-
-.hero-sub {
-  margin-top: 4px;
-  color: var(--muted);
-  font-size: 12px;
-  display: flex;
-  gap: 8px;
-}
-.hero-sub .divider { color: var(--line-strong); }
-
-.hero-actions {
-  display: flex;
-  gap: 10px;
-}
-.btn-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 14px;
-  border-radius: 8px;
-  border: none;
-  background: var(--ink);
-  color: var(--surface);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.15s;
-  text-decoration: none;
-}
-.btn-action:hover {
-  opacity: 0.9;
-}
-.btn-secondary {
-  background: var(--surface);
-  color: var(--ink);
-  border: 1px solid var(--line-strong);
-}
-.btn-secondary:hover {
-  background: var(--surface-hover);
-}
-.btn-skip {
-  background: var(--surface-soft);
-  color: var(--muted);
-  border: 1px solid var(--line);
-}
-.btn-skip:hover {
-  background: var(--surface-hover);
-  color: var(--ink);
-}
-.btn-escalate {
-  background: var(--red-soft);
-  color: var(--red);
-  border: 1px solid rgba(255, 59, 48, 0.3);
-}
-.btn-escalate:hover {
-  background: rgba(255, 59, 48, 0.2);
-}
-
-.ticket-coverage {
-  padding: 14px 16px;
-  margin-bottom: 20px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--surface-soft);
-}
-
-.ticket-coverage-heading {
-  display: flex;
-  align-items: baseline;
-  gap: 12px;
-  font-size: 12px;
-}
-
-.ticket-coverage h3 {
-  margin: 0;
-  font-size: 14px;
-}
-
-.ticket-coverage dl {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 24px;
-  margin: 10px 0 0;
-  font-size: 12px;
-}
-
-.ticket-coverage dt {
-  color: var(--muted);
-}
-
-.ticket-coverage dd {
-  margin: 2px 0 0;
-  color: var(--ink);
-  overflow-wrap: anywhere;
-}
-
-/* Timeline Stream */
-.timeline-stream {
+.transcript-inner {
+  max-width: 820px;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 20px;
-  position: relative;
-}
-.timeline-stream::before {
-  content: "";
-  position: absolute;
-  top: 15px;
-  bottom: 15px;
-  left: 17px;
-  width: 2px;
-  background: var(--line);
 }
 
-.stream-node {
-  display: flex;
-  gap: 16px;
-  position: relative;
+.stage-toast {
+  margin-bottom: -4px;
 }
-.node-marker {
-  width: 36px;
-  height: 36px;
-  border-radius: 50%;
-  background: var(--surface);
-  border: 1px solid var(--line);
+
+/* Chat Turn Bubbles (Intercom Style) */
+.chat-turn {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.chat-turn--customer {
+  justify-content: flex-start;
+}
+
+.chat-turn--agent {
+  justify-content: flex-end;
+}
+
+.chat-avatar {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  border-radius: 10px;
   display: grid;
   place-items: center;
-  font-size: 15px;
-  z-index: 2;
-  flex: 0 0 36px;
+  font-size: 12.5px;
+  font-weight: 700;
+  margin-top: 2px;
 }
 
-.card {
+.chat-avatar--customer {
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-default);
+}
+
+.chat-avatar--agent {
+  background: var(--accent-solid);
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(67, 83, 255, 0.25);
+}
+
+.chat-bubble {
   flex: 1;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 16px 20px;
-  box-shadow: var(--shadow-sm);
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  padding: 15px 18px;
+  box-shadow: var(--shadow-xs);
 }
 
-.card-header {
+.chat-bubble--customer {
+  max-width: 88%;
+  background: var(--bg-surface);
+  border-radius: 4px 16px 16px 16px;
+}
+
+.chat-bubble--agent {
+  max-width: 92%;
+  background: var(--bg-surface);
+  border-color: var(--accent-border);
+  border-radius: 16px 4px 16px 16px;
+  box-shadow: 0 2px 12px -4px rgba(67, 83, 255, 0.12);
+}
+
+.chat-bubble--draft {
+  max-width: 92%;
+  background: var(--bg-surface);
+  border-color: var(--status-warning-border);
+  border-radius: 16px 4px 16px 16px;
+}
+
+.bubble-head {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  align-items: center;
+  gap: 12px;
   margin-bottom: 10px;
-}
-.step-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink);
-}
-.timestamp {
-  font-size: 11px;
-  color: var(--muted);
-  font-family: ui-monospace, monospace;
-}
-
-.customer-message-box {
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 12px 14px;
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--ink);
-}
-
-/* Collapsible Processing Log Node */
-.marker-processing {
-  background: rgba(0, 113, 227, 0.1);
-  border-color: rgba(0, 113, 227, 0.25);
-  color: var(--accent);
-}
-
-.card-processing-log {
-  background: var(--surface);
-  border: 1px solid rgba(0, 113, 227, 0.22);
-  transition: all 0.2s ease;
-}
-
-.card-processing-log:hover {
-  border-color: rgba(0, 113, 227, 0.45);
-}
-
-.processing-header {
-  margin-bottom: 0;
-  user-select: none;
-}
-
-.processing-meta {
-  display: flex;
-  align-items: center;
-  gap: 10px;
   flex-wrap: wrap;
 }
 
-.processing-icon {
+.bubble-who {
   display: flex;
   align-items: center;
+  gap: 8px;
+}
+
+.bubble-who strong {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.bubble-sub {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.bubble-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.bubble-body {
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--ink-primary);
+  white-space: pre-wrap;
+}
+
+.draft-tag {
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  background: var(--status-warning-soft);
+  color: var(--status-warning);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.reply-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.68;
+  color: var(--ink-primary);
+}
+
+/* Attached Delivery Receipt Footer */
+.delivery-footer {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-default);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.standalone-delivery {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.delivery-footer__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.delivery-footer__title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.delivery-state {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+
+.delivery-state--sent {
+  background: var(--status-success-soft);
+  color: var(--status-success);
+}
+
+.delivery-state--uncertain {
+  background: var(--status-warning-soft);
+  color: var(--status-warning);
+}
+
+.delivery-kv-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.delivery-staff-btn {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
+/* System Event Notice */
+.system-event-card {
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.system-event-card.event-cancelled {
+  border-color: var(--status-info-border);
+  background: var(--status-info-soft);
+}
+
+.system-event-card.event-failed {
+  border-color: var(--status-danger-border);
+  background: var(--status-danger-soft);
+}
+
+.system-event-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+.system-event-card__title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+
+.system-event-card__body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-primary);
+}
+
+/* Centered Expandable Agent Processing Capsule */
+.process-capsule {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  overflow: hidden;
+  box-shadow: var(--shadow-xs);
+}
+
+.process-capsule__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  cursor: pointer;
+  user-select: none;
+  flex-wrap: wrap;
+  transition: background-color 0.14s ease;
+}
+
+.process-capsule__bar:hover {
+  background: var(--bg-canvas);
+}
+
+.process-capsule__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.capsule-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+}
+
+.capsule-pill {
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.capsule-pill--accent {
+  background: var(--accent-soft);
   color: var(--accent);
 }
 
-.processing-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.badge-tool-count {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(0, 113, 227, 0.1);
-  color: #0071e3;
-}
-
-.badge-tool-count.badge-direct {
-  background: rgba(16, 185, 129, 0.12);
-  color: #059669;
-}
-
-.badge-thinking-tag {
-  font-size: 11px;
-  font-weight: 500;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(175, 82, 222, 0.12);
-  color: #8b5cf6;
-}
-
-.badge-duration {
-  font-size: 11px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--surface-soft);
-  color: var(--muted);
-  font-family: ui-monospace, monospace;
+.capsule-pill--success {
+  background: var(--status-success-soft);
+  color: var(--status-success);
 }
 
 .btn-toggle-processing-log {
-  background: rgba(0, 113, 227, 0.08);
-  color: var(--accent);
-  border: 1px solid rgba(0, 113, 227, 0.2);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
   font-size: 12px;
-  font-weight: 600;
-  padding: 5px 12px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.15s ease;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
 }
 
 .btn-toggle-processing-log:hover {
-  background: rgba(0, 113, 227, 0.16);
-  border-color: rgba(0, 113, 227, 0.4);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .processing-log-body {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px dashed var(--line);
+  padding: 14px 16px 16px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
 }
 
-.inner-step-card {
-  margin-bottom: 0;
+.span-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: 12px 14px;
 }
 
-/* Thinking Stream */
-.card-thinking {
-  background: var(--surface);
-  border-color: rgba(175, 82, 222, 0.35);
-}
-.thinking-toggle {
-  cursor: pointer;
-  margin-bottom: 0;
-}
-.thinking-label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: #8b5cf6;
-  font-size: 13px;
-}
-.btn-text {
-  background: none;
-  border: none;
-  color: #86868b;
-  font-size: 11px;
-  cursor: pointer;
-}
-.thinking-content {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid rgba(175, 82, 222, 0.15);
-}
-.thinking-content pre {
-  margin: 0;
-  white-space: pre-wrap;
-  font-family: "SF Mono", Menlo, Consolas, monospace;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--ink);
+.span-card--thinking {
+  border-left: 3px solid var(--accent);
 }
 
-/* Tool Stream */
-.card-tool {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  transition: box-shadow 0.15s ease;
-}
-.card-tool:hover {
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
-}
-.cursor-pointer {
-  cursor: pointer;
-  user-select: none;
-}
-.tool-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.header-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.service-badge {
-  font-size: 10px;
-  font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 4px;
-  text-transform: uppercase;
-}
-.badge-db { background: rgba(0, 113, 227, 0.1); color: #0071e3; }
-.badge-signoz { background: rgba(245, 166, 35, 0.12); color: #d97706; }
-.badge-docs { background: rgba(20, 184, 166, 0.12); color: #0d9488; }
-.badge-zd { background: rgba(52, 199, 89, 0.12); color: #059669; }
-.badge-source { background: rgba(59, 130, 246, 0.12); color: #2563eb; }
-.badge-github { background: rgba(100, 116, 139, 0.12); color: #475569; }
-.badge-feishu { background: rgba(0, 180, 42, 0.12); color: #009a29; }
-.badge-relay { background: rgba(175, 82, 222, 0.12); color: #8b5cf6; }
-.badge-direct { background: rgba(16, 185, 129, 0.12); color: #059669; }
-.badge-default { background: var(--surface-soft); color: var(--muted); }
-
-.tool-name {
-  font-size: 13px;
-  font-family: "SF Mono", Menlo, monospace;
-  color: var(--ink);
-  font-weight: 600;
-}
-.status-pill {
-  font-size: 10px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 999px;
-  text-transform: uppercase;
-  letter-spacing: 0.3px;
-}
-.pill-ok {
-  background: rgba(52, 199, 89, 0.12);
-  color: #059669;
-}
-.pill-fail {
-  background: rgba(239, 68, 68, 0.12);
-  color: #dc2626;
-}
-.call-id-tag {
-  font-size: 10px;
-  color: var(--muted);
-  font-family: "SF Mono", Menlo, monospace;
-  background: var(--surface-soft);
-  padding: 1px 5px;
-  border-radius: 4px;
-}
-.step-index {
-  font-size: 11px;
-  color: var(--muted);
-}
-.tool-toggle-btn {
-  color: var(--accent);
-  font-weight: 500;
-  padding: 2px 6px;
-  border-radius: 4px;
-}
-.tool-toggle-btn:hover {
-  background: var(--surface-soft);
+.span-card--direct {
+  border-style: dashed;
 }
 
-.tool-expanded-body {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
-}
-
-.code-header-bar {
+.span-card__head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin: 10px 0 6px;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
 }
-.code-label-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--ink);
+
+.span-card__title {
   display: flex;
   align-items: center;
-  gap: 6px;
-}
-.badge-count {
-  font-size: 10px;
-  font-weight: 500;
-  background: var(--surface-soft);
-  color: var(--muted);
-  padding: 1px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-}
-.btn-copy-sm {
-  font-size: 11px;
-  font-weight: 500;
-  padding: 2px 8px;
-  border-radius: 4px;
-  border: 1px solid var(--line);
-  background: var(--surface);
-  color: var(--muted);
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-.btn-copy-sm:hover {
-  color: var(--ink);
-  border-color: var(--ink);
-  background: var(--surface-soft);
+  gap: 7px;
+  color: var(--accent);
+  font-size: 12.5px;
 }
 
-.code-block pre, .json-pre, .code-pre {
+.thinking-content {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.thinking-content pre {
   margin: 0;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 10px 12px;
-  font-family: "SF Mono", Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
   font-size: 12px;
-  line-height: 1.5;
-  color: var(--ink);
-  overflow-x: auto;
-  max-height: 380px;
+  line-height: 1.65;
+  color: var(--ink-secondary);
 }
-.sql-pre {
-  border-left: 3px solid #0071e3;
-  background: var(--surface-soft);
-  font-size: 12px;
+
+.tool-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.service-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+
+.svc--db { background: var(--status-info-soft); color: var(--status-info); }
+.svc--signoz { background: var(--status-warning-soft); color: var(--status-warning); }
+.svc--docs, .svc--zd, .svc--feishu { background: var(--status-success-soft); color: var(--status-success); }
+.svc--relay { background: var(--accent-soft); color: var(--accent); }
+
+.tool-name,
+.direct-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.direct-desc {
+  margin: 8px 0 0;
+  font-size: 12.5px;
   line-height: 1.6;
+  color: var(--ink-secondary);
 }
 
-.empty-param-hint {
+.span-status {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: var(--radius-full);
+}
+
+.span-status--ok { background: var(--status-success-soft); color: var(--status-success); }
+.span-status--fail { background: var(--status-danger-soft); color: var(--status-danger); }
+
+.call-id-tag,
+.step-index {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.link-toggle-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
   font-size: 12px;
-  color: var(--muted);
-  font-style: italic;
-  padding: 8px 12px;
-  background: var(--surface-soft);
-  border-radius: 6px;
-  border: 1px dashed var(--line);
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
 }
 
-/* Apple Table */
-.apple-table-wrap {
-  overflow-x: auto;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  max-height: 360px;
+.link-toggle-btn:hover {
+  background: var(--accent-soft);
 }
-.apple-table {
+
+.tool-io-grid {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.io-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.io-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.io-count {
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  font-size: 11px;
+}
+
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.copy-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.code-well {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--ink-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+  max-height: 320px;
+}
+
+.code-well--sql {
+  border-left: 3px solid var(--accent);
+}
+
+.empty-io-hint {
+  padding: 8px 12px;
+  border: 1px dashed var(--border-default);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.result-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  max-height: 320px;
+}
+
+.result-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
   text-align: left;
 }
-.apple-table th {
-  padding: 8px 12px;
-  background: var(--surface-soft);
-  color: var(--muted);
-  font-weight: 600;
-  border-bottom: 1px solid var(--line);
+
+.result-table th {
   position: sticky;
   top: 0;
-  z-index: 1;
-}
-.apple-table td {
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
-  color: var(--ink);
-  font-family: "SF Mono", Menlo, monospace;
+  padding: 7px 10px;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-weight: 600;
+  border-bottom: 1px solid var(--border-subtle);
   white-space: nowrap;
 }
-.apple-table tr:hover td {
-  background: rgba(0, 113, 227, 0.04);
+
+.result-table td {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+  font-family: var(--font-mono);
+  white-space: nowrap;
 }
+
 .table-more {
-  padding: 8px 12px;
-  background: var(--surface-soft);
-  border-top: 1px solid var(--line);
+  padding: 7px 10px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
   text-align: center;
 }
-.btn-more-rows {
+
+.evidence-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.evidence-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.evidence-chip {
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
   font-size: 11px;
+  color: var(--ink-secondary);
+}
+
+/* Right Sticky Dossier Rail */
+.dossier-rail {
+  border-left: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.dossier-section {
+  padding: 18px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.dossier-section:last-child {
+  border-bottom: none;
+}
+
+.dossier-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.dossier-head h3,
+.dossier-subhead {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.dossier-subhead {
+  margin-bottom: 12px;
+}
+
+.zd-ext-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--accent);
-  background: none;
-  border: none;
-  cursor: pointer;
-  padding: 2px 8px;
-  border-radius: 4px;
+  white-space: nowrap;
 }
-.btn-more-rows:hover {
+
+.zd-ext-link:hover {
   text-decoration: underline;
 }
 
-/* Evidence Tags */
-.evidence-block {
+.dossier-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.dossier-actions__wide {
+  grid-column: 1 / -1;
+}
+
+.ticket-coverage--pending {
+  background: var(--status-warning-soft);
+}
+
+.ticket-coverage--answered {
+  background: var(--status-success-soft);
+}
+
+.ticket-coverage-heading {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-top: 10px;
-  flex-wrap: wrap;
-}
-.evidence-label {
-  font-size: 11px;
-  color: var(--muted);
-  font-weight: 600;
-}
-.evidence-tag {
-  font-size: 10px;
-  font-family: "SF Mono", Menlo, monospace;
-  background: var(--surface-soft);
-  color: var(--muted);
-  border: 1px solid var(--line);
-  padding: 1px 6px;
-  border-radius: 4px;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 
-/* Direct Reasoning Card */
-.marker-direct {
-  background: rgba(16, 185, 129, 0.12);
-  color: #059669;
-}
-.card-direct {
-  background: var(--surface);
-  border: 1px dashed rgba(16, 185, 129, 0.35);
-  border-radius: 12px;
-  padding: 14px 16px;
-}
-.direct-tag {
-  font-size: 11px;
-  color: var(--muted);
-  background: var(--surface-soft);
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-}
-.direct-desc {
-  font-size: 12px;
-  color: var(--muted);
-  line-height: 1.6;
-  margin-top: 8px;
-}
-
-/* Notice & Protection */
-.card-notice {
-  background: var(--surface-soft);
-  border-color: var(--line);
-}
-.card-notice.cancelled {
-  background: var(--blue-soft);
-  border-color: rgba(0, 113, 227, 0.25);
-}
-.card-notice.failed {
-  background: var(--red-soft);
-  border-color: rgba(255, 59, 48, 0.25);
-}
-.notice-box {
-  padding: 12px 14px;
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--ink);
-  background: var(--surface);
-  border-radius: 8px;
-  border: 1px solid var(--line);
-}
-
-/* Reply */
-.card-reply {
-  border-color: rgba(52, 199, 89, 0.3);
-}
-.lang-tag {
-  background: var(--green-soft);
-  color: var(--green);
-  font-size: 10px;
-  font-weight: 600;
-  padding: 2px 6px;
-  border-radius: 4px;
-}
-.reply-pre {
+.ticket-coverage-heading h3 {
   margin: 0;
-  white-space: pre-wrap;
-  font-family: inherit;
   font-size: 13px;
-  line-height: 1.6;
-  color: var(--ink);
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  padding: 14px 16px;
-  border-radius: 8px;
+  font-weight: 650;
+  color: var(--ink-primary);
 }
 
-/* Delivery */
-.card-delivery {
-  border-color: rgba(175, 82, 222, 0.3);
-}
-.delivery-status.sent {
-  color: #8b5cf6;
-  font-weight: 600;
-  font-size: 11px;
-}
-.delivery-flow {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  padding: 12px 16px;
-  border-radius: 8px;
-}
-.flow-step small {
-  display: block;
-  font-size: 10px;
-  color: var(--muted);
-  margin-bottom: 2px;
-}
-.flow-step strong {
-  font-size: 13px;
-  color: var(--ink);
-}
-.flow-arrow {
-  color: var(--muted);
+.ticket-coverage-heading strong {
+  font-size: 12px;
+  font-weight: 650;
 }
 
-/* Empty & Loading */
-.empty-player, .empty-list, .loading-state {
+.dossier-dl {
+  margin: 0;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  height: 60%;
-  color: var(--muted);
-  text-align: center;
-}
-.empty-player h3 {
-  margin: 12px 0 4px;
-  color: var(--ink);
+  gap: 10px;
 }
 
-/* Page Container & Top Bar */
-.runs-page-container {
+.dossier-dl__row {
   display: flex;
   flex-direction: column;
-  height: 100%;
-  overflow: hidden;
-  background: var(--surface);
-}
-
-.runs-nav-bar {
-  display: flex;
-  align-items: center;
-  padding: 8px 16px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--line);
-  flex-shrink: 0;
-}
-
-.nav-tabs {
-  display: flex;
-  background: var(--surface-soft);
-  padding: 3px;
-  border-radius: 8px;
   gap: 2px;
 }
 
-.tab-btn {
+.dossier-dl__row dt {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.dossier-dl__row dd {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+}
+
+/* Status Pills */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-full);
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+
+.status-pill.completed { background: var(--status-success-soft); color: var(--status-success); }
+.status-pill.running { background: var(--status-info-soft); color: var(--status-info); }
+.status-pill.failed { background: var(--status-danger-soft); color: var(--status-danger); }
+.status-pill.queued,
+.status-pill.awaiting_customer { background: var(--status-warning-soft); color: var(--status-warning); }
+
+.empty-stage,
+.pane-loading {
+  flex: 1;
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 14px;
-  border: none;
-  background: transparent;
-  border-radius: 6px;
+  justify-content: center;
+  gap: 8px;
+  color: var(--ink-muted);
   font-size: 13px;
-  font-weight: 500;
-  color: var(--muted);
-  cursor: pointer;
-  transition: all 0.15s ease;
+  background: var(--bg-canvas);
 }
 
-.tab-btn:hover {
-  color: var(--ink);
-}
-
-.tab-btn.active {
-  background: var(--surface);
-  color: var(--ink);
-  box-shadow: var(--shadow-sm);
-}
-
-.tab-badge {
-  background: var(--surface-hover);
-  color: var(--ink);
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 10px;
-}
-
-.pulse-indicator {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #34c759;
-  box-shadow: 0 0 6px #34c759;
-  animation: pulse-glow 2s infinite ease-in-out;
-}
-
-@keyframes pulse-glow {
-  0%, 100% { opacity: 0.5; transform: scale(0.9); }
-  50% { opacity: 1; transform: scale(1.2); }
-}
-
-.trace-workspace {
-  flex: 1;
-  min-height: 0;
-}
-
-/* Container Live Console Workspace */
+/* Container Live Console */
 .console-workspace {
   display: flex;
   flex-direction: column;
   flex: 1;
   min-height: 0;
-  background: #0d1117;
-  color: #c9d1d9;
-  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  background: var(--term-bg);
+  color: var(--term-ink);
 }
 
 .console-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
   padding: 10px 18px;
-  background: #161b22;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--term-bar);
+  border-bottom: 1px solid var(--term-border);
   flex-shrink: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
 }
 
-.toolbar-left, .toolbar-right {
+.toolbar-group {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
-.docker-badge {
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  background: rgba(56, 139, 253, 0.15);
-  color: #58a6ff;
-  border: 1px solid rgba(56, 139, 253, 0.3);
-  padding: 3px 7px;
-  border-radius: 4px;
-}
-
-.level-filters {
-  display: flex;
-  gap: 4px;
-  background: #21262d;
+.level-tabs {
+  display: inline-flex;
   padding: 2px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
+  background: var(--term-surface);
+  gap: 2px;
 }
 
-.level-pill {
+.level-tab {
+  height: 26px;
+  padding: 0 10px;
   border: none;
+  border-radius: var(--radius-xs);
   background: transparent;
-  color: #8b949e;
+  color: var(--term-muted);
   font-size: 12px;
-  padding: 3px 10px;
-  border-radius: 4px;
-  cursor: pointer;
-  transition: all 0.12s;
+  font-weight: 500;
 }
 
-.level-pill:hover {
-  color: #c9d1d9;
-}
-
-.level-pill.active {
-  background: #30363d;
-  color: #f0f6fc;
-}
-
-.level-pill.warn.active {
-  background: rgba(210, 153, 34, 0.25);
-  color: #e3b341;
-}
-
-.level-pill.error.active {
-  background: rgba(248, 81, 73, 0.25);
-  color: #f85149;
-}
+.level-tab.active { background: rgba(255, 255, 255, 0.1); color: #ffffff; }
+.level-tab--warn.active { background: rgba(251, 191, 36, 0.2); color: #fbbf24; }
+.level-tab--error.active { background: rgba(248, 113, 113, 0.2); color: #f87171; }
 
 .console-search {
   position: relative;
@@ -1952,63 +2446,49 @@ onMounted(() => {
   align-items: center;
 }
 
-.console-search .search-icon {
+.console-search__icon {
   position: absolute;
   left: 9px;
-  color: #8b949e;
+  color: var(--term-muted);
 }
 
 .console-search input {
-  background: #21262d;
-  border: 1px solid #30363d;
-  border-radius: 6px;
-  color: #c9d1d9;
-  padding: 5px 10px 5px 28px;
+  width: 260px;
+  height: 30px;
+  padding: 0 10px 0 28px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--term-border);
+  background: var(--term-surface);
+  color: var(--term-ink);
   font-size: 12px;
-  width: 240px;
   outline: none;
 }
 
-.console-search input:focus {
-  border-color: #58a6ff;
-}
-
-.auto-refresh-label {
-  display: flex;
+.console-check {
+  display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: #8b949e;
+  color: var(--term-muted);
   cursor: pointer;
 }
 
-.btn-tool-refresh {
-  display: flex;
+.console-btn {
+  display: inline-flex;
   align-items: center;
-  gap: 5px;
-  background: #21262d;
-  border: 1px solid #30363d;
-  color: #c9d1d9;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--term-border);
+  background: var(--term-surface);
+  color: var(--term-ink);
   font-size: 12px;
-  padding: 5px 11px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: all 0.12s;
-}
-
-.btn-tool-refresh:hover:not(:disabled) {
-  background: #30363d;
-  color: #f0f6fc;
-}
-
-.btn-tool-refresh:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
 }
 
 .log-count {
-  font-size: 11px;
-  color: #8b949e;
+  font-size: 11.5px;
+  color: var(--term-muted);
 }
 
 .terminal-view {
@@ -2017,66 +2497,51 @@ onMounted(() => {
   overflow-y: auto;
   padding: 12px 16px;
   font-size: 12px;
-  line-height: 1.6;
+  line-height: 1.65;
 }
 
 .terminal-empty {
+  height: 100%;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  height: 80%;
-  color: #8b949e;
+  gap: 8px;
+  color: var(--term-muted);
 }
 
 .log-row {
   display: flex;
-  gap: 12px;
-  padding: 1px 4px;
-  border-radius: 3px;
+  gap: 14px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
   white-space: pre-wrap;
   word-break: break-all;
 }
 
-.log-row:hover {
-  background: rgba(255, 255, 255, 0.04);
-}
+.log-row:hover { background: rgba(255, 255, 255, 0.04); }
+.row-num { min-width: 36px; text-align: right; color: #5c637a; user-select: none; flex-shrink: 0; }
+.row-text { flex: 1; }
+.log-row.line-error { background: rgba(248, 113, 113, 0.12); color: #fca5a5; }
+.log-row.line-warn { background: rgba(251, 191, 36, 0.11); color: #fcd34d; }
+.log-row.line-http { color: #93c5fd; }
+.log-row.line-worker { color: #6ee7b7; }
 
-.row-num {
-  color: #484f58;
-  user-select: none;
-  min-width: 38px;
-  text-align: right;
-  flex-shrink: 0;
-}
+@media (max-width: 1024px) {
+  .conversation-grid {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
 
-.row-text {
-  flex: 1;
-}
+  .transcript-pane {
+    overflow: visible;
+    padding: 20px 18px 24px;
+  }
 
-.log-row.line-error {
-  background: rgba(248, 81, 73, 0.12);
-  color: #ff7b72;
-}
-
-.log-row.line-warn {
-  background: rgba(210, 153, 34, 0.1);
-  color: #d29922;
-}
-
-.log-row.line-http {
-  color: #79c0ff;
-}
-
-.log-row.line-worker {
-  color: #7ee787;
-}
-
-.spinning {
-  animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  .dossier-rail {
+    border-left: none;
+    border-top: 1px solid var(--border-subtle);
+    overflow: visible;
+  }
 }
 </style>

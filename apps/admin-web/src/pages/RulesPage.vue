@@ -1,15 +1,21 @@
 <script setup lang="ts">
-import { inject, onMounted, reactive, ref } from 'vue'
+import { computed, inject, onMounted, reactive, ref } from 'vue'
 import AppIcon from '../components/AppIcon.vue'
+import StatusBadge from '../components/StatusBadge.vue'
 import { ADMIN_API_KEY } from '../api/client'
 import type { AdminApiClient } from '../api/client'
-import type { ControlMode, ProcessingRules, SafetySettings } from '../types'
+import type { ControlMode, IconName, ProcessingRules, SafetySettings } from '../types'
 import { useI18n } from '../composables/useI18n'
 
 const injectedApi = inject(ADMIN_API_KEY)
 if (!injectedApi) throw new Error('Admin API client is not provided')
 const api: AdminApiClient = injectedApi
-const { t, locale } = useI18n()
+const { t } = useI18n()
+
+type StageId = 'match' | 'guard' | 'blacklist' | 'delivery' | 'feishu'
+
+const activeStage = ref<StageId>('match')
+const showAllStages = ref(false)
 
 const controlMode = ref<ControlMode>('live')
 const rules = reactive<ProcessingRules>({
@@ -47,6 +53,73 @@ const feishuResult = ref<{
   message: string
 } | null>(null)
 
+interface PipelineNode {
+  id: StageId
+  step: string
+  title: string
+  icon: IconName
+  summary: string
+  badge: string
+  tone: 'accent' | 'success' | 'warning' | 'danger' | 'neutral'
+}
+
+const pipelineNodes = computed<PipelineNode[]>(() => [
+  {
+    id: 'match',
+    step: '1',
+    title: 'Webhook 准入',
+    icon: 'rules',
+    summary: `#${rules.saasTag || '未设置'} · ${rules.statuses.join(' / ') || '无状态'}`,
+    badge: `${rules.humanAliases.length} 转接词`,
+    tone: 'accent',
+  },
+  {
+    id: 'guard',
+    step: '2',
+    title: '防抖与模式 B',
+    icon: 'shield',
+    summary: '10s 缓冲 · 未分配人工',
+    badge: '已保护',
+    tone: 'success',
+  },
+  {
+    id: 'blacklist',
+    step: '3',
+    title: '黑名单隔离',
+    icon: 'shield-alert',
+    summary: safety.ticket_blacklist.length > 0 ? safety.ticket_blacklist.slice(0, 2).map((id) => `#${id}`).join(', ') : '当前无隔离工单',
+    badge: `${safety.ticket_blacklist.length} 个隔离单`,
+    tone: safety.ticket_blacklist.length > 0 ? 'danger' : 'neutral',
+  },
+  {
+    id: 'delivery',
+    step: '4',
+    title: '回复与交付',
+    icon: 'send',
+    summary: rules.replyEnabled ? `公开回复 · ${rules.footerLocale.toUpperCase()}` : '仅后台草稿',
+    badge: rules.replyEnabled ? '公开投递' : '草稿模式',
+    tone: rules.replyEnabled ? 'success' : 'warning',
+  },
+  {
+    id: 'feishu',
+    step: '5',
+    title: '飞书告警通道',
+    icon: 'bell',
+    summary: safety.feishu_webhook_url ? 'Webhook 已配置' : '未填 Webhook',
+    badge: safety.auto_escalate_on_fail ? '自动转人工' : '手动告警',
+    tone: safety.feishu_webhook_url ? 'accent' : 'neutral',
+  },
+])
+
+function isStageVisible(id: StageId): boolean {
+  return showAllStages.value || activeStage.value === id
+}
+
+function selectStage(id: StageId) {
+  activeStage.value = id
+  showAllStages.value = false
+}
+
 function applyConfig(next: Awaited<ReturnType<typeof api.getConfig>>) {
   snapshot.value = next
   revision.value = next.revision
@@ -57,7 +130,8 @@ function applyConfig(next: Awaited<ReturnType<typeof api.getConfig>>) {
     footers: { ...next.config.rules.footers },
   })
   if (!rules.footers['en']) {
-    rules.footers['en'] = 'This reply was sent by Dify AI Agent. If this did not resolve your issue, please reply "human" to connect with a support specialist.'
+    rules.footers['en'] =
+      'This reply was sent by Dify AI Agent. If this did not resolve your issue, please reply "human" to connect with a support specialist.'
   }
 }
 
@@ -94,9 +168,11 @@ async function switchControlMode(mode: ControlMode) {
     controlMode.value = mode
     await api.setControlMode(mode)
     saveState.value = 'saved'
-    setTimeout(() => { saveState.value = 'idle'; }, 3000)
+    setTimeout(() => {
+      if (saveState.value === 'saved') saveState.value = 'idle'
+    }, 3000)
   } catch (err: any) {
-    errorMessage.value = `切换运行模式失败: ${err.message}`
+    errorMessage.value = `切换运行模式失败：${err.message}`
   }
 }
 
@@ -166,14 +242,18 @@ async function saveRules() {
     }
     const promises: Promise<any>[] = [api.saveSafetySettings(safety)]
     if (snapshot.value) {
-      promises.push(api.saveConfig({
-        expectedRevision: snapshot.value.revision,
-        config: { ...snapshot.value.config, rules: nextRules },
-      }))
+      promises.push(
+        api.saveConfig({
+          expectedRevision: snapshot.value.revision,
+          config: { ...snapshot.value.config, rules: nextRules },
+        }),
+      )
     }
     await Promise.all(promises)
     saveState.value = 'saved'
-    setTimeout(() => { saveState.value = 'idle'; }, 4000)
+    setTimeout(() => {
+      if (saveState.value === 'saved') saveState.value = 'idle'
+    }, 4000)
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '保存配置失败'
     saveState.value = 'error'
@@ -186,331 +266,315 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="rules-page">
-    <div class="rules-container">
-      <!-- Header -->
-      <header class="rules-header">
-        <div class="header-left">
-          <h2>{{ t('rules.title') }}</h2>
-        </div>
-        <div class="header-actions">
-          <span v-if="saveState === 'saved'" class="save-toast">
-            <AppIcon name="check" :size="14" />
-            <span>已保存到版本 {{ revision }}</span>
-          </span>
-          <button
-            type="button"
-            class="btn-save"
-            :disabled="saveState === 'saving' || saveState === 'loading'"
-            @click="saveRules"
-          >
-            <AppIcon name="check" :size="15" />
-            <span>{{ saveState === 'saving' ? t('rules.btn.saving') : t('rules.btn.save') }}</span>
-          </button>
-        </div>
-      </header>
-
-      <!-- Error Notice -->
-      <div v-if="errorMessage" class="notice-card notice-card--error">
-        <AppIcon name="alert" :size="16" />
-        <div>
-          <strong>规则保存异常</strong>
-          <span>{{ errorMessage }}</span>
-        </div>
+  <div class="rules-studio">
+    <!-- Top Operational Bar with Always-Reachable Execution Mode Kill-Switch -->
+    <header class="rules-topbar">
+      <div class="rules-topbar__left">
+        <h1>{{ t('rules.title') }}</h1>
+        <span class="rev-tag mono">{{ revision }}</span>
       </div>
 
-      <!-- Mode B Protection Callout -->
-      <div class="protection-callout">
-        <div class="callout-icon">
-          <AppIcon name="shield" :size="20" />
-        </div>
-        <div class="callout-content">
-          <div class="callout-title-row">
-            <strong>{{ t('rules.callout.title') }}</strong>
-            <span class="pill-active">已保护</span>
-          </div>
-          <p>
-            {{ t('rules.callout.desc') }}
-          </p>
-        </div>
-      </div>
-
-      <!-- Emergency Mode & Control Switcher -->
-      <div class="mode-control-banner">
-        <div class="mode-banner-info">
-          <div class="mode-badge-line">
-            <span class="banner-tag">{{ t('rules.mode.tag') }}</span>
-            <h3>{{ t('rules.mode.title') }}</h3>
-          </div>
-          <p>{{ t('rules.mode.desc') }}</p>
-        </div>
-        <div class="mode-btn-group">
+      <div class="rules-topbar__right">
+        <div class="mode-switch-bar" role="radiogroup" :aria-label="t('rules.mode.title')">
           <button
             type="button"
-            :class="['mode-choice-btn', 'live', { active: controlMode === 'live' }]"
+            role="radio"
+            :aria-checked="controlMode === 'live'"
+            :class="['mode-seg', 'mode-seg--live', { active: controlMode === 'live' }]"
             @click="switchControlMode('live')"
           >
-            <span class="mode-dot live"></span>
-            <div class="mode-btn-text">
-              <strong>{{ t('rules.mode.live') }}</strong>
-              <small>{{ t('rules.mode.live.desc') }}</small>
-            </div>
+            <span class="mode-seg__dot" />
+            <span>{{ t('rules.mode.live') }}</span>
           </button>
           <button
             type="button"
-            :class="['mode-choice-btn', 'dryrun', { active: controlMode === 'dry_run' }]"
+            role="radio"
+            :aria-checked="controlMode === 'dry_run'"
+            :class="['mode-seg', 'mode-seg--dryrun', { active: controlMode === 'dry_run' }]"
             @click="switchControlMode('dry_run')"
           >
-            <span class="mode-dot dryrun"></span>
-            <div class="mode-btn-text">
-              <strong>{{ t('rules.mode.dryrun') }}</strong>
-              <small>{{ t('rules.mode.dryrun.desc') }}</small>
-            </div>
+            <span class="mode-seg__dot" />
+            <span>{{ t('rules.mode.dryrun') }}</span>
           </button>
           <button
             type="button"
-            :class="['mode-choice-btn', 'paused', { active: controlMode === 'paused' }]"
+            role="radio"
+            :aria-checked="controlMode === 'paused'"
+            :class="['mode-seg', 'mode-seg--paused', { active: controlMode === 'paused' }]"
             @click="switchControlMode('paused')"
           >
-            <span class="mode-dot paused"></span>
-            <div class="mode-btn-text">
-              <strong>{{ t('rules.mode.paused') }}</strong>
-              <small>{{ t('rules.mode.paused.desc') }}</small>
-            </div>
+            <span class="mode-seg__dot" />
+            <span>{{ t('rules.mode.paused') }}</span>
           </button>
         </div>
+
+        <span v-if="saveState === 'saved'" class="saved-pill" role="status">
+          <AppIcon name="check-circle" :size="13" />
+          <span>已保存</span>
+        </span>
+
+        <button
+          type="button"
+          class="btn btn--primary btn--sm"
+          :disabled="saveState === 'saving' || saveState === 'loading'"
+          @click="saveRules"
+        >
+          <AppIcon name="check" :size="14" />
+          <span>{{ saveState === 'saving' ? t('rules.btn.saving') : t('rules.btn.save') }}</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Interactive Visual Pipeline Topology Canvas -->
+    <section class="pipeline-canvas dot-canvas" aria-label="工单处理流可视化编排">
+      <div class="canvas-meta-row">
+        <span class="canvas-hint">点击流程节点以聚焦编辑对应规则，右侧可展开全部</span>
+        <button type="button" class="btn btn--secondary btn--sm" @click="showAllStages = !showAllStages">
+          <AppIcon name="layers" :size="13" />
+          <span>{{ showAllStages ? '切回单节点聚焦' : '展开全部节点' }}</span>
+        </button>
       </div>
 
-      <!-- Main Form Grid -->
-      <div class="rules-grid">
-        <!-- Card 1: Match Conditions -->
-        <section class="apple-card">
-          <div class="card-header">
-            <div class="card-header-title">
-              <span class="card-tag">Match Conditions</span>
-              <h2>{{ t('rules.card.match') }}</h2>
-              <p>当以下所有条件同时满足（AND 逻辑）时，工单才允许提交给 AI 推理。</p>
+      <div class="flow-track" role="tablist" aria-label="规则流水线节点">
+        <template v-for="(node, idx) in pipelineNodes" :key="node.id">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="!showAllStages && activeStage === node.id"
+            :class="['flow-node', { active: !showAllStages && activeStage === node.id }]"
+            @click="selectStage(node.id)"
+          >
+            <div class="flow-node__head">
+              <span :class="['flow-node__icon', `icon-tone--${node.tone}`]">
+                <AppIcon :name="node.icon" :size="14" />
+              </span>
+              <span :class="['flow-node__badge', `badge-tone--${node.tone}`]">{{ node.badge }}</span>
             </div>
-            <span class="condition-badge">AND 条件</span>
+            <strong class="flow-node__title">{{ node.title }}</strong>
+            <span class="flow-node__summary mono">{{ node.summary }}</span>
+          </button>
+
+          <!-- SVG Directional Flow Connector -->
+          <div v-if="idx < pipelineNodes.length - 1" class="flow-connector" aria-hidden="true">
+            <svg width="36" height="20" viewBox="0 0 36 20" fill="none">
+              <path
+                d="M2 10H31"
+                :stroke="(!showAllStages && (activeStage === node.id || activeStage === pipelineNodes[idx + 1].id)) ? 'var(--accent)' : 'var(--border-strong)'"
+                stroke-width="1.6"
+                stroke-dasharray="4 3"
+              />
+              <path
+                d="M27 5.5L32.5 10L27 14.5"
+                :stroke="(!showAllStages && (activeStage === node.id || activeStage === pipelineNodes[idx + 1].id)) ? 'var(--accent)' : 'var(--border-strong)'"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </div>
+        </template>
+      </div>
+    </section>
+
+    <!-- Focused Node Editor Workspace -->
+    <div class="editor-stage">
+      <div class="editor-stage__inner">
+        <div v-if="errorMessage" class="alert-strip alert-strip--danger stage-error" role="alert">
+          <AppIcon name="alert" :size="15" class="alert-strip__icon" />
+          <span>{{ errorMessage }}</span>
+        </div>
+
+        <!-- Stage 1: Webhook Match Conditions -->
+        <section v-if="isStageVisible('match')" class="inspector-sheet">
+          <div class="inspector-sheet__head">
+            <div class="sheet-title-wrap">
+              <span class="sheet-icon icon-tone--accent"><AppIcon name="rules" :size="16" /></span>
+              <div>
+                <h2>{{ t('rules.card.match') }}</h2>
+                <p>{{ t('rules.card.match_desc') }}</p>
+              </div>
+            </div>
+            <StatusBadge label="AND 逻辑" tone="info" :dot="false" />
           </div>
 
-          <div class="card-body">
-            <!-- SaaS Tag -->
-            <div class="form-item">
-              <div class="item-label-group">
-                <label>{{ t('rules.saas_tag.label') }}</label>
-                <small>Zendesk 工单必须带有此标签，AI 才会作为候选任务捕获</small>
+          <div class="inspector-grid-2">
+            <div class="field-group">
+              <label class="field-label" for="rule-saas-tag">{{ t('rules.saas_tag.label') }}</label>
+              <div class="prefixed-input">
+                <span class="prefixed-input__prefix mono">#</span>
+                <input id="rule-saas-tag" v-model="rules.saasTag" type="text" class="prefixed-input__control mono" placeholder="saas" />
               </div>
-              <div class="input-prefix-box">
-                <span class="prefix">#</span>
-                <input v-model="rules.saasTag" type="text" class="apple-input input-clean" placeholder="saas" />
-              </div>
+              <span class="field-hint">工单必须包含此标签才会被捕获进入队列。</span>
             </div>
 
-            <!-- SaaS Assignee Group ID -->
-            <div class="form-item">
-              <div class="item-label-group">
-                <label>{{ t('rules.assignee.label') }}</label>
-                <small>仅处理分配给指定 Zendesk 组的工单（当前：Dify SaaS 组）</small>
+            <div class="field-group">
+              <label class="field-label" for="rule-assignee">{{ t('rules.assignee.label') }}</label>
+              <div class="group-input-wrap">
+                <input id="rule-assignee" v-model="rules.assignee" type="text" class="field-input mono" placeholder="40685275477140" />
+                <span class="input-inline-tag">Dify SaaS Group</span>
               </div>
-              <div class="input-with-badge">
-                <input v-model="rules.assignee" type="text" class="apple-input" placeholder="40685275477140" />
-                <span class="inline-badge">Dify SaaS Group</span>
+              <span class="field-hint">仅处理分配给指定 Zendesk 受托组的工单。</span>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">{{ t('rules.statuses.label') }}</span>
+            <div class="status-toggle-group">
+              <button
+                v-for="st in statuses"
+                :key="st"
+                type="button"
+                :aria-pressed="rules.statuses.includes(st)"
+                :class="['status-toggle', { active: rules.statuses.includes(st) }]"
+                @click="toggleStatus(st)"
+              >
+                <span class="status-toggle__dot" aria-hidden="true" />
+                <span class="mono">{{ st }}</span>
+                <AppIcon v-if="rules.statuses.includes(st)" name="check" :size="13" />
+              </button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="rule-aliases">{{ t('rules.aliases.label') }}</label>
+            <div class="chip-editor">
+              <span v-for="alias in rules.humanAliases" :key="alias" class="token-chip">
+                <span>{{ alias }}</span>
+                <button type="button" class="token-chip__remove" :aria-label="`移除 ${alias}`" @click="removeAlias(alias)">
+                  <AppIcon name="x" :size="11" />
+                </button>
+              </span>
+              <input
+                id="rule-aliases"
+                v-model="aliasDraft"
+                type="text"
+                class="chip-editor__input"
+                :placeholder="t('rules.aliases.hint')"
+                @keydown.enter.prevent="addAlias"
+              />
+            </div>
+            <span class="field-hint">客户提问命中任一关键词时，立即停止 AI 答复并转交人工。</span>
+          </div>
+        </section>
+
+        <!-- Stage 2: Mode B & Concurrency Guard -->
+        <section v-if="isStageVisible('guard')" class="inspector-sheet">
+          <div class="inspector-sheet__head">
+            <div class="sheet-title-wrap">
+              <span class="sheet-icon icon-tone--success"><AppIcon name="shield" :size="16" /></span>
+              <div>
+                <h2>{{ t('rules.callout.title') }}</h2>
+                <p>内置于 Ingress 与 Delivery 控制器的确定性安全边界。</p>
               </div>
             </div>
+            <StatusBadge label="已激活" tone="success" />
+          </div>
 
-            <!-- Ticket Statuses -->
-            <div class="form-item">
-              <div class="item-label-group">
-                <label>{{ t('rules.statuses.label') }}</label>
-                <small>工单当前状态必须处于选中的列表中</small>
+          <p class="guard-callout-copy">{{ t('rules.callout.desc') }}</p>
+
+          <div class="guard-cards">
+            <div class="guard-tile">
+              <div class="guard-tile__head">
+                <strong>10 秒静默防抖窗口</strong>
+                <StatusBadge label="10s 缓冲" tone="info" :dot="false" />
               </div>
-              <div class="status-selector">
-                <div
-                  v-for="st in statuses"
-                  :key="st"
-                  class="status-choice"
-                  :class="{ active: rules.statuses.includes(st) }"
-                  @click="toggleStatus(st)"
-                >
-                  <div class="choice-dot" />
-                  <span class="choice-text">{{ st }}</span>
-                  <AppIcon v-if="rules.statuses.includes(st)" name="check" :size="14" class="choice-check" />
-                </div>
-              </div>
+              <p>收到客户消息后缓冲 10 秒；期间客户继续追加短句时自动顺延并合并上下文，待停顿后统一推理。</p>
             </div>
 
-            <!-- Human Aliases -->
-            <div class="form-item">
-              <div class="item-label-group">
-                <label>{{ t('rules.aliases.label') }}</label>
-                <small>客户提问包含以下任一关键词时，立即停止 AI 答复并转人工经办</small>
+            <div class="guard-tile">
+              <div class="guard-tile__head">
+                <strong>投递前工单新鲜度核验</strong>
+                <StatusBadge label="实时核验" tone="success" :dot="false" />
               </div>
-              <div class="tag-input-container">
-                <div class="tag-chips">
-                  <span v-for="alias in rules.humanAliases" :key="alias" class="tag-chip">
-                    <span>{{ alias }}</span>
-                    <button type="button" class="tag-remove" @click="removeAlias(alias)">×</button>
-                  </span>
-                  <input
-                    v-model="aliasDraft"
-                    type="text"
-                    class="tag-editor-input"
-                    :placeholder="t('rules.aliases.hint')"
-                    @keydown.enter.prevent="addAlias"
-                  />
-                </div>
-              </div>
+              <p>发信前强制重拉最新会话流水；若推理期间客户发送了新消息或转人工，立即废弃旧答复并追随最新上下文。</p>
             </div>
           </div>
         </section>
 
-        <!-- Card 2: Quarantine & Blacklist Isolation -->
-        <section class="apple-card">
-          <div class="card-header">
-            <div class="card-header-title">
-              <span class="card-tag">Risk Quarantine</span>
-              <h2>{{ t('rules.card.blacklist') }}</h2>
-              <p>{{ t('rules.card.blacklist.desc') }}</p>
-            </div>
-            <span class="blacklist-badge">{{ safety.ticket_blacklist.length }} 个隔离单</span>
-          </div>
-
-          <div class="card-body">
-            <div class="form-item">
-              <div class="item-label-group">
-                <label>{{ t('rules.blacklist.label') }}</label>
-                <small>命中此列表的工单在收到 Webhook 时直接跳过并丢弃，绝不上锁 Worker</small>
-              </div>
-              <div class="blacklist-box">
-                <div class="blacklist-chips">
-                  <span v-for="tId in safety.ticket_blacklist" :key="tId" class="blacklist-chip">
-                    <span class="chip-shield">🛡️</span>
-                    <strong>#{{ tId }}</strong>
-                    <button type="button" class="tag-remove" @click="removeBlacklistTicket(tId)">×</button>
-                  </span>
-                  <div class="add-blacklist-inline">
-                    <input
-                      v-model="blacklistDraft"
-                      type="number"
-                      class="blacklist-input"
-                      placeholder="输入工单号回车添加隔离…"
-                      @keydown.enter.prevent="addBlacklistTicket"
-                    />
-                    <button type="button" class="btn-add-chip" @click="addBlacklistTicket">{{ t('rules.blacklist.add') }}</button>
-                  </div>
-                </div>
+        <!-- Stage 3: Blacklist Quarantine -->
+        <section v-if="isStageVisible('blacklist')" class="inspector-sheet">
+          <div class="inspector-sheet__head">
+            <div class="sheet-title-wrap">
+              <span class="sheet-icon icon-tone--danger"><AppIcon name="shield-alert" :size="16" /></span>
+              <div>
+                <h2>{{ t('rules.card.blacklist') }}</h2>
+                <p>{{ t('rules.card.blacklist.desc') }}</p>
               </div>
             </div>
-          </div>
-        </section>
-
-        <!-- Card 3: Feishu Alert Webhook -->
-        <section class="apple-card">
-          <div class="card-header">
-            <div class="card-header-title">
-              <span class="card-tag">Alerts & Escalation</span>
-              <h2>{{ t('rules.card.feishu') }}</h2>
-              <p>{{ t('rules.card.feishu.desc') }}</p>
-            </div>
-            <AppIcon name="bell" :size="18" class="header-icon" />
+            <StatusBadge :label="`${safety.ticket_blacklist.length} 个隔离单`" :tone="safety.ticket_blacklist.length > 0 ? 'danger' : 'neutral'" :dot="false" />
           </div>
 
-          <div class="card-body">
-            <div class="form-item">
-              <div class="item-label-group">
-                <label>{{ t('rules.feishu.url.label') }}</label>
-                <small>支持填入飞书自定义机器人 Webhook URL (包含 token)</small>
+          <div class="field-group">
+            <label class="field-label" for="rule-blacklist">{{ t('rules.blacklist.label') }}</label>
+            <div class="quarantine-box">
+              <div v-if="safety.ticket_blacklist.length > 0" class="quarantine-chips">
+                <span v-for="tId in safety.ticket_blacklist" :key="tId" class="quarantine-chip">
+                  <AppIcon name="shield-alert" :size="12" />
+                  <strong class="mono tabular">#{{ tId }}</strong>
+                  <button type="button" class="token-chip__remove" :aria-label="`解除隔离 #${tId}`" @click="removeBlacklistTicket(tId)">
+                    <AppIcon name="x" :size="11" />
+                  </button>
+                </span>
               </div>
-              <div class="feishu-input-group">
+              <div class="quarantine-add-row">
                 <input
-                  v-model="safety.feishu_webhook_url"
-                  type="text"
-                  class="apple-input"
-                  placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                  id="rule-blacklist"
+                  v-model="blacklistDraft"
+                  type="number"
+                  class="field-input mono"
+                  placeholder="输入工单号（例如 4308）…"
+                  @keydown.enter.prevent="addBlacklistTicket"
                 />
-                <button
-                  type="button"
-                  class="btn-feishu-test"
-                  :disabled="feishuTesting"
-                  @click="testFeishu"
-                >
-                  <AppIcon name="activity" :size="14" />
-                  <span>{{ feishuTesting ? t('rules.feishu.testing') : t('rules.feishu.btn.test') }}</span>
+                <button type="button" class="btn btn--secondary" @click="addBlacklistTicket">
+                  <AppIcon name="plus" :size="13" />
+                  <span>{{ t('rules.blacklist.add') }}</span>
                 </button>
               </div>
             </div>
-
-            <!-- Feishu Test Result Card -->
-            <div v-if="feishuResult" :class="['feishu-result-card', { success: feishuResult.ok, failed: !feishuResult.ok }]">
-              <span class="result-icon">{{ feishuResult.ok ? '✅' : '❌' }}</span>
-              <div class="result-text">
-                <strong>{{ feishuResult.ok ? '飞书卡片推送成功' : '飞书推送失败' }} (HTTP {{ feishuResult.status_code }}, {{ feishuResult.latency_ms }}ms)</strong>
-                <span>{{ feishuResult.message }}</span>
-              </div>
-            </div>
-
-            <div class="toggle-row">
-              <div class="toggle-label-group">
-                <label>{{ t('rules.feishu.auto_escalate') }}</label>
-                <p>工单若重试耗尽仍然失败，系统自动流转为转人工状态并推送飞书待办给值班同学。</p>
-              </div>
-              <label class="apple-switch">
-                <input v-model="safety.auto_escalate_on_fail" type="checkbox" />
-                <span class="slider round" />
-              </label>
-            </div>
           </div>
         </section>
 
-        <!-- Card 4: Delivery Guardrails -->
-        <section class="apple-card">
-          <div class="card-header">
-            <div class="card-header-title">
-              <span class="card-tag">Delivery Guardrails</span>
-              <h2>{{ t('rules.card.delivery') }}</h2>
-              <p>AI 生成答复后进入交付控制器，进行安全验证与统一前台投递。</p>
+        <!-- Stage 4: Delivery & Reply Guardrails -->
+        <section v-if="isStageVisible('delivery')" class="inspector-sheet">
+          <div class="inspector-sheet__head">
+            <div class="sheet-title-wrap">
+              <span class="sheet-icon icon-tone--accent"><AppIcon name="send" :size="16" /></span>
+              <div>
+                <h2>{{ t('rules.card.delivery') }}</h2>
+                <p>{{ t('rules.card.delivery_desc') }}</p>
+              </div>
             </div>
-            <AppIcon name="shield" :size="18" class="header-icon" />
+            <StatusBadge :label="rules.replyEnabled ? '公开回复开启' : '仅后台草稿'" :tone="rules.replyEnabled ? 'success' : 'warning'" />
           </div>
 
-          <div class="card-body">
-            <!-- Reply Toggle Switch -->
-            <div class="toggle-card">
-              <div class="toggle-info">
-                <strong>{{ t('rules.reply.enable') }}</strong>
-                <p>开启后通过 Zendesk Browser Relay 向客户前台发送真实消息；关闭时仅在后台推演生成草稿。</p>
-              </div>
-              <label class="apple-switch">
-                <input v-model="rules.replyEnabled" type="checkbox" />
-                <span class="slider round" />
-              </label>
+          <div class="switch-row">
+            <div class="switch-row__copy">
+              <strong>{{ t('rules.reply.enable') }}</strong>
+              <p>开启后通过 Zendesk Browser Relay 向客户发送公开回复；关闭时仅保留后台推理草稿。</p>
+            </div>
+            <label class="toggle-switch">
+              <input v-model="rules.replyEnabled" type="checkbox" />
+              <span class="toggle-switch__track" />
+            </label>
+          </div>
+
+          <div class="inspector-grid-2">
+            <div class="field-group">
+              <label class="field-label" for="rule-locale">{{ t('rules.reply.lang') }}</label>
+              <select id="rule-locale" v-model="rules.footerLocale" class="field-select">
+                <option value="en">English（统一英文回复）</option>
+                <option value="zh-CN">简体中文（zh-CN）</option>
+                <option value="ja">日本語（ja）</option>
+              </select>
+              <span class="field-hint">交付控制器按所选语言追加对应的官方尾注。</span>
             </div>
 
-            <!-- Language Policy -->
-            <div class="form-item">
-              <div class="item-label-group">
-                <label>{{ t('rules.reply.lang') }}</label>
-                <small>遵循统一纯英文回复原则，无论客户使用何种语言提问</small>
-              </div>
-              <div class="select-wrapper">
-                <select v-model="rules.footerLocale" class="apple-select">
-                  <option value="en">English (统一英文回复 · 推荐)</option>
-                  <option value="zh-CN">简体中文 · zh-CN</option>
-                  <option value="ja">日本語 · ja</option>
-                </select>
-              </div>
-            </div>
-
-            <!-- Localized Footer -->
-            <div class="form-item">
-              <div class="item-label-group">
-                <label>{{ t('rules.reply.footer') }}</label>
-                <small>由交付控制器在回复末尾自动追加，模型无法篡改或重复插入</small>
-              </div>
+            <div class="field-group">
+              <label class="field-label" for="rule-footer">{{ t('rules.reply.footer') }}</label>
               <textarea
+                id="rule-footer"
                 v-model="rules.footers[rules.footerLocale]"
-                class="apple-textarea"
+                class="field-textarea mono"
                 rows="3"
                 placeholder="This reply was sent by Dify AI Agent..."
               />
@@ -518,833 +582,641 @@ onMounted(() => {
           </div>
         </section>
 
-        <!-- Card 3: Debounce & Freshness Guard -->
-        <section class="apple-card">
-          <div class="card-header">
-            <div class="card-header-title">
-              <span class="card-tag">Concurrency & Freshness Guard</span>
-              <h2>防抖窗口与多消息上下文追随</h2>
-              <p>避免用户分段发多条消息时触发多次重复推理，并在答复发出前进行新鲜度核验。</p>
+        <!-- Stage 5: Feishu Alerts -->
+        <section v-if="isStageVisible('feishu')" class="inspector-sheet">
+          <div class="inspector-sheet__head">
+            <div class="sheet-title-wrap">
+              <span class="sheet-icon icon-tone--accent"><AppIcon name="bell" :size="16" /></span>
+              <div>
+                <h2>{{ t('rules.card.feishu') }}</h2>
+                <p>{{ t('rules.card.feishu.desc') }}</p>
+              </div>
             </div>
-            <span class="pill-active">已激活</span>
           </div>
 
-          <div class="card-body">
-            <!-- Debounce Window -->
-            <div class="toggle-row">
-              <div class="toggle-label-group">
-                <label>10 秒静默防抖窗口 (Debounce Window)</label>
-                <p>收到客户消息后静默缓冲 10 秒；若 10 秒内客户继续追加多条短句，系统自动顺延 10 秒倒计时并合并多段提问，待客户发言停顿后统一提交 AI 一次性排障，大幅提升推理连贯性并节省模型 Token。</p>
-              </div>
-              <span class="tag-status">10 秒缓冲</span>
+          <div class="field-group">
+            <label class="field-label" for="rule-feishu-url">{{ t('rules.feishu.url.label') }}</label>
+            <div class="webhook-row">
+              <input
+                id="rule-feishu-url"
+                v-model="safety.feishu_webhook_url"
+                type="text"
+                class="field-input mono"
+                placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+              />
+              <button type="button" class="btn btn--secondary" :disabled="feishuTesting" @click="testFeishu">
+                <AppIcon name="bell" :size="13" />
+                <span>{{ feishuTesting ? t('rules.feishu.testing') : t('rules.feishu.btn.test') }}</span>
+              </button>
             </div>
+          </div>
 
-            <!-- Pre-Delivery Freshness Check -->
-            <div class="toggle-row">
-              <div class="toggle-label-group">
-                <label>投递前工单新鲜度核验 (Pre-Delivery Freshness Guard)</label>
-                <p>AI 完成推理后、调用 Browser Relay 发出答复前，强制重新拉取工单最新会话流水；若检测到客户在推理期间发送了新消息或要求转人工，立即废弃当前旧答复并自动追随最新上下文，坚决避免跨消息误答。</p>
-              </div>
-              <span class="tag-status">实时核验</span>
+          <div
+            v-if="feishuResult"
+            :class="['alert-strip', feishuResult.ok ? 'alert-strip--success' : 'alert-strip--danger']"
+            role="status"
+          >
+            <AppIcon :name="feishuResult.ok ? 'check-circle' : 'x-circle'" :size="15" class="alert-strip__icon" />
+            <div class="feishu-res-copy">
+              <strong>
+                {{ feishuResult.ok ? '飞书卡片推送成功' : '飞书推送失败' }}
+                <span class="mono">（HTTP {{ feishuResult.status_code }}，{{ feishuResult.latency_ms }}ms）</span>
+              </strong>
+              <span>{{ feishuResult.message }}</span>
             </div>
+          </div>
+
+          <div class="switch-row">
+            <div class="switch-row__copy">
+              <strong>{{ t('rules.feishu.auto_escalate') }}</strong>
+              <p>工单重试耗尽仍失败时，自动转交人工并向值班飞书群推送待办卡片。</p>
+            </div>
+            <label class="toggle-switch">
+              <input v-model="safety.auto_escalate_on_fail" type="checkbox" />
+              <span class="toggle-switch__track" />
+            </label>
           </div>
         </section>
       </div>
-
-      <!-- Card 4: Evaluation Preview Pipeline -->
-      <section class="apple-card preview-card">
-        <div class="card-header">
-          <div class="card-header-title">
-            <span class="card-tag">Deterministic Pipeline</span>
-            <h2>准入与推理执行管道</h2>
-          </div>
-          <span class="version-label">当前生效修订: {{ revision }}</span>
-        </div>
-        <div class="pipeline-flow">
-          <div class="flow-step">
-            <span class="step-num">01</span>
-            <strong>Zendesk 事件到达</strong>
-            <small>Webhook 实时接收</small>
-          </div>
-          <div class="flow-arrow">→</div>
-          <div class="flow-step">
-            <span class="step-num">02</span>
-            <strong>10s 防抖与多消息合并</strong>
-            <small>静默 10s 后出库</small>
-          </div>
-          <div class="flow-arrow">→</div>
-          <div class="flow-step">
-            <span class="step-num">03</span>
-            <strong>模式 B 准入保护</strong>
-            <small>#{{ rules.saasTag }} · 未分配人工</small>
-          </div>
-          <div class="flow-arrow">→</div>
-          <div class="flow-step">
-            <span class="step-num">04</span>
-            <strong>Pi Agent 证据推理</strong>
-            <small>OpenConnector 只读调查</small>
-          </div>
-          <div class="flow-arrow">→</div>
-          <div class="flow-step">
-            <span class="step-num">05</span>
-            <strong>新鲜度核验与投递</strong>
-            <small>比对最新游标后发信</small>
-          </div>
-        </div>
-      </section>
     </div>
   </div>
 </template>
 
 <style scoped>
-.rules-page {
-  min-height: 100%;
-  background: var(--surface);
-  color: var(--ink);
-  padding: 28px 40px 48px;
-  overflow-y: auto;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
-}
-
-.rules-container {
-  max-width: 1080px;
-  margin: 0 auto;
-}
-
-/* Header */
-.rules-header {
+.rules-studio {
   display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+}
+
+/* Top Bar */
+.rules-topbar {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
-  align-items: center;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 20px;
+  gap: 14px;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
-.rules-header h2 {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--ink);
-  letter-spacing: -0.01em;
-}
-
-.header-actions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.save-toast {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--green);
-  background: var(--green-soft);
-  padding: 6px 12px;
-  border-radius: 6px;
-}
-
-.btn-save {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  height: 36px;
-  padding: 0 18px;
-  border-radius: 8px;
-  border: none;
-  background: var(--ink);
-  color: var(--surface);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  box-shadow: var(--shadow-sm);
-  transition: opacity 0.15s;
-}
-.btn-save:hover { opacity: 0.9; }
-.btn-save:disabled { opacity: 0.45; cursor: not-allowed; }
-
-/* Notice Card */
-.notice-card {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 16px;
-  border-radius: 10px;
-  margin-bottom: 20px;
-  font-size: 13px;
-}
-.notice-card--error {
-  background: var(--red-soft);
-  border: 1px solid rgba(255, 59, 48, 0.25);
-  color: var(--red);
-}
-
-/* Mode B Callout */
-.protection-callout {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-  padding: 18px 22px;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  box-shadow: var(--shadow-sm);
-  margin-bottom: 24px;
-}
-.callout-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 8px;
-  background: var(--blue-soft);
-  color: var(--blue);
-  display: grid;
-  place-items: center;
-  flex: 0 0 36px;
-}
-.callout-content {
-  flex: 1;
-}
-.callout-title-row {
+.rules-topbar__left,
+.rules-topbar__right {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 6px;
+  flex-wrap: wrap;
 }
-.callout-title-row strong {
-  font-size: 14px;
-  color: var(--ink);
-}
-.pill-active {
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  color: var(--green);
-  background: var(--green-soft);
-  padding: 2px 7px;
-  border-radius: 10px;
-}
-.callout-content p {
+
+.rules-topbar__left h1 {
   margin: 0;
+  font-size: 16.5px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--ink-primary);
+}
+
+.rev-tag {
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  font-size: 11.5px;
+}
+
+/* Compact Inline Execution Mode Switch */
+.mode-switch-bar {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  gap: 2px;
+}
+
+.mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-secondary);
   font-size: 12px;
-  color: var(--ink-soft);
-  line-height: 1.6;
+  font-weight: 500;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
-/* Rules Grid */
-.rules-grid {
-  display: grid;
-  grid-template-columns: 1.15fr 0.85fr;
-  gap: 20px;
-  margin-bottom: 24px;
+.mode-seg:hover {
+  color: var(--ink-primary);
 }
 
-.apple-card {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  box-shadow: var(--shadow-sm);
-  padding: 24px;
+.mode-seg__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
 }
 
-.card-header {
+.mode-seg--live .mode-seg__dot { background: var(--status-success); }
+.mode-seg--dryrun .mode-seg__dot { background: var(--status-warning); }
+.mode-seg--paused .mode-seg__dot { background: var(--status-danger); }
+
+.mode-seg.active {
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.mode-seg--paused.active {
+  background: var(--status-danger-soft);
+  color: var(--status-danger);
+}
+
+.saved-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--status-success);
+}
+
+/* Interactive Pipeline Topology Canvas */
+.pipeline-canvas {
+  padding: 16px 24px 20px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.canvas-meta-row {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  align-items: flex-start;
-  padding-bottom: 16px;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 20px;
+  gap: 12px;
+  margin-bottom: 14px;
+  max-width: 1120px;
+  margin-left: auto;
+  margin-right: auto;
 }
-.card-header-title {
+
+.canvas-hint {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.flow-track {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 1120px;
+  margin: 0 auto;
+  overflow-x: auto;
+  padding: 4px 2px;
+}
+
+.flow-node {
+  flex: 1;
+  min-width: 168px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 6px;
+  padding: 13px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  text-align: left;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
 }
-.card-tag {
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
+
+.flow-node:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
 }
-.card-header-title h2 {
-  margin: 0;
-  font-size: 15px;
+
+.flow-node.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-sm);
+}
+
+.flow-node__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.flow-node__icon,
+.sheet-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.sheet-icon {
+  width: 34px;
+  height: 34px;
+}
+
+.icon-tone--accent { background: var(--accent-soft); color: var(--accent); }
+.icon-tone--success { background: var(--status-success-soft); color: var(--status-success); }
+.icon-tone--warning { background: var(--status-warning-soft); color: var(--status-warning); }
+.icon-tone--danger { background: var(--status-danger-soft); color: var(--status-danger); }
+.icon-tone--neutral { background: var(--bg-subtle); color: var(--ink-secondary); }
+
+.flow-node__badge {
+  font-size: 11px;
   font-weight: 600;
-  color: var(--ink);
-}
-.card-header-title p {
-  margin: 0;
-  font-size: 12px;
-  color: var(--muted);
+  padding: 2px 7px;
+  border-radius: var(--radius-full);
 }
 
-.condition-badge {
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  color: var(--blue);
-  background: var(--blue-soft);
-  padding: 3px 8px;
-  border-radius: 6px;
-}
-.header-icon {
-  color: var(--muted);
+.badge-tone--accent { background: var(--accent-soft); color: var(--accent); }
+.badge-tone--success { background: var(--status-success-soft); color: var(--status-success); }
+.badge-tone--warning { background: var(--status-warning-soft); color: var(--status-warning); }
+.badge-tone--danger { background: var(--status-danger-soft); color: var(--status-danger); }
+.badge-tone--neutral { background: var(--bg-subtle); color: var(--ink-muted); }
+
+.flow-node__title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink-primary);
 }
 
-.card-body {
+.flow-node__summary {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flow-connector {
+  flex: 0 0 36px;
+  display: grid;
+  place-items: center;
+}
+
+/* Focused Editor Stage */
+.editor-stage {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 22px 24px 48px;
+}
+
+.editor-stage__inner {
+  max-width: 920px;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 18px;
 }
 
-.form-item {
+.stage-error {
+  margin-bottom: 4px;
+}
+
+.inspector-sheet {
+  padding: 22px 24px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-sm);
   display: flex;
   flex-direction: column;
-  gap: 6px;
-}
-.item-label-group label {
-  display: block;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink);
-  margin-bottom: 2px;
-}
-.item-label-group small {
-  display: block;
-  font-size: 11px;
-  color: var(--muted);
+  gap: 18px;
 }
 
-/* Inputs */
-.apple-input {
-  width: 100%;
-  height: 38px;
-  padding: 0 12px;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  font-size: 13px;
-  color: var(--ink);
-  background: var(--surface-soft);
-  outline: none;
-  transition: border-color 0.15s;
-}
-.apple-input:focus {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 3px var(--blue-soft);
+.inspector-sheet__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
 }
 
-.input-prefix-box {
+.sheet-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.sheet-title-wrap h2 {
+  margin: 0 0 2px;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink-primary);
+}
+
+.sheet-title-wrap p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.inspector-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.prefixed-input {
   display: flex;
   align-items: center;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  background: var(--surface-soft);
+  height: 38px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
   overflow: hidden;
 }
-.input-prefix-box:focus-within {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 3px var(--blue-soft);
-}
-.prefix {
-  padding: 0 12px;
-  font-size: 13px;
-  color: var(--muted);
-  font-weight: 600;
-  background: var(--surface);
-  border-right: 1px solid var(--line);
-  height: 38px;
-  display: grid;
-  place-items: center;
-}
-.input-clean {
-  border: none !important;
-  box-shadow: none !important;
+
+.prefixed-input:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.input-with-badge {
+.prefixed-input__prefix {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  padding: 0 11px;
+  background: var(--bg-subtle);
+  border-right: 1px solid var(--border-subtle);
+  color: var(--ink-muted);
+  font-weight: 600;
+}
+
+.prefixed-input__control {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 10px;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 13px;
+}
+
+.group-input-wrap {
   position: relative;
   display: flex;
   align-items: center;
 }
-.inline-badge {
-  position: absolute;
-  right: 10px;
-  font-size: 10px;
-  color: var(--muted);
-  background: var(--surface);
-  padding: 2px 8px;
-  border-radius: 4px;
-  border: 1px solid var(--line);
+
+.group-input-wrap .field-input {
+  padding-right: 118px;
 }
 
-/* Status Selector */
-.status-selector {
-  display: flex;
-  gap: 10px;
+.input-inline-tag {
+  position: absolute;
+  right: 8px;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 500;
+  pointer-events: none;
 }
-.status-choice {
-  flex: 1;
+
+.status-toggle-group {
   display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.status-toggle {
+  display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 14px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  cursor: pointer;
-  transition: all 0.15s;
-}
-.status-choice:hover {
-  background: var(--surface-hover);
-}
-.status-choice.active {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 1px var(--blue), 0 2px 6px var(--blue-soft);
-}
-.choice-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--line-strong);
-}
-.status-choice.active .choice-dot {
-  background: var(--green);
-}
-.choice-text {
+  height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
   font-size: 13px;
-  font-weight: 600;
-  color: var(--ink);
-  font-family: ui-monospace, monospace;
-}
-.choice-check {
-  margin-left: auto;
-  color: var(--blue);
+  font-weight: 500;
 }
 
-/* Tag Chips */
-.tag-input-container {
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  background: var(--surface-soft);
-  padding: 8px 10px;
-  transition: border-color 0.15s;
+.status-toggle.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
-.tag-input-container:focus-within {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 3px var(--blue-soft);
+
+.status-toggle__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--border-strong);
 }
-.tag-chips {
+
+.status-toggle.active .status-toggle__dot {
+  background: var(--accent);
+}
+
+.chip-editor {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-}
-.tag-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 3px 8px;
-  font-size: 12px;
-  color: var(--ink);
-}
-.tag-remove {
-  background: transparent;
-  border: none;
-  font-size: 14px;
-  line-height: 1;
-  color: var(--muted);
-  cursor: pointer;
-  padding: 0 2px;
-}
-.tag-remove:hover { color: #dc2626; }
-.tag-editor-input {
-  flex: 1;
-  min-width: 140px;
-  border: none;
-  outline: none;
-  font-size: 12px;
-  color: var(--ink);
-  background: transparent;
-  padding: 4px 0;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
 }
 
-/* Toggle Card */
-.toggle-card {
+.chip-editor:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.token-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  font-size: 12.5px;
+}
+
+.token-chip__remove {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-muted);
+}
+
+.token-chip__remove:hover {
+  color: var(--status-danger);
+  background: var(--status-danger-soft);
+}
+
+.chip-editor__input {
+  flex: 1;
+  min-width: 140px;
+  height: 26px;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 13px;
+}
+
+.guard-callout-copy {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink-secondary);
+}
+
+.guard-cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+}
+
+.guard-tile {
+  padding: 15px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.guard-tile__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.guard-tile__head strong {
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+
+.guard-tile p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.quarantine-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.quarantine-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.quarantine-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-danger-border);
+  background: var(--bg-surface);
+  color: var(--status-danger);
+  font-size: 12.5px;
+}
+
+.quarantine-add-row,
+.webhook-row {
+  display: flex;
+  gap: 8px;
+}
+
+.quarantine-add-row .field-input {
+  max-width: 260px;
+}
+
+.webhook-row .field-input {
+  flex: 1;
+}
+
+.switch-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
   padding: 14px 16px;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
 }
-.toggle-info strong {
+
+.switch-row__copy strong {
   display: block;
   font-size: 13px;
-  color: var(--ink);
+  font-weight: 600;
+  color: var(--ink-primary);
   margin-bottom: 2px;
 }
-.toggle-info p {
+
+.switch-row__copy p {
   margin: 0;
-  font-size: 11px;
-  color: var(--muted);
-}
-
-/* Apple Switch */
-.apple-switch {
-  position: relative;
-  display: inline-block;
-  width: 44px;
-  height: 24px;
-  flex: 0 0 44px;
-}
-.apple-switch input { opacity: 0; width: 0; height: 0; }
-.slider {
-  position: absolute;
-  cursor: pointer;
-  top: 0; left: 0; right: 0; bottom: 0;
-  background-color: var(--line-strong);
-  transition: .25s;
-  border-radius: 24px;
-}
-.slider:before {
-  position: absolute;
-  content: "";
-  height: 20px;
-  width: 20px;
-  left: 2px;
-  bottom: 2px;
-  background-color: white;
-  transition: .25s;
-  border-radius: 50%;
-  box-shadow: 0 2px 4px rgba(0,0,0,0.2);
-}
-input:checked + .slider { background-color: var(--green); }
-input:checked + .slider:before { transform: translateX(20px); }
-
-/* Select & Textarea */
-.select-wrapper {
-  position: relative;
-}
-.apple-select {
-  width: 100%;
-  height: 38px;
-  padding: 0 12px;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  background: var(--surface-soft);
-  color: var(--ink);
-  font-size: 13px;
-  outline: none;
-}
-.apple-select:focus {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 3px var(--blue-soft);
-}
-
-.apple-textarea {
-  width: 100%;
-  padding: 10px 12px;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  background: var(--surface-soft);
-  color: var(--ink);
   font-size: 12px;
   line-height: 1.5;
-  font-family: ui-monospace, "SF Mono", monospace;
-  outline: none;
-  resize: vertical;
-}
-.apple-textarea:focus {
-  border-color: var(--blue);
-  box-shadow: 0 0 0 3px var(--blue-soft);
+  color: var(--ink-muted);
 }
 
-/* Pipeline Flow */
-.preview-card {
-  margin-top: 4px;
-}
-.version-label {
-  font-size: 11px;
-  color: var(--muted);
-  font-family: ui-monospace, monospace;
-}
-.pipeline-flow {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding-top: 10px;
-}
-.flow-step {
-  flex: 1;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 14px 16px;
+.feishu-res-copy {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-}
-.flow-step--active {
-  background: var(--surface);
-  border-color: var(--blue);
-  box-shadow: 0 2px 8px var(--blue-soft);
-}
-.step-num {
-  font-size: 10px;
-  font-weight: 700;
-  color: var(--blue);
-}
-.flow-step strong {
-  font-size: 13px;
-  color: var(--ink);
-}
-.flow-step small {
-  font-size: 11px;
-  color: var(--muted);
-}
-.flow-arrow {
-  color: var(--muted);
-  font-size: 16px;
+  gap: 2px;
 }
 
-/* Mode Control Banner */
-.mode-control-banner {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 16px 20px;
-  margin-bottom: 24px;
-}
+.feishu-res-copy strong { font-size: 12.5px; }
+.feishu-res-copy span { font-size: 12px; opacity: 0.9; }
 
-.mode-badge-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
-}
+@media (max-width: 820px) {
+  .inspector-grid-2,
+  .guard-cards {
+    grid-template-columns: 1fr;
+  }
 
-.banner-tag {
-  font-size: 9px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  background: var(--surface-hover);
-  color: var(--muted);
-  padding: 2px 6px;
-  border-radius: 4px;
-}
+  .webhook-row,
+  .quarantine-add-row {
+    flex-direction: column;
+  }
 
-.mode-banner-info h3 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.mode-banner-info p {
-  margin: 0;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.mode-btn-group {
-  display: flex;
-  background: var(--canvas);
-  padding: 4px;
-  border-radius: 10px;
-  gap: 4px;
-  border: 1px solid var(--line);
-}
-
-.mode-choice-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
-  border: none;
-  background: transparent;
-  border-radius: 8px;
-  cursor: pointer;
-  text-align: left;
-  transition: all 0.15s;
-}
-
-.mode-choice-btn:hover {
-  background: var(--surface-hover);
-}
-
-.mode-choice-btn.active {
-  background: var(--surface);
-  box-shadow: var(--shadow-sm);
-}
-
-.mode-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.mode-dot.live { background: var(--green); }
-.mode-dot.dryrun { background: var(--amber); }
-.mode-dot.paused { background: var(--red); }
-
-.mode-btn-text strong {
-  display: block;
-  font-size: 12px;
-  color: var(--ink);
-}
-
-.mode-btn-text small {
-  display: block;
-  font-size: 10px;
-  color: var(--muted);
-}
-
-/* Blacklist & Quarantine */
-.blacklist-badge {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--red);
-  background: var(--red-soft);
-  padding: 3px 8px;
-  border-radius: 6px;
-}
-
-.blacklist-box {
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 12px;
-}
-
-.blacklist-chips {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-
-.blacklist-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  background: var(--surface);
-  border: 1px solid rgba(255, 59, 48, 0.25);
-  color: var(--red);
-  padding: 4px 10px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.chip-shield {
-  font-size: 12px;
-}
-
-.add-blacklist-inline {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.blacklist-input {
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
-  padding: 5px 8px;
-  font-size: 12px;
-  width: 150px;
-  outline: none;
-  background: var(--surface);
-  color: var(--ink);
-}
-
-.blacklist-input:focus {
-  border-color: var(--blue);
-}
-
-.btn-add-chip {
-  background: var(--blue);
-  color: #fff;
-  border: none;
-  font-size: 12px;
-  font-weight: 500;
-  padding: 5px 10px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.btn-add-chip:hover {
-  opacity: 0.9;
-}
-
-/* Feishu Webhook */
-.feishu-input-group {
-  display: flex;
-  gap: 8px;
-}
-
-.btn-feishu-test {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-  background: var(--surface-soft);
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  padding: 8px 14px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--ink);
-  cursor: pointer;
-  transition: all 0.15s;
-}
-
-.btn-feishu-test:hover:not(:disabled) {
-  background: var(--surface-hover);
-}
-
-.btn-feishu-test:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
-
-.feishu-result-card {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 10px;
-  padding: 10px 14px;
-  border-radius: 8px;
-  font-size: 12px;
-}
-
-.feishu-result-card.success {
-  background: var(--green-soft);
-  border: 1px solid rgba(52, 199, 89, 0.3);
-  color: var(--green);
-}
-
-.feishu-result-card.failed {
-  background: var(--red-soft);
-  border: 1px solid rgba(255, 59, 48, 0.3);
-  color: var(--red);
-}
-
-.result-text strong {
-  display: block;
-}
-
-.result-text span {
-  font-size: 11px;
+  .quarantine-add-row .field-input {
+    max-width: none;
+  }
 }
 </style>

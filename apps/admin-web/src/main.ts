@@ -5,7 +5,16 @@ import { createAppRouter } from './router'
 import './styles.css'
 
 async function bootstrap() {
-  const preview = import.meta.env.DEV && new URLSearchParams(window.location.search).has('preview')
+  let preview = false
+  if (import.meta.env.DEV) {
+    const params = new URLSearchParams(window.location.search)
+    if (params.has('preview')) {
+      preview = true
+      try { sessionStorage.setItem('zd_dev_preview', '1') } catch {}
+    } else {
+      try { preview = sessionStorage.getItem('zd_dev_preview') === '1' } catch {}
+    }
+  }
   const app = createApp(App, { skipAuthentication: preview })
   if (preview) {
     const { previewAdminApi } = await import('./preview-api')

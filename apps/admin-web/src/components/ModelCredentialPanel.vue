@@ -52,52 +52,71 @@ async function replaceCredential(item: ModelCredentialStatus) {
   }
 }
 
-onMounted(() => { void loadCredentials() })
+onMounted(() => {
+  void loadCredentials()
+})
 </script>
 
 <template>
-  <section class="panel credential-panel" data-testid="model-credential-panel">
-    <div class="panel-heading panel-heading--with-description">
+  <section class="credential-section" data-testid="model-credential-panel">
+    <div class="credential-head">
       <div>
-        <p class="eyebrow">MODEL CREDENTIALS</p>
         <h2>模型凭据</h2>
         <p>候选密钥会先调用当前模型验证；失败不会覆盖现有值，明文也不会再次显示。</p>
       </div>
-      <button type="button" class="button button--secondary" :disabled="loading || busyRef !== null" @click="loadCredentials">
-        <AppIcon name="refresh" :size="15" />刷新状态
+      <button
+        type="button"
+        class="btn btn--secondary btn--sm"
+        :disabled="loading || busyRef !== null"
+        @click="loadCredentials"
+      >
+        <AppIcon name="refresh" :size="14" :class="{ spinning: loading }" />
+        <span>刷新状态</span>
       </button>
     </div>
 
-    <div v-if="errorMessage" class="credential-message credential-message--danger" role="alert">{{ errorMessage }}</div>
-    <div v-if="successMessage" class="credential-message credential-message--success" role="status">{{ successMessage }}</div>
+    <div v-if="errorMessage" class="alert-strip alert-strip--danger credential-alert" role="alert">
+      <AppIcon name="alert" :size="15" class="alert-strip__icon" />
+      <span>{{ errorMessage }}</span>
+    </div>
+    <div v-if="successMessage" class="alert-strip alert-strip--success credential-alert" role="status">
+      <AppIcon name="check-circle" :size="15" class="alert-strip__icon" />
+      <span>{{ successMessage }}</span>
+    </div>
+
     <div v-if="loading" class="credential-empty">正在读取脱敏凭据状态…</div>
     <div v-else-if="credentials.length === 0" class="credential-empty">当前模型配置没有 Credential ref。</div>
     <div v-else class="credential-list">
-      <article v-for="item in credentials" :key="item.credentialRef" class="credential-row" :data-testid="`credential-${item.credentialRef}`">
+      <article
+        v-for="item in credentials"
+        :key="item.credentialRef"
+        class="credential-row"
+        :data-testid="`credential-${item.credentialRef}`"
+      >
         <div class="credential-identity">
           <div class="credential-title">
-            <code>{{ item.credentialRef }}</code>
+            <code class="mono">{{ item.credentialRef }}</code>
             <StatusBadge :label="item.configured ? '已配置' : '未配置'" :tone="item.configured ? 'success' : 'warning'" />
           </div>
-          <span>{{ item.maskedValue ?? '尚无可用凭据' }}</span>
-          <small>{{ item.bindings.map((binding) => `${binding.provider} · ${binding.model}`).join(' / ') }}</small>
+          <span class="credential-mask mono">{{ item.maskedValue ?? '尚无可用凭据' }}</span>
+          <small class="credential-bindings">{{ item.bindings.map((b) => `${b.provider} / ${b.model}`).join(' · ') }}</small>
         </div>
         <div class="credential-replace">
-          <label :for="`credential-secret-${item.credentialRef}`">新密钥</label>
+          <label class="field-label" :for="`credential-secret-${item.credentialRef}`">新密钥</label>
           <div class="credential-input-row">
             <input
               :id="`credential-secret-${item.credentialRef}`"
               v-model="secrets[item.credentialRef]"
-              class="field-control"
+              class="field-input mono"
               type="password"
               autocomplete="new-password"
               placeholder="输入完整新密钥"
               :disabled="busyRef !== null"
               :data-testid="`credential-input-${item.credentialRef}`"
-            >
+            />
             <button
               type="button"
-              class="button button--primary"
+              class="btn btn--primary"
               :disabled="busyRef !== null || !(secrets[item.credentialRef]?.length >= 8)"
               :data-testid="`credential-replace-${item.credentialRef}`"
               @click="replaceCredential(item)"
@@ -112,24 +131,115 @@ onMounted(() => { void loadCredentials() })
 </template>
 
 <style scoped>
-.credential-panel { margin-top: 18px; }
-.credential-list { display: grid; gap: 10px; }
-.credential-row { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(320px, 1.2fr); gap: 20px; align-items: end; padding: 15px; border: 1px solid #e2e2df; border-radius: 10px; background: #fafaf8; }
-.credential-identity { display: grid; gap: 5px; min-width: 0; }
-.credential-title { display: flex; align-items: center; gap: 8px; }
-.credential-title code { overflow: hidden; color: #4d4d50; font: 500 10px ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; }
-.credential-identity > span { color: #69696d; font: 500 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
-.credential-identity small { overflow: hidden; color: #96969a; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
-.credential-replace { display: grid; gap: 6px; }
-.credential-replace > label { color: #77777b; font-size: 9px; font-weight: 600; }
-.credential-input-row { display: grid; grid-template-columns: minmax(160px, 1fr) auto; gap: 8px; }
-.credential-input-row .button { white-space: nowrap; }
-.credential-message, .credential-empty { margin-bottom: 10px; padding: 10px 12px; border-radius: 8px; font-size: 10px; }
-.credential-message--danger { color: #a94d59; background: #fff4f5; }
-.credential-message--success { color: #3d8062; background: #f0faf5; }
-.credential-empty { color: #8c99aa; background: #f7f9fc; }
+.credential-section {
+  padding-top: 20px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.credential-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.credential-head h2 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.credential-head p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+.credential-alert {
+  margin-bottom: 12px;
+}
+
+.credential-empty {
+  padding: 14px 16px;
+  border: 1px dashed var(--border-default);
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.credential-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.credential-row {
+  display: grid;
+  grid-template-columns: minmax(220px, 0.85fr) minmax(300px, 1.15fr);
+  gap: 20px;
+  align-items: end;
+  padding: 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+}
+
+.credential-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.credential-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.credential-title code {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.credential-mask {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.credential-bindings {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.credential-replace {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.credential-input-row {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) auto;
+  gap: 8px;
+}
+
 @media (max-width: 760px) {
-  .credential-row { grid-template-columns: 1fr; align-items: stretch; }
-  .credential-input-row { grid-template-columns: 1fr; }
+  .credential-row {
+    grid-template-columns: 1fr;
+    align-items: stretch;
+  }
+
+  .credential-input-row {
+    grid-template-columns: 1fr;
+  }
 }
 </style>
