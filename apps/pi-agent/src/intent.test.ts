@@ -100,6 +100,9 @@ describe('detectHumanHandoffIntent', () => {
       ['asking whether Japanese is possible', '日本語で話せますか'],
       ['asking for an answer in Japanese', 'Can I speak to someone in Japanese?'],
       ['asking for a Japanese speaker', 'Can I talk to someone who speaks Japanese?'],
+      ['routing output to a Human Input node', 'How do I forward the output to a Human Input node?'],
+      ['handing a result to an approval step', 'How do I hand the result to a human approval step?'],
+      ['human-like model output', 'We want human-like responses from the chatbot.'],
     ])('%s', (_name, text) => {
       expect(detectHumanHandoffIntent(text)).toBe(false);
     });
@@ -126,6 +129,12 @@ describe('detectHumanHandoffIntent', () => {
       ['a Japanese-speaking staff member', '日本語のできる担当者に代わってください'],
       ['request at the end of a long report (#5675)', 'human。请技术支持核查一个新的模型响应异常：应用 fb11da57，会话 952d0be5。请核查各LLM节点实际请求。请人工协助定位。'],
       ['connect to a human agent in Chinese', '请帮我接入人工'],
+      ['a human, with urgency', 'I need a human urgently.'],
+      ['a human support engineer', 'I need a human support engineer.'],
+      ['a real person, with a reason', 'I want a real person because this is not helping.'],
+      ['let me speak to an agent', 'Please let me speak to an agent.'],
+      ['let us speak with a representative', 'Could you let us speak with a representative?'],
+      ['forward the ticket to a human', 'Can you forward my ticket to a human?'],
       ['asking whether a human is available', '有没有人工？'],
       ['asking for a real person to be available', '有没有真人客服'],
       ['summoning human support', '人工客服在哪'],

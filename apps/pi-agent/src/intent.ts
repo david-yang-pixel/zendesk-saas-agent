@@ -40,6 +40,9 @@ const NEGATIVE_TECHNICAL_PATTERNS = [
   /有人(?:判定|チェック|レビュー)/i,
 ];
 
+// "human input", "human approval", "human-like" ... name workflow features, not a person to talk to.
+const NOT_A_WORKFLOW_FEATURE = String.raw`(?![-\u2010]|\s+(?:input|approval|approver|review|reviewer|feedback|eval(?:uation)?|annotation|label(?:l)?ing|node|step|check|verification|validation|intervention|oversight|in\s+the\s+loop|readable|voice|avatar|touch)\b)`;
+
 // Positive handoff intent patterns
 const POSITIVE_INTENT_PATTERNS: RegExp[] = [
   // 1. Standalone English handoff keywords / short commands (with optional punctuation & please)
@@ -56,10 +59,10 @@ const POSITIVE_INTENT_PATTERNS: RegExp[] = [
   /\b(?:transfer|connect|switch|pass)\s+(?:me|us)\s+(?:to|with)\s+(?:(?:a|an|the|your)\s+)?(?:agent|person|representative|operator|someone(?:\s+else)?)\b/i,
   /\b(?:talk|speak|chat)\s+(?:to|with)\s+(?:(?:a|an)\s+)?(?:human|real\s+person|live\s+(?:agent|person|support))\b/i,
   // A request for "someone in Japanese" asks for the language, which the AI can provide.
-  /\b(?:i|we)(?:'d|'m)?(?:\s+[\w']+){0,3}?\s+(?:talk|speak|chat)\s+(?:to|with)\s+(?:(?:a|an|the|your)\s+)?(?:agent|person|representative|operator|someone(?:\s+else)?(?!\s+(?:in|who\s+speaks?)\b))\b/i,
+  /\b(?:(?:i|we)(?:'d|'m)?(?:\s+[\w']+){0,3}?|let\s+(?:me|us))\s+(?:talk|speak|chat)\s+(?:to|with)\s+(?:(?:a|an|the|your)\s+)?(?:agent|person|representative|operator|someone(?:\s+else)?(?!\s+(?:in|who\s+speaks?)\b))\b/i,
   // "We need human approval" and "I want human input" describe workflow nodes.
-  /\b(?:need|want|get|request)\s+(?:(?:a|an)\s+)?(?:human(?:\s+(?:support|agent|help|assistance|being))?|real\s+person|live\s+agent|representative)(?=\s*(?:$|[.!?,;:，。？！]|(?:please|now|asap|to|who|that|for|here|immediately)\b))/i,
-  /\b(?:escalate|forward|hand)\b[^.?!\n]{0,40}?\bto\s+(?:(?:a|an|the|your)\s+)?(?:human|real\s+person|live\s+(?:agent|person|support)|(?:human\s+)?support\s+(?:engineer|team|staff))\b/i,
+  new RegExp(String.raw`\b(?:need|want|get|request)\s+(?:(?:a|an)\s+)?(?:human|real\s+person|live\s+agent|representative)\b${NOT_A_WORKFLOW_FEATURE}`, 'i'),
+  new RegExp(String.raw`\b(?:escalate|forward|hand)\b[^.?!\n]{0,40}?\bto\s+(?:(?:a|an|the|your)\s+)?(?:human|real\s+person|live\s+(?:agent|person|support)|support\s+(?:engineer|team|staff))\b${NOT_A_WORKFLOW_FEATURE}`, 'i'),
   /^(?:please\s+)?(?:human|live)\s+(?:agent|support|representative|operator|help)(?:\s+(?:please|needed|now))*[\s?!.,~]*$/i,
   /^(?:a\s+)?real\s+person(?:\s+(?:please|now))*[\s?!.,~]*$/i,
 
