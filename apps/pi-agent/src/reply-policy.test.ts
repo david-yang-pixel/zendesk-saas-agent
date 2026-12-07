@@ -140,3 +140,19 @@ describe('writtenLanguage', () => {
     expect(writtenLanguage('Check the billing tab for details. José can help.')).toBe('en');
   });
 });
+
+// These no longer hand off, so the first reply must say plainly that an AI is answering.
+it.each([
+  ['Are you a human?', 'en'], ['Is this a bot?', 'en'], ['Am I talking to a real person?', 'en'], ['support', 'en'], ['agent', 'en'],
+  ['是人工吗', 'zh'], ['你是真人吗？', 'zh'], ['你们是人工服务吗', 'zh'], ['有人在吗', 'zh'], ['客服', 'zh'],
+  ['人間ですか？', 'ja'], ['サポート', 'ja'],
+])('answers the standalone question about who is replying %s as the AI assistant', (message, language) => {
+  const reply = conversationalReply(message);
+  expect(reply).toContain('AI');
+  expect(writtenLanguage(reply!)).toBe(language);
+});
+
+it.each(['Are you a human? My workflow fails.', '是人工吗？我的应用报错了', 'support for webhooks'])(
+  'keeps the identity question with a real request %s in the investigation path', message => {
+    expect(conversationalReply(message)).toBeUndefined();
+  });

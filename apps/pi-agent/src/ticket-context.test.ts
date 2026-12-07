@@ -1,4 +1,4 @@
-import { beforeEach, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { customerEventCursors, getTicketDetails } from './ticket-context.js';
 import { loadConversation } from './conversation.js';
 import { callOpenConnectorCustomMcpTool } from './openconnector.js';
@@ -275,4 +275,39 @@ it('adds no key-facts block when the whole conversation fits', async () => {
     { id: '1', author: { type: 'end-user', id: 'c' }, content: { text: 'Correction: the error code is PDF_RENDER_428.' } },
   ]);
   expect((await getTicketDetails(3726, config)).conversationContext).not.toContain('Key facts');
+});
+
+describe('own reply whose delivery marker did not survive the composer', () => {
+  const customer = { type: 'end-user', id: 'the-customer' };
+  const relay = { type: 'agent', id: 'relay-operator' };
+  // What the worker stored as public_deliveries.reply_body.
+  const replyBody = 'Thanks for the details.\nPlease retry the PDF upload with a smaller file.\n\n---\n' +
+    'This reply was sent by Dify AI Agent. If this does not resolve your issue, reply "human".';
+  // What Zendesk shows: the relay split lines into paragraphs and swapped in its own footer.
+  const shownByZendesk = 'Thanks for the details.\n\nPlease retry the PDF upload with a smaller file.\n\n' +
+    'This reply was sent by Dify AI Agent. If this does not resolve your issue, reply “human”. ' +
+    'A human support engineer will respond as soon as possible during support hours (New York time).';
+  const coverage = () => ({ pendingCursors: new Set(['messaging:j']), coveredCursors: new Set(['messaging:a']) });
+
+  it('keeps a message sent during delivery pending instead of crediting it to staff', async () => {
+    vi.mocked(loadConversation).mockResolvedValue([
+      { id: 'h-a', reference: 'zen:sunco:conversation_message:a', author: customer, content: { text: 'My PDF upload fails.' } },
+      { id: 'h-j', reference: 'zen:sunco:conversation_message:j', author: customer, content: { text: 'Can you answer in Japanese?' } },
+      { id: 'h-r', reference: 'zen:sunco:conversation_message:r', author: relay, content: { text: shownByZendesk } },
+    ]);
+    const result = await getTicketDetails(5908, config, undefined, coverage(), { ownReplyBodies: [replyBody] });
+    expect(result.staffAnsweredCursors).toEqual([]);
+    expect(result.message).toBe('Can you answer in Japanese?');
+    expect(result.isAlreadyAnswered).toBe(false);
+  });
+
+  it('still credits staff when a person repeats only part of the automated reply', async () => {
+    vi.mocked(loadConversation).mockResolvedValue([
+      { id: 'h-a', reference: 'zen:sunco:conversation_message:a', author: customer, content: { text: 'My PDF upload fails.' } },
+      { id: 'h-j', reference: 'zen:sunco:conversation_message:j', author: customer, content: { text: 'Can you answer in Japanese?' } },
+      { id: 'h-s', reference: 'zen:sunco:conversation_message:s', author: relay, content: { text: 'Please retry the PDF upload with a smaller file.' } },
+    ]);
+    const result = await getTicketDetails(5908, config, undefined, coverage(), { ownReplyBodies: [replyBody] });
+    expect(result.staffAnsweredCursors).toEqual(['messaging:j']);
+  });
 });

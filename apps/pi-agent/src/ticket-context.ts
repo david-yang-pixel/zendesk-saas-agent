@@ -20,6 +20,15 @@ const CUSTOMER_TYPES = /^(?:end[-_]?user|customer|requester|user)$/;
 const STAFF_TYPES = /^(?:agent|admin|staff)$/;
 const AI_AGENT_TYPES = /^ai[-_]?agent$/;
 const QUOTED_REPLY_FOOTER = /(?:^|\n\s*---\s*\n)(?:This reply was sent by Dify AI Agent|此回复由 Dify AI Agent 发送|この返信は Dify AI Agent が送信しました|Dify AI Agent envió esta respuesta)[\s\S]*$/i;
+const AI_FOOTER_ANYWHERE = /(?:This reply was sent by Dify AI Agent|此回复由 Dify AI Agent 发送|この返信は Dify AI Agent が送信しました|Dify AI Agent envió esta respuesta)[\s\S]*$/i;
+
+/**
+ * Reply text without the footer, separators, whitespace or delivery marker. Browser Relay
+ * reflows paragraphs and substitutes its own footer, so only this core is comparable.
+ */
+function replyFingerprint(text: string): string {
+  return text.replace(AI_FOOTER_ANYWHERE, '').replace(/[\s\u200b-\u200d\u2060\u2063\ufeff]+|-{3,}/g, '');
+}
 
 /** Zendesk's conversation event ID and the SunCo message ID are different namespaces. */
 export function customerEventCursors(ev: { id?: unknown; reference?: unknown }): string[] {
@@ -158,7 +167,10 @@ export interface TicketContextOptions {
   handoffResume?: HandoffResume | null;
   /** Provider cursors for confirmed automated public deliveries on this ticket. */
   automatedReplyCursors?: ReadonlySet<string>;
-  confirmedDeliveryIds?: ReadonlySet<string>;
+  /** Public delivery IDs of this ticket, sent or still in flight; their body marker proves our relay posted them. */
+  ownDeliveryIds?: ReadonlySet<string>;
+  /** Reply bodies of this ticket's public deliveries, matched when Zendesk shows no marker. */
+  ownReplyBodies?: readonly string[];
   /** Stable provider author IDs for accounts used exclusively by automation. */
   automationAuthorIds?: ReadonlySet<string>;
 }
@@ -280,6 +292,8 @@ export async function getTicketDetails(
     let hasRequestedHuman = false;
     let humanRequestOccurredAt: string | undefined;
 
+    // Fallback for a composer that drops the zero-width delivery marker.
+    const ownReplyFingerprints = new Set((options.ownReplyBodies ?? []).map(replyFingerprint).filter(Boolean));
     for (const [index, ev] of allEvents.entries()) {
       if (!ev || isInternalEvent(ev)) continue;
       const authorType = (identifier(ev.author?.type) || identifier(ev.author?.role)).toLowerCase();
@@ -293,8 +307,9 @@ export async function getTicketDetails(
         const authorId = identifier(ev.author?.id ?? ev.author?.user_id ?? ev.author?.['zen:support:user_id'] ?? ev.author_id);
         const isAutomated = AI_AGENT_TYPES.test(authorType) ||
           options.automationAuthorIds?.has(authorId) ||
-          publicDeliveryIdsInBody(historyText).some(id => options.confirmedDeliveryIds?.has(id)) ||
-          customerEventCursors(ev).some(cursor => options.automatedReplyCursors?.has(cursor));
+          publicDeliveryIdsInBody(historyText).some(id => options.ownDeliveryIds?.has(id)) ||
+          customerEventCursors(ev).some(cursor => options.automatedReplyCursors?.has(cursor)) ||
+          ownReplyFingerprints.has(replyFingerprint(historyText));
         // An unidentifiable legacy support reply is visible as a reply, but cannot
         // settle an exact pending message permanently or hide it from this run.
         latestReplyAllowsPending = Boolean(isAutomated) || !authorId;

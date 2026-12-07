@@ -40,34 +40,47 @@ const NEGATIVE_TECHNICAL_PATTERNS = [
   /有人(?:判定|チェック|レビュー)/i,
 ];
 
+// "human input", "human approval", "human-like" ... name workflow features, not a person to talk to.
+const NOT_A_WORKFLOW_FEATURE = String.raw`(?![-\u2010]|\s+(?:input|approval|approver|review|reviewer|feedback|eval(?:uation)?|annotation|label(?:l)?ing|node|step|check|verification|validation|intervention|oversight|in\s+the\s+loop|readable|voice|avatar|touch)\b)`;
+
 // Positive handoff intent patterns
 const POSITIVE_INTENT_PATTERNS: RegExp[] = [
   // 1. Standalone English handoff keywords / short commands (with optional punctuation & please)
-  /^(?:(?:please|can\s+i\s+get|i\s+need|i\s+want)\s+)?(?:human|support|agent|live\s*agent|live\s*support|representative|operator|real\s*person)(?:\s+(?:please|now|help|assist))*[\s\?!.,~]*$/i,
+  // A lone "support" or "agent" is too vague; the AI asks what the customer needs.
+  /^(?:(?:please|can\s+i\s+get|i\s+need|i\s+want)\s+)?(?:human|live\s*agent|live\s*support|representative|operator|real\s*person)(?:\s+(?:please|now|help|assist))*[\s\?!.,~]*$/i,
 
-  // 2. English questions asking if current responder is human or bot
-  /\b(?:are\s+you|is\s+this|am\s+i\s+talking\s+to)\s+(?:a\s+)?(?:human|bot|robot|ai|machine|real\s+person)\b/i,
+  // 2. Asking whether the responder is a person or a bot is a question the AI answers
+  // itself ("Are you a human?", 是人工吗); it is not a request to transfer.
 
   // 3. English phrase handoff intents
-  /\b(?:transfer|connect|switch|pass)\s+(?:me\s+)?(?:to\s+)?(?:(?:a|an)\s+)?(?:human|agent|person|representative|operator|live\s+support|someone\s+else)\b/i,
-  /\b(?:talk|speak|chat)\s+(?:to|with)\s+(?:(?:a|an)\s+)?(?:human|agent|person|representative|operator|real\s+person|someone\s+else)\b/i,
-  /\b(?:need|want|get|request)\s+(?:(?:a|an)\s+)?(?:human|real\s+person|live\s+agent|human\s+support|human\s+agent|representative)\b/i,
-  /\b(?:human|live)\s+(?:agent|support|representative|operator|help)\s*(?:please|needed|now)?\b/i,
-  /\breal\s+person\s*(?:please|now)?\b/i,
-  /\bcan\s+i\s+(?:talk|speak)\s+to\s+(?:someone|a\s+human)\b/i,
+  // "agent", "person" and "someone" also name Dify agents, end users and new owners,
+  // so they count only when the customer asks for themselves ("transfer me", "I want to talk").
+  /\b(?:transfer|connect|switch|pass)\s+(?:(?:me|us)\s+)?(?:to|with)\s+(?:(?:a|an)\s+)?(?:human|real\s+person|live\s+(?:agent|support|person))\b/i,
+  /\b(?:transfer|connect|switch|pass)\s+(?:me|us)\s+(?:to|with)\s+(?:(?:a|an|the|your)\s+)?(?:agent|person|representative|operator|someone(?:\s+else)?)\b/i,
+  /\b(?:talk|speak|chat)\s+(?:to|with)\s+(?:(?:a|an)\s+)?(?:human|real\s+person|live\s+(?:agent|person|support))\b/i,
+  // A request for "someone in Japanese" asks for the language, which the AI can provide.
+  /\b(?:(?:i|we)(?:'d|'m)?(?:\s+[\w']+){0,3}?|let\s+(?:me|us))\s+(?:talk|speak|chat)\s+(?:to|with)\s+(?:(?:a|an|the|your)\s+)?(?:agent|person|representative|operator|someone(?:\s+else)?(?!\s+(?:in|who\s+speaks?)\b))\b/i,
+  // "We need human approval" and "I want human input" describe workflow nodes.
+  new RegExp(String.raw`\b(?:need|want|get|request)\s+(?:(?:a|an)\s+)?(?:human|real\s+person|live\s+agent|representative)\b${NOT_A_WORKFLOW_FEATURE}`, 'i'),
+  new RegExp(String.raw`\b(?:escalate|forward|hand)\b[^.?!\n]{0,40}?\bto\s+(?:(?:a|an|the|your)\s+)?(?:human|real\s+person|live\s+(?:agent|person|support)|support\s+(?:engineer|team|staff))\b${NOT_A_WORKFLOW_FEATURE}`, 'i'),
+  /^(?:please\s+)?(?:human|live)\s+(?:agent|support|representative|operator|help)(?:\s+(?:please|needed|now))*[\s?!.,~]*$/i,
+  /^(?:a\s+)?real\s+person(?:\s+(?:please|now))*[\s?!.,~]*$/i,
 
   // 4. Chinese handoff intents
-  /(?:转|找|呼叫|切换到|接入|连线|需要|叫|请帮我转|我要)(?:一个)?(?:人工客服|真人客服|在线客服|人工服务|真人服务|人工|客服)/i,
-  /(?:人工客服|真人客服|人工服务|真人服务|客服)(?:在哪|在吗|出来|请问|帮我|解决一下)/i,
+  // 人工智能 is "artificial intelligence"; 客服系统 etc. are products the customer integrates.
+  /(?:转|找|呼叫|切换到|接入|连线|需要|叫|请帮我转|我要)(?:一个)?(?:人工客服|真人客服|在线客服|人工服务|真人服务|人工(?!智能)|客服(?!系统|机器人|平台|接口|插件|应用|功能|模块|工具))/i,
+  /(?:人工客服|真人客服|人工服务|真人服务)(?:在哪|在吗|出来|请问|帮我|解决一下)/i,
   /(?:需要|请|让)(?:人工|真人)(?:介入|接管|处理|回答|协助)/i,
-  /(?:是|是不是|有没有|你们是)(?:人工|真人)(?:吗|客服|？|\?)?/i,
-  /(?:有人在吗|有人吗|在线客服|转人工|找客服)/i,
-  /^(?:请?转?人工|人工客服|找人工|呼叫人工|人工帮助|人工服务|真人|客服|找客服|转客服)[\s\?!.,~，。？！]*$/i,
+  // 有没有人工 asks for a person; 是人工吗 only asks who is answering, and 有人在吗 is a greeting.
+  /有没有(?:人工(?!智能)|真人)(?:吗|呢|客服|服务|？|\?|$)/i,
+  /(?:转人工|找客服)/i,
+  /^(?:请?转?人工|人工客服|找人工|呼叫人工|人工帮助|人工服务|真人|找客服|转客服)[\s\?!.,~，。？！]*$/i,
 
   // 5. Japanese handoff intents
-  /(?:オペレーター|担当者|人間|スタッフ|サポート窓口)(?:に|と|を)?(?:代わって|繋いで|話したい|話せます|話せる|連絡したい|相談したい|交代|呼んで)/i,
+  // 社内の担当者 / 経理の担当者 is the customer's own colleague, not Dify staff.
+  /(?:オペレーター|(?<!(?:社内|経理|弊社|自社|当社|うち|こちら|営業|法務)の)担当者|人間|スタッフ|サポート窓口)(?:に|と|を)?(?:代わって|繋いで|話したい|話せます|話せる|連絡したい|相談したい|交代|呼んで)/i,
   /(?:人間|真人|有人)(?:のサポート|のオペレーター|の対応)/i,
-  /^(?:オペレーター|担当者|有人サポート|サポート|人間)[\s\?!.,~，。？！]*$/i,
+  /^(?:オペレーター|担当者|有人サポート|人間)[\s\?!.,~，。？！]*$/i,
 
   // 6. Spanish / Portuguese basics
   /\b(?:hablar|falar)\s+con\s+(?:(?:un|uma)\s+)?(?:humano|agente|persona|atendente)\b/i,
@@ -97,9 +110,9 @@ export function detectHumanHandoffIntent(text: string): boolean {
 
   // 2. Direct standalone handoff requests bypass negative technical checks
   const isDirectHandoffKeyword =
-    /^(?:(?:please|can\s+i\s+get|i\s+need|i\s+want)\s+)?(?:human|support|agent|live\s*agent|live\s*support|representative|operator|real\s*person)(?:\s+(?:please|now|help|assist))*[\s\?!.,~]*$/i.test(trimmed)
-    || /^(?:请?转?人工|人工客服|找人工|呼叫人工|人工帮助|人工服务|真人|客服|找客服|转客服)[\s\?!.,~，。？！]*$/i.test(trimmed)
-    || /^(?:オペレーター|担当者|有人サポート|サポート|人間)[\s\?!.,~，。？！]*$/i.test(trimmed);
+    /^(?:(?:please|can\s+i\s+get|i\s+need|i\s+want)\s+)?(?:human|live\s*agent|live\s*support|representative|operator|real\s*person)(?:\s+(?:please|now|help|assist))*[\s\?!.,~]*$/i.test(trimmed)
+    || /^(?:请?转?人工|人工客服|找人工|呼叫人工|人工帮助|人工服务|真人|找客服|转客服)[\s\?!.,~，。？！]*$/i.test(trimmed)
+    || /^(?:オペレーター|担当者|有人サポート|人間)[\s\?!.,~，。？！]*$/i.test(trimmed);
 
   if (isDirectHandoffKeyword) {
     return true;
