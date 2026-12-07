@@ -23,16 +23,9 @@ describe('detectHumanHandoffIntent', () => {
     });
 
     it('detects standalone keywords and short commands', () => {
-      expect(detectHumanHandoffIntent('support')).toBe(true);
-      expect(detectHumanHandoffIntent('Support')).toBe(true);
-      expect(detectHumanHandoffIntent('support!')).toBe(true);
       expect(detectHumanHandoffIntent('human')).toBe(true);
-      expect(detectHumanHandoffIntent('agent')).toBe(true);
       expect(detectHumanHandoffIntent('live agent')).toBe(true);
       expect(detectHumanHandoffIntent('human please')).toBe(true);
-      expect(detectHumanHandoffIntent('please support')).toBe(true);
-      expect(detectHumanHandoffIntent('Are you a human?')).toBe(true);
-      expect(detectHumanHandoffIntent('Is this a bot?')).toBe(true);
     });
 
     it('does NOT trigger on technical or product inquiries containing keywords', () => {
@@ -51,16 +44,12 @@ describe('detectHumanHandoffIntent', () => {
       expect(detectHumanHandoffIntent('转人工')).toBe(true);
       expect(detectHumanHandoffIntent('人工客服')).toBe(true);
       expect(detectHumanHandoffIntent('人工')).toBe(true);
-      expect(detectHumanHandoffIntent('客服')).toBe(true);
       expect(detectHumanHandoffIntent('请帮我转人工服务')).toBe(true);
       expect(detectHumanHandoffIntent('需要真人客服协助一下')).toBe(true);
       expect(detectHumanHandoffIntent('呼叫人工客服')).toBe(true);
       expect(detectHumanHandoffIntent('你们有人工客服在吗？')).toBe(true);
       expect(detectHumanHandoffIntent('我要找人工')).toBe(true);
       expect(detectHumanHandoffIntent('转人工客服解决一下')).toBe(true);
-      expect(detectHumanHandoffIntent('是不是人工？')).toBe(true);
-      expect(detectHumanHandoffIntent('是人工吗')).toBe(true);
-      expect(detectHumanHandoffIntent('有人在吗')).toBe(true);
     });
 
     it('does NOT trigger on technical inquiries with keywords', () => {
@@ -116,6 +105,19 @@ describe('detectHumanHandoffIntent', () => {
     });
   });
 
+  // The AI answers these itself (it says it is an AI, and the footer says how to reach a
+  // person); only an explicit request hands the ticket to staff.
+  describe('questions about who is answering, and lone vague words', () => {
+    it.each([
+      'Are you a human?', 'Is this a bot?', 'Are you a robot?', 'Am I talking to a real person?', 'Is this AI?',
+      '是人工吗', '是不是人工？', '你们是人工服务吗', '是不是真人呢', '你是人工', '你是真人吗',
+      'support', 'Support', 'support!', 'please support', 'I need support', 'agent',
+      '客服', 'サポート', '有人在吗', '还有人吗？', '客服在吗', '客服请问怎么取消订阅？', '客服帮我看看这个报错',
+    ])('%s', text => {
+      expect(detectHumanHandoffIntent(text)).toBe(false);
+    });
+  });
+
   describe('explicit requests that must still reach a person', () => {
     it.each([
       ['connect me to a human', 'Please connect me to a human'],
@@ -124,9 +126,9 @@ describe('detectHumanHandoffIntent', () => {
       ['a Japanese-speaking staff member', '日本語のできる担当者に代わってください'],
       ['request at the end of a long report (#5675)', 'human。请技术支持核查一个新的模型响应异常：应用 fb11da57，会话 952d0be5。请核查各LLM节点实际请求。请人工协助定位。'],
       ['connect to a human agent in Chinese', '请帮我接入人工'],
-      ['asking whether it is a human service', '你们是人工服务吗'],
-      ['asking whether it is a real person', '是不是真人呢'],
-      ['stating it should be a person', '你是人工'],
+      ['asking whether a human is available', '有没有人工？'],
+      ['asking for a real person to be available', '有没有真人客服'],
+      ['summoning human support', '人工客服在哪'],
       ['escalation to a support engineer (#5518)', 'My Chatflow relies heavily on multiple Human Input nodes, so replacing them is not a practical workaround.\n\nCould you please escalate this issue to a human support engineer and let me know as soon as the fix has been deployed to Dify Cloud?'],
     ])('%s', (_name, text) => {
       expect(detectHumanHandoffIntent(text)).toBe(true);

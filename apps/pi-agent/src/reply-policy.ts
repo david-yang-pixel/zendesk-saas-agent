@@ -134,6 +134,17 @@ export function conversationalReply(message: string): string | undefined {
   if (/^(?:ありがとうございます|ありがとうございました|ありがとう|助かりました)[。！!\s]*$/u.test(text)) return 'どういたしまして。';
   if (/^(?:好的[，,。\s]*)?(?:谢谢|多谢|感谢)[你您！!。\s]*$/u.test(text)) return '不客气！';
   if (SPANISH_THANKS.test(text)) return '¡De nada!';
+  // "Are you a human?" or a lone "support" does not hand off; say plainly that an AI is answering.
+  // The footer tells the customer how to reach a person.
+  if (/^(?:(?:are\s+you|is\s+this|am\s+i\s+(?:talking|chatting|speaking)\s+(?:to|with))\s+(?:(?:a|an)\s+)?(?:(?:real\s+)?(?:human|person)|bot|chatbot|robot|ai|machine)|(?:(?:please|i\s+need|can\s+i\s+get)\s+)?(?:support|agent)(?:\s+please)?)[?!.\s]*$/i.test(text)) {
+    return "I'm Dify's AI support assistant, and I can help right away. What do you need help with?";
+  }
+  if (/^(?:(?:请问)?(?:你|您|你们)?(?:是不是|是)(?:人工|真人|机器人|AI|人工智能)(?:客服|服务)?(?:吗|呢)?|(?:还)?有人(?:在)?吗|客服(?:在吗)?|在吗)[？?。！!\s]*$/iu.test(text)) {
+    return '我是 Dify 的 AI 客服助手，可以马上为您处理。请告诉我们您需要什么帮助。';
+  }
+  if (/^(?:(?:あなたは)?(?:人間|ボット|ロボット|AI|本物の人)(?:ですか|でしょうか)|サポート)[？?。！!\s]*$/iu.test(text)) {
+    return 'Dify の AI サポートアシスタントです。すぐに対応いたしますので、どのようなことでお困りかお知らせください。';
+  }
   if (/^(?:日本語で(?:話せますか|話せます|対応できますか|相談できますか)|can (?:you|we) (?:speak|chat|talk)(?: in)? Japanese)[？?。.!\s]*$/iu.test(text)) {
     return 'はい、日本語でお問い合わせいただけます。どのようなことでお困りでしょうか。';
   }
