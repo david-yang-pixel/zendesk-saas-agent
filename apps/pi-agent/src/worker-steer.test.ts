@@ -190,8 +190,10 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
       outbound.push(payload);
       await onSend?.(payload);
       // Zendesk now shows the automated reply, carrying its delivery marker.
-      zendesk.events.push({ id: `reply-${outbound.length}`, created_at: at(), public: true,
-        author: { type: 'agent', id: 'relay-operator' }, content: { text: payload.body } });
+      if (!zendesk.events.some(event => event.id === `reply-${outbound.length}`)) {
+        zendesk.events.push({ id: `reply-${outbound.length}`, created_at: at(), public: true,
+          author: { type: 'agent', id: 'relay-operator' }, content: { text: payload.body } });
+      }
       return Response.json({ ok: true, status: 'sent', ticket_id: TICKET });
     }));
   });
@@ -391,6 +393,37 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
     expect(outbound[1].body).not.toContain('FACT-A');
     expect(await answeredBy()).toEqual({ 'messaging:a': first, 'messaging:d': successor });
   }, 50_000);
+
+  it.each([
+    { composer: 'keeps the delivery marker', shown: (body: string) => body },
+    { composer: 'drops zero-width characters', shown: (body: string) => body.replace(/[\u200b\u200c\u2063]/g, '') },
+  ])('answers a message sent while its own reply is still being delivered when the composer $composer (#5908)', async ({ shown }) => {
+    zendesk.events.push(customer('a', 'Name: Test\nEmail: test@example.invalid\n\nMy workflow keeps failing. FACT-A'));
+    const first = (await admit('a'))!;
+    scriptedModel();
+    let successor: string | undefined;
+    onSend = async payload => {
+      if (outbound.length !== 1) return;
+      // The customer writes while Browser Relay is still posting; ingress queues a job for it.
+      zendesk.events.push(customer('j', 'Can you answer in Japanese? FACT-J'));
+      successor = await admit('j');
+      // Zendesk already shows the AI reply, but the relay has not acknowledged it yet,
+      // so the delivery is still pending when the in-flight monitor reads history.
+      zendesk.events.push({ id: 'reply-1', created_at: at(), public: true,
+        author: { type: 'agent', id: 'relay-operator' }, content: { text: shown(payload.body) } });
+      const reads = zendesk.conversationReads;
+      await waitFor(() => expect(zendesk.conversationReads).toBeGreaterThan(reads), 10_000);
+    };
+    await startWorker();
+    await waitFor(async () => expect((await job(first)).status).toBe('completed'), 30_000);
+    await waitFor(async () => expect(await job(successor!)).toMatchObject({ status: 'completed', dead_letter_reason: null }), 30_000);
+
+    expect(outbound).toHaveLength(2);
+    expect(outbound[1].body).toContain('FACT-J');
+    const { rows } = await db.query('SELECT answered_by_staff FROM events WHERE ticket_id = $1 AND message_id = $2', [TICKET, 'messaging:j']);
+    expect(rows[0].answered_by_staff).toBe(false);
+    expect(await answeredBy()).toEqual({ 'messaging:a': first, 'messaging:j': successor });
+  }, 70_000);
 
   describe('investigation checkpoints', () => {
     type Turn = Awaited<ReturnType<FakeModel>>;
