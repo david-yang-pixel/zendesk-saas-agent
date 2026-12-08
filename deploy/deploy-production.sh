@@ -82,7 +82,7 @@ if [[ -z "$postgres_id" ]]; then
   find_production_db
 fi
 "${compose[@]}" run --rm --no-deps migration
-production_db -v legacy_queue=false < "$DEPLOY_DIR/production-queue-layout.sql"
+production_db < "$DEPLOY_DIR/production-queue-layout.sql"
 "${compose[@]}" up -d --no-deps "${services[@]}"
 wait_ready ingress http://127.0.0.1:18101/readyz
 wait_ready admin http://127.0.0.1:18104/readyz

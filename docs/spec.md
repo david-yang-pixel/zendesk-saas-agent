@@ -230,12 +230,11 @@ operator's attestation and leaves the original AI send unconfirmed.
   recorded in `previous-release.env` against the applied schema. Before
   stopping services, it compares the pinned images' required schema heads
   with the live Alembic revision. A mismatch requires a compatible bundle.
-  Unresolved
-  public deliveries and an unverifiable journal block rollback. A rollback
-  to a legacy bundle also requires one queued job per ticket and no queued
-  operator mentions. After those checks pass, it adds a compatibility index
-  for the legacy worker's queue upsert. The next forward deployment restores
-  modern queue behavior before starting its ingress and worker.
+  Rollback requires `CASEWORK_RELEASE_QUEUE_LAYOUT=operator_mentions` in the
+  previous release file. A missing or unsupported layout stops rollback before
+  services stop. Unresolved public deliveries and an unverifiable journal
+  also block rollback. Forward deployment restores queued mention classification
+  and drops the compatibility index if an earlier rollback left it behind.
 - The drain defaults to 300 seconds. Set `CASEWORK_DEPLOY_DRAIN_TIMEOUT` on
   the host to a value from 1 to 600 seconds for a manual run. A drain timeout
   or failed rollback check resumes the previously running containers and

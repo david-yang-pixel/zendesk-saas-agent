@@ -1,13 +1,10 @@
 -- All current writers and workers are stopped. No mutations are needed to
 -- decide whether the previous release can consume this queue safely.
 BEGIN READ ONLY;
-SET LOCAL casework.deploy_legacy_queue TO :'legacy_queue';
 DO $guard$
 DECLARE
     schema_revision text;
-    bad_queue boolean;
     unresolved boolean;
-    legacy_queue boolean := current_setting('casework.deploy_legacy_queue')::boolean;
 BEGIN
     SELECT version_num INTO STRICT schema_revision FROM public.alembic_version;
     IF schema_revision NOT IN (
@@ -19,20 +16,12 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'Rollback blocked: unrecognized schema revision %', schema_revision;
     END IF;
-    IF legacy_queue AND EXISTS (
-        SELECT 1 FROM public.case_jobs WHERE status = 'queued' GROUP BY ticket_id HAVING count(*) > 1
-    ) THEN
-        RAISE EXCEPTION 'Rollback blocked: multiple queued jobs for one ticket';
-    END IF;
     IF EXISTS (
         SELECT 1 FROM pg_attribute WHERE attrelid = 'public.case_jobs'::regclass
           AND attname = 'is_operator_mention' AND NOT attisdropped
     ) THEN
-        SELECT EXISTS (SELECT 1 FROM public.case_jobs WHERE status = 'queued' AND is_operator_mention)
-        INTO bad_queue;
-        IF legacy_queue AND bad_queue THEN
-            RAISE EXCEPTION 'Rollback blocked: queued operator mentions need the newer worker';
-        END IF;
+        -- Fails on a drifted queue table (no status column, non-boolean flag).
+        PERFORM 1 FROM public.case_jobs WHERE status = 'queued' AND is_operator_mention LIMIT 1;
     ELSIF schema_revision IN ('0012_message_coverage', '0013_endpoint_cooldown', '0014_public_delivery', '0015_handoff_resume',
                               '0016_investigation_checkpoints') THEN
         RAISE EXCEPTION 'Rollback blocked: the expected queue schema is missing';

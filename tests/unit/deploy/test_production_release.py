@@ -63,7 +63,7 @@ if command == "docker":
                 sys.exit(1)
         elif "casework_deploy_legacy_queued_ticket" in sql:
             assert not (state / "running-pi-agent").exists()
-            record("set queue layout", args[-1])
+            record("set queue layout")
         else:
             raise AssertionError(sql)
     elif verb == "stop":
@@ -114,7 +114,7 @@ class ReleaseHarness:
         self.previous_release = self.state / "previous-release.env"
         self.runtime = self.state / "runtime.env"
 
-    def existing_release(self) -> None:
+    def existing_release(self, queue_layout: str | None = "operator_mentions") -> None:
         for service in (*SERVICES, "postgres", "log-sync"):
             (self.state / f"running-{service}").touch()
         self.current_release.write_text(f"CASEWORK_RELEASE_REVISION={CURRENT}\n")
@@ -124,6 +124,7 @@ class ReleaseHarness:
                 f"CASEWORK_{name}_IMAGE=ghcr.io/target@sha256:{'b' * 64}\n"
                 for name in ("INGRESS", "ADMIN", "PI_AGENT")
             )
+            + (f"CASEWORK_RELEASE_QUEUE_LAYOUT={queue_layout}\n" if queue_layout is not None else "")
         )
         self.runtime.write_text("original runtime\n")
 
@@ -182,7 +183,7 @@ def test_deploy_fences_old_worker_before_migrating(tmp_path: Path) -> None:
         "check active",
         "stop pi-agent",
         "run --rm --no-deps migration",
-        "set queue layout legacy_queue=false",
+        "set queue layout",
         "up -d --no-deps ingress admin log-sync",
         "configure_runtime.py",
         "up -d --no-deps pi-agent",
@@ -200,7 +201,7 @@ def test_initial_deploy_starts_postgres_then_runs_explicit_migration(tmp_path: P
     harness.assert_order(
         "up -d --wait --wait-timeout 120 postgres",
         "run --rm --no-deps migration",
-        "set queue layout legacy_queue=false",
+        "set queue layout",
         "up -d --no-deps ingress admin log-sync",
         "up -d --no-deps pi-agent",
     )
@@ -281,7 +282,6 @@ def test_successful_rollback_skips_migration_and_retains_fence_until_ready(tmp_p
     harness.assert_order(
         "stop pi-agent",
         "check rollback",
-        "set queue layout legacy_queue=true",
         "prepare_runtime.py",
         "up -d --no-deps ingress admin log-sync",
         "up -d --no-deps pi-agent",
@@ -297,11 +297,28 @@ def test_successful_rollback_skips_migration_and_retains_fence_until_ready(tmp_p
 def test_rollback_to_operator_mention_layout_uses_current_queue_index(tmp_path: Path) -> None:
     harness = ReleaseHarness(tmp_path)
     harness.existing_release()
-    with harness.previous_release.open("a") as file:
-        file.write("CASEWORK_RELEASE_QUEUE_LAYOUT=operator_mentions\n")
     result = harness.run("rollback")
     assert result.returncode == 0, result.stderr
-    harness.assert_order("check rollback", "set queue layout legacy_queue=false", "up -d --no-deps pi-agent")
+    harness.assert_order("check rollback", "up -d --no-deps pi-agent")
+    assert "set queue layout" not in harness.commands()
+
+
+def assert_rollback_refuses_layout(tmp_path: Path, layout: str | None) -> None:
+    harness = ReleaseHarness(tmp_path)
+    harness.existing_release(queue_layout=layout)
+    result = harness.run("rollback")
+    assert result.returncode != 0
+    assert "operator_mentions" in result.stderr
+    commands = harness.state / "commands"
+    assert not commands.exists() or "stop " not in commands.read_text()
+
+
+def test_rollback_refuses_a_previous_release_without_a_queue_layout(tmp_path: Path) -> None:
+    assert_rollback_refuses_layout(tmp_path, None)
+
+
+def test_rollback_refuses_the_legacy_queue_layout(tmp_path: Path) -> None:
+    assert_rollback_refuses_layout(tmp_path, "legacy")
 
 
 def test_rollback_runtime_updates_only_release_pins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

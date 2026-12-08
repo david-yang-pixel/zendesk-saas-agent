@@ -48,13 +48,11 @@ class Postgres:
     def fence(self, enable: bool) -> None:
         self.query((DEPLOY / "production-claim-fence.sql").read_text(), "-v", f"enable_fence={str(enable).lower()}")
 
-    def rollback_check(self, error: str = "", *, legacy: bool = True) -> None:
-        self.query(
-            (DEPLOY / "production-rollback-check.sql").read_text(), "-v", f"legacy_queue={str(legacy).lower()}", error=error,
-        )
+    def rollback_check(self, error: str = "") -> None:
+        self.query((DEPLOY / "production-rollback-check.sql").read_text(), error=error)
 
-    def queue_layout(self, legacy: bool) -> None:
-        self.query((DEPLOY / "production-queue-layout.sql").read_text(), "-v", f"legacy_queue={str(legacy).lower()}")
+    def queue_layout(self) -> None:
+        self.query((DEPLOY / "production-queue-layout.sql").read_text())
 
 
 @pytest.fixture(scope="module")
@@ -120,10 +118,13 @@ def test_release_fence_and_rollback_checks_on_old_and_upgraded_schema(postgres: 
             is_operator_mention)
         VALUES ('mention', 1, 1, 'mention', 'mention', 'mention', 'test', 'test', '[]', 'test', 'test', 'test', true);
     """)
-    postgres.rollback_check("multiple queued jobs for one ticket")
-    postgres.rollback_check(legacy=False)
+    postgres.rollback_check()
+    # A drifted queue table must still block the rollback.
+    postgres.query("ALTER TABLE case_jobs RENAME COLUMN status TO drifted_status")
+    postgres.rollback_check('column "status" does not exist')
+    postgres.query("ALTER TABLE case_jobs RENAME COLUMN drifted_status TO status")
     postgres.query("UPDATE case_jobs SET status='completed' WHERE job_id='case'")
-    postgres.rollback_check("queued operator mentions")
+    postgres.rollback_check()
     postgres.query("UPDATE case_jobs SET status='completed' WHERE job_id='mention'")
     postgres.rollback_check()
     postgres.query("""
@@ -155,13 +156,16 @@ def test_release_fence_and_rollback_checks_on_old_and_upgraded_schema(postgres: 
         ON CONFLICT (ticket_id) WHERE status = 'queued' DO UPDATE SET available_at=EXCLUDED.available_at;
     """
     postgres.query(legacy_upsert, error="no unique or exclusion constraint")
-    postgres.queue_layout(legacy=True)
+    postgres.query(
+        "CREATE UNIQUE INDEX casework_deploy_legacy_queued_ticket ON public.case_jobs (ticket_id) WHERE status = 'queued'"
+    )
     assert "casework_deploy_legacy_queued_ticket" in postgres.query(legacy_upsert)
     postgres.query("""
         UPDATE case_jobs SET status='queued', expected_event_id='mention:test', is_operator_mention=false
         WHERE job_id='mention';
     """)
-    postgres.queue_layout(legacy=False)
+    postgres.queue_layout()
+    assert postgres.query("SELECT to_regclass('public.casework_deploy_legacy_queued_ticket') IS NULL") == "t"
     assert postgres.query("SELECT is_operator_mention FROM case_jobs WHERE job_id='mention'") == "t"
     postgres.query(legacy_upsert, error="no unique or exclusion constraint")
     postgres.query("UPDATE case_jobs SET status='completed' WHERE job_id='mention'")
