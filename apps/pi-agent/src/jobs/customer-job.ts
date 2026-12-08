@@ -168,6 +168,17 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       await endJob(pool, job, 'cancelled', reason);
     }
 
+    async function finishAborted(trace: typeof execution.trace, draft?: string): Promise<void> {
+      if (state.stop) {
+        await finishStopped(state.stop.reason, trace, state.stop.details, draft);
+        return;
+      }
+      const reason = 'processing_interrupted';
+      await ensureSuccessor(pool, job, { reason, lease });
+      await recordRun(pool, job, { status: 'cancelled', startedAt, trace, delivery: null, reason });
+      await endJob(pool, job, 'cancelled', reason);
+    }
+
     let agentResult: Awaited<ReturnType<typeof deps.runAgent>>;
     let checkpointWrites: Promise<unknown> = Promise.resolve();
     {
@@ -222,14 +233,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       } catch (agentErr: any) {
         if (abortController.signal.aborted || agentErr.name === 'AbortError') {
           console.warn(`[Worker] 🚨 Job ${job.job_id} for ticket #${job.ticket_id} was aborted in-flight.`);
-          if (state.stop) {
-            await finishStopped(state.stop.reason, execution.trace, state.stop.details);
-            return;
-          }
-          const reason = 'processing_interrupted';
-          await ensureSuccessor(pool, job, { reason, lease });
-          await recordRun(pool, job, { status: 'cancelled', startedAt, trace: execution.trace, delivery: null, reason });
-          await endJob(pool, job, 'cancelled', reason);
+          await finishAborted(execution.trace);
           return;
         }
         throw agentErr;
@@ -238,13 +242,17 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
 
     await checkpointWrites;
 
+    if (abortController.signal.aborted) {
+      await finishAborted(agentResult.trace, agentResult.customerReply);
+      return;
+    }
     const decision = agentResult.finalCheck;
     if (decision?.action === 'stop') {
       // The agent returns the decision from this run's CustomerRunState verbatim.
       await finishStopped(decision.reason, agentResult.trace, decision.details as TicketRead | undefined, agentResult.customerReply);
       return;
     }
-    if (decision?.action !== 'deliver' || abortController.signal.aborted) {
+    if (decision?.action !== 'deliver') {
       const revise = decision?.action === 'revise';
       const interceptReason = revise ? 'customer_conversation_changed_during_processing' : 'processing_interrupted';
       await ensureSuccessor(pool, job, { reason: interceptReason, lease, observed: revise ? state.latestDetails.readCustomerMessages : undefined });
@@ -269,6 +277,10 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     }, (deliveryId, reply) => deps.relay.send(config.browserRelay.url, config.browserRelay.apiKey, job.ticket_id, reply, {
       deliveryId, signal: AbortSignal.timeout(90_000),
     }));
+    if (delivered.outcome === 'superseded' && state.stop) {
+      await finishStopped(state.stop.reason, agentResult.trace, state.stop.details, agentResult.customerReply);
+      return;
+    }
     if (delivered.outcome === 'uncertain') {
       if (delivered.jobStatus) await recordRun(pool, job, {
         status: delivered.jobStatus, startedAt,

@@ -487,6 +487,82 @@ it('ends an abort without a stop reason as processing_interrupted after queueing
   expect(vi.mocked(queue.ensureSuccessor).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(endJob).mock.invocationCallOrder[0]);
 });
 
+it.each([
+  ['before the delivery permit', 'human_request'],
+  ['during delivery', 'human_request'],
+  ['during delivery', 'ticket_assigned_to_human'],
+] as const)('honors a monitor stop %s for %s after a passed final check', async (timing, stopReason) => {
+  vi.useFakeTimers();
+  const job = claimedJob(ticket5352Job);
+  const controller = new AbortController();
+  const customerReply = 'Draft for the customer';
+  const humanMessage = 'Please connect me with a person';
+  const humanReason = '模式 B 人工优先保护：处理中检测到客户转人工诉求，旧答复已拦截并移交人工。';
+  const reason = stopReason === 'human_request' ? humanReason : stopReason;
+  const read = vi.fn(async (): Promise<Partial<TicketRead>> => beforeReasoning);
+  const eligibility = vi.fn<JobDeps['readEligibility']>().mockResolvedValue('eligible');
+  vi.mocked(recordWorkerHandoff).mockResolvedValue('recorded');
+  async function triggerMonitorStop() {
+    vi.mocked(ticketContext.readTicketMetadata).mockResolvedValue({ ticketState: null, updatedAt: 't2' });
+    if (stopReason === 'human_request') {
+      read.mockResolvedValue({ ...beforeReasoning, message: humanMessage, hasRequestedHuman: true, latestRequestedHuman: true });
+    } else {
+      eligibility.mockResolvedValue('assigned_to_human');
+    }
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(controller.signal.aborted).toBe(true);
+  }
+  const deps = testDeps({
+    readTicket: ticketReader(read), readEligibility: eligibility,
+    runAgent: async opts => {
+      const finalCheck = await opts.finalCheck!([]);
+      expect(finalCheck.action).toBe('deliver');
+      if (timing === 'before the delivery permit') await triggerMonitorStop();
+      return { finalCheck, reply: 'Public reply', customerReply, trace: agentTrace() };
+    },
+  });
+  vi.mocked(queue.deliverWithCustomerCoverage).mockImplementation(async () => {
+    await triggerMonitorStop();
+    return { outcome: 'superseded' };
+  });
+
+  await runCustomerJob(job, controller, deps);
+
+  expect(queue.deliverWithCustomerCoverage).toHaveBeenCalledTimes(timing === 'during delivery' ? 1 : 0);
+  expect(deps.relay.send).not.toHaveBeenCalled();
+  expect(endJob).toHaveBeenCalledExactlyOnceWith(deps.pool, job, 'cancelled', reason);
+  expect(recordRun).toHaveBeenCalledExactlyOnceWith(deps.pool, job, expect.objectContaining({
+    status: 'cancelled', reason, delivery: null,
+    ...(stopReason === 'ticket_assigned_to_human' ? { internalDraft: customerReply } : {}),
+  }));
+  expect(queue.ensureSuccessor).not.toHaveBeenCalled();
+  if (stopReason === 'human_request') {
+    expect(recordWorkerHandoff).toHaveBeenCalledExactlyOnceWith(deps.pool, expect.objectContaining({
+      jobId: job.job_id, customerMessage: humanMessage, acknowledge: true,
+    }));
+  }
+});
+
+it('handles an abort without a monitor stop even when the agent returns a revision decision', async () => {
+  const controller = new AbortController();
+  const h = interceptionHarness({
+    runAgent: async opts => {
+      const finalCheck = await opts.finalCheck!([]);
+      expect(finalCheck.action).toBe('revise');
+      controller.abort();
+      return { finalCheck, reply: 'draft', customerReply: 'draft', trace: agentTrace() };
+    },
+  });
+  const job = claimedJob(ticket5352Job);
+  await runCustomerJob(job, controller, h.deps);
+  const reason = 'processing_interrupted';
+  expect(endJob).toHaveBeenCalledExactlyOnceWith(h.deps.pool, job, 'cancelled', reason);
+  expect(queue.ensureSuccessor).toHaveBeenCalledExactlyOnceWith(h.deps.pool, job, {
+    reason, lease: { workerId: job.lease_owner, attempt: job.attempts },
+  });
+  expect(queue.deliverWithCustomerCoverage).not.toHaveBeenCalled();
+});
+
 it('hands a human request found by the worker to the handoff queue and cancels the job', async () => {
   vi.useFakeTimers();
   const details = { isAlreadyAnswered: false, hasRequestedHuman: true, latestRequestedHuman: true, message: 'I want to talk to a human' };
