@@ -509,7 +509,7 @@ export async function deliverWithCustomerCoverage(
   const messages = JSON.stringify(opts.messages);
   const reply = opts.reply;
   if (!reply.trim()) throw new Error('Cannot reserve an empty public reply');
-  const reservation = await deliveryTransaction(pool, job.ticket_id, async (client, ticket) => {
+  const permit = await deliveryTransaction(pool, job.ticket_id, async (client, ticket) => {
     const fence = await checkPublicDeliveryFence(client, opts, ticket);
     if (fence) return { outcome: fence } as const;
     const existing = await client.query(`
@@ -523,31 +523,19 @@ export async function deliverWithCustomerCoverage(
       deliveryId: prior.delivery_id as string,
     };
     const { rows } = await client.query<{ delivery_id: string }>(`
-      INSERT INTO public_deliveries (job_id, ticket_id, delivery_id, status, messages, reply_body)
-      VALUES ($1, $2, $3, 'reserved', $4::jsonb, $5)
-      ON CONFLICT (job_id) DO UPDATE SET status = 'reserved', messages = EXCLUDED.messages,
-        reply_body = EXCLUDED.reply_body, last_error = NULL, updated_at = clock_timestamp()
+      INSERT INTO public_deliveries (job_id, ticket_id, delivery_id, status, messages, reply_body, started_at, next_check_at)
+      VALUES ($1, $2, $3, 'pending', $4::jsonb, $5, clock_timestamp(), clock_timestamp() + interval '2 minutes')
+      ON CONFLICT (job_id) DO UPDATE SET status = 'pending', messages = EXCLUDED.messages,
+        reply_body = EXCLUDED.reply_body, started_at = EXCLUDED.started_at, next_check_at = EXCLUDED.next_check_at,
+        last_error = NULL, updated_at = clock_timestamp()
       WHERE public_deliveries.status IN ('reserved', 'abandoned')
       RETURNING delivery_id
     `, [job.job_id, job.ticket_id, randomUUID(), messages, reply]);
     if (!rows[0]) return { outcome: 'superseded' } as const;
-    return { outcome: 'reserved', deliveryId: rows[0].delivery_id } as const;
+    return { outcome: 'pending', deliveryId: rows[0].delivery_id } as const;
   });
-  if (reservation.outcome !== 'reserved') return reservation;
-  const { deliveryId } = reservation;
-
-  // Ingress/handoff or another lease may win between reservation and dispatch.
-  const fence = await deliveryTransaction(pool, job.ticket_id, async (client, ticket) => {
-    const reason = await checkPublicDeliveryFence(client, opts, ticket);
-    if (reason) return reason;
-    const started = await client.query(`
-      UPDATE public_deliveries SET status = 'pending', started_at = clock_timestamp(),
-        updated_at = clock_timestamp(), next_check_at = clock_timestamp() + interval '2 minutes'
-      WHERE delivery_id = $1 AND status = 'reserved' AND messages = $2::jsonb AND reply_body = $3
-    `, [deliveryId, messages, reply]);
-    return started.rowCount ? null : 'superseded';
-  });
-  if (fence) return { outcome: fence };
+  if (permit.outcome !== 'pending') return permit;
+  const { deliveryId } = permit;
   if (opts.signal?.aborted) {
     // The current stack can prove this permit never reached the relay.
     await pool.query(`

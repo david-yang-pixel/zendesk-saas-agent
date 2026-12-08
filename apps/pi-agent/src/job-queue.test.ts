@@ -261,6 +261,45 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     expect((await pool.query('SELECT status FROM case_jobs WHERE job_id = $1', [mention.job_id])).rows[0].status).toBe('queued');
   });
 
+  it('writes the pending permit in a single transaction before calling the relay', async () => {
+    const ticketId = await createTicket();
+    const job = await addJob(ticketId, 'running');
+    await admitMessage(ticketId, 'messaging:read');
+    const connect = vi.fn(() => pool.connect());
+    const result = await deliverWithCustomerCoverage({ connect } as unknown as pg.Pool, {
+      job, workerId, attempt: 1, startingSeq: 1n, reply: 'Answer', messages: [{ cursors: ['messaging:read'] }],
+    }, async deliveryId => {
+      expect.soft(connect).toHaveBeenCalledTimes(1);
+      const { rows } = await pool.query(`SELECT status, started_at,
+          next_check_at - started_at BETWEEN interval '119 seconds' AND interval '121 seconds' AS due_in_two_minutes
+        FROM public_deliveries WHERE job_id = $1 AND delivery_id = $2`, [job.job_id, deliveryId]);
+      expect(rows[0]).toEqual({ status: 'pending', started_at: expect.any(Date), due_in_two_minutes: true });
+      return { ok: true, status: 'sent', ticket_id: ticketId };
+    });
+    expect(result.outcome).toBe('delivered');
+  });
+
+  it('reuses a stale reserved permit of the same job and keeps its delivery id', async () => {
+    const ticketId = await createTicket();
+    const job = await addJob(ticketId, 'running');
+    await admitMessage(ticketId, 'messaging:read');
+    const deliveryId = randomUUID();
+    await pool.query(`INSERT INTO public_deliveries (job_id, ticket_id, delivery_id, status, messages, reply_body)
+      VALUES ($1, $2, $3, 'reserved', '[]', 'Old answer')`, [job.job_id, ticketId, deliveryId]);
+    const messages = [{ cursors: ['messaging:read'] }];
+    const result = await deliverWithCustomerCoverage(pool, {
+      job, workerId, attempt: 1, startingSeq: 1n, reply: 'Current answer', messages,
+    }, async (id, reply) => {
+      expect([id, reply]).toEqual([deliveryId, 'Current answer']);
+      const { rows } = await pool.query(`SELECT delivery_id, status, messages, reply_body, started_at, next_check_at
+        FROM public_deliveries WHERE job_id = $1`, [job.job_id]);
+      expect(rows).toEqual([{ delivery_id: deliveryId, status: 'pending', messages, reply_body: reply,
+        started_at: expect.any(Date), next_check_at: expect.any(Date) }]);
+      return { ok: true, status: 'sent', ticket_id: ticketId };
+    });
+    expect(result).toMatchObject({ outcome: 'delivered', deliveryId });
+  });
+
   it('never answers past a known earlier message missing from the draft', async () => {
     // A and B were admitted and coalesced; history shows only B. A lower
     // sequence than the read boundary must still block the reply.
@@ -291,43 +330,41 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     expect((await deliverWithCustomerCoverage(pool, { ...opts, startingSeq: 2n }, send)).outcome).toBe('delivered');
   });
 
-  it('rechecks handoff after reserving and reuses the delivery ID when a safe reservation is recovered', async () => {
+  it('checks handoff before writing the delivery permit', async () => {
     const ticketId = await createTicket();
     const job = await addJob(ticketId, 'running');
     await admitMessage(ticketId, 'messaging:read');
     const opts = { job, workerId, attempt: 1, startingSeq: 1n, reply: 'First answer',
       messages: [{ cursors: ['messaging:read'] }] };
-    let connects = 0;
-    const handoffPool = { connect: async () => {
-      if (++connects === 2) await pool.query('UPDATE ticket_states SET human_cancelled_at = NOW() WHERE ticket_id = $1', [ticketId]);
-      return pool.connect();
-    } } as pg.Pool;
-    const send = vi.fn(async (_id: string) => ({ ok: true, status: 'sent', ticket_id: ticketId }));
-    expect(await deliverWithCustomerCoverage(handoffPool, opts, send)).toEqual({ outcome: 'superseded' });
+    await pool.query('UPDATE ticket_states SET human_cancelled_at = NOW() WHERE ticket_id = $1', [ticketId]);
+    const send = vi.fn(async () => ({ ok: true, status: 'sent', ticket_id: ticketId }));
+    expect(await deliverWithCustomerCoverage(pool, opts, send)).toEqual({ outcome: 'superseded' });
     expect(send).not.toHaveBeenCalled();
-    const reserved = (await pool.query('SELECT * FROM public_deliveries WHERE job_id = $1', [job.job_id])).rows[0];
-    expect(reserved).toMatchObject({ status: 'reserved', started_at: null });
-    await pool.query('UPDATE ticket_states SET human_cancelled_at = NULL WHERE ticket_id = $1', [ticketId]);
-    expect((await deliverWithCustomerCoverage(pool, opts, send)).outcome).toBe('delivered');
-    expect(send).toHaveBeenCalledExactlyOnceWith(reserved.delivery_id, opts.reply);
+    expect((await pool.query('SELECT delivery_id FROM public_deliveries WHERE ticket_id = $1', [ticketId])).rows).toEqual([]);
   });
 
-  it('dispatches only the snapshot still stored by the reservation', async () => {
+  it('dispatches only the snapshot held by the pending permit', async () => {
     const ticketId = await createTicket();
     const job = await addJob(ticketId, 'running');
+    const competitor = await addJob(ticketId, 'running');
     await admitMessage(ticketId, 'messaging:read');
     const opts = { job, workerId, attempt: 1, startingSeq: 1n, reply: 'Original answer',
       messages: [{ cursors: ['messaging:read'] }] };
-    let connects = 0;
-    const replacedReservationPool = { connect: async () => {
-      if (++connects === 2) await pool.query(`UPDATE public_deliveries SET reply_body = 'Another answer'
-        WHERE job_id = $1 AND status = 'reserved'`, [job.job_id]);
-      return pool.connect();
-    } } as pg.Pool;
-    const send = vi.fn(async () => ({ ok: true, status: 'sent', ticket_id: ticketId }));
-    expect(await deliverWithCustomerCoverage(replacedReservationPool, opts, send)).toEqual({ outcome: 'superseded' });
-    expect(send).not.toHaveBeenCalled();
-    expect(await state(ticketId)).toMatchObject({ answered_customer_seq: '0' });
+    const competingSend = vi.fn(async () => ({ ok: true, status: 'sent', ticket_id: ticketId }));
+    const result = await deliverWithCustomerCoverage(pool, opts, async (deliveryId, reply) => {
+      expect(reply).toBe(opts.reply);
+      await admitMessage(ticketId, 'messaging:follow-up');
+      const competingDraft = { ...opts, job: competitor, reply: 'Another answer', startingSeq: 2n,
+        messages: [...opts.messages, { cursors: ['messaging:follow-up'] }] };
+      expect(await deliverWithCustomerCoverage(pool, competingDraft, competingSend)).toEqual({ outcome: 'blocked', deliveryId });
+      const { rows } = await pool.query(`SELECT job_id, status, messages, reply_body FROM public_deliveries
+        WHERE ticket_id = $1`, [ticketId]);
+      expect(rows).toEqual([{ job_id: job.job_id, status: 'pending', messages: opts.messages, reply_body: opts.reply }]);
+      return { ok: true, status: 'sent', ticket_id: ticketId };
+    });
+    expect(result.outcome).toBe('delivered');
+    expect(competingSend).not.toHaveBeenCalled();
+    expect((await loadCustomerCoverage(pool, ticketId)).pendingCursors).toEqual(new Set(['messaging:follow-up']));
   });
 
   it('allows handoff while a started HTTP call is pending and preserves cancellation after confirmation', async () => {

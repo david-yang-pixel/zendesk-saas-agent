@@ -168,8 +168,12 @@ Per job:
    the public reply and keeps the draft in the run record. Input the session
    could not absorb is requeued as a durable successor.
 9. **Delivery**:
-   - Customer job: persist the reply and message cursors under a stable delivery
-     ID, then commit a dispatch permit before calling Browser Relay `/send`.
+   - For a customer job, the worker locks the ticket, checks takeover, lease,
+     message coverage and existing deliveries, and writes a `pending` permit
+     in one transaction. The permit stores the reply and cursors under a stable
+     delivery ID, including when the job reuses an old `reserved` permit.
+     After commit, the worker abandons the permit if the job has been aborted.
+     Otherwise it calls Browser Relay `/send`.
      The ticket remains available for ingress and takeover during the network call.
      The permit is refused while any known unanswered message is missing from
      the draft. A matching receipt
