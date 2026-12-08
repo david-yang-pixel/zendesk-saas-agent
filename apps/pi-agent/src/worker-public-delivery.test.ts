@@ -173,7 +173,8 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
       author: { type: 'agent', id: 'browser-relay-operator' }, content: { text: outbound[0].body } });
     await db.query('UPDATE public_deliveries SET next_check_at = NOW() WHERE job_id = $1', [first]);
     await waitFor(async () => expect(await row('public_deliveries', first)).toMatchObject({ status: 'sent' }));
-    const deferred = await db.query(`SELECT status, available_at >= NOW() + interval '9 seconds' AS delayed
+    // The coalescing update writes updated_at and the delayed available_at in one statement.
+    const deferred = await db.query(`SELECT status, available_at >= updated_at + interval '10 seconds' AS delayed
       FROM case_jobs WHERE job_id = $1`, [followUp]);
     expect(deferred.rows).toEqual([{ status: 'queued', delayed: true }]);
     await db.query('UPDATE case_jobs SET available_at = NOW() WHERE job_id = $1', [followUp]);
