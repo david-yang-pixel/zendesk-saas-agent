@@ -29,10 +29,6 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-ACTIVE_JOB_STATUSES = frozenset(
-    {"queued", "claimed", "sandbox_creating", "running", "finalizing"}
-)
-
 
 class Base(DeclarativeBase):
     """Declarative metadata shared by the migration and repositories."""
@@ -464,7 +460,6 @@ class HumanHandoffRow(Base):
 
 
 __all__ = [
-    "ACTIVE_JOB_STATUSES",
     "Base",
     "CaseJobRow",
     "ConfigHeadRow",

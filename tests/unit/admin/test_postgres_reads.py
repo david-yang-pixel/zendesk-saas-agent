@@ -99,13 +99,8 @@ async def test_postgres_admin_reads_truthful_job_and_registry_projections(
                 session_id=f"session-{ticket_id}",
                 available_at=NOW,
             )
-        claimed = await jobs.claim_next(worker_id="worker", now=NOW)
-        assert claimed is not None
-        await jobs.finish(
-            job_id=claimed.job_id,
-            worker_id="worker",
-            status="completed",
-            now=NOW,
+        await gateway.execute(
+            update(CaseJobRow).where(CaseJobRow.job_id == "job-3726").values(status="completed")
         )
 
     reads = PostgresAdminReadRepository(transaction_scope=sessions.transaction)

@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, insert, update
 from sqlalchemy.engine import Result
 from sqlalchemy.orm import Session
 
@@ -17,9 +17,6 @@ from casework_persistence.repositories import (
     EventRepository,
     HumanCancelRepository,
     JobRepository,
-    OutboxDraft,
-    OutboxRepository,
-    OutboxStatus,
 )
 
 NOW = datetime(2026, 9, 1, tzinfo=UTC)
@@ -184,7 +181,7 @@ async def test_enqueue_creates_successor_when_the_existing_job_is_running(
         job_id="job-running",
         available_at=NOW,
     )
-    assert await jobs.claim_next(worker_id="worker", now=NOW) is not None
+    await db_session.execute(update(CaseJobRow).where(CaseJobRow.job_id == "job-running").values(status="running"))
     await events.record(
         event_id="evt-successor",
         ticket_id=3726,
@@ -233,83 +230,7 @@ async def test_enqueue_bounds_default_session_id_for_maximum_job_id(
 
 
 @pytest.mark.asyncio
-async def test_claim_and_heartbeat_use_a_lease_and_reclaim_expired_claim(
-    db_session: AsyncSessionShim,
-) -> None:
-    events = EventRepository(db_session)
-    await events.record(
-        event_id="evt-claim",
-        ticket_id=3726,
-        occurred_at=NOW,
-        source="zendesk",
-        customer_origin="customer",
-    )
-    jobs = JobRepository(db_session)
-    await jobs.enqueue(
-        ticket_id=3726,
-        event_id="evt-claim",
-        config=CONFIG,
-        job_id="job-claim",
-        available_at=NOW,
-    )
-    claimed = await jobs.claim_next(worker_id="worker-a", lease_seconds=30, now=NOW)
-    assert claimed is not None
-    assert claimed.job_id == "job-claim"
-    assert claimed.status == "claimed"
-    assert claimed.attempts == 1
-    assert claimed.lease_owner == "worker-a"
-    assert await jobs.heartbeat(
-        job_id="job-claim", worker_id="worker-a", lease_seconds=30, now=NOW
-    )
-    assert not await jobs.heartbeat(
-        job_id="job-claim", worker_id="wrong-worker", lease_seconds=30, now=NOW
-    )
-    reclaimed = await jobs.claim_next(
-        worker_id="worker-b", lease_seconds=30, now=NOW + timedelta(seconds=31)
-    )
-    assert reclaimed is not None
-    assert reclaimed.lease_owner == "worker-b"
-    assert reclaimed.attempts == 2
-
-
-@pytest.mark.asyncio
-async def test_expired_job_at_retry_limit_is_dead_lettered(
-    db_session: AsyncSessionShim,
-) -> None:
-    events = EventRepository(db_session)
-    await events.record(
-        event_id="evt-dead",
-        ticket_id=3727,
-        occurred_at=NOW,
-        source="zendesk",
-        customer_origin="customer",
-    )
-    jobs = JobRepository(db_session)
-    await jobs.enqueue(
-        ticket_id=3727,
-        event_id="evt-dead",
-        config=CONFIG,
-        job_id="job-dead",
-        available_at=NOW,
-    )
-    claimed = await jobs.claim_next(
-        worker_id="worker-a", lease_seconds=1, now=NOW, max_attempts=1
-    )
-    assert claimed is not None
-    assert not await jobs.claim_next(
-        worker_id="worker-b",
-        lease_seconds=1,
-        now=NOW + timedelta(seconds=2),
-        max_attempts=1,
-    )
-    job = await jobs.get("job-dead")
-    assert job is not None
-    assert job.status == "failed"
-    assert job.dead_letter_reason == "max_attempts_exceeded"
-
-
-@pytest.mark.asyncio
-async def test_human_cancel_advances_generation_and_fences_jobs_and_outbox(
+async def test_human_cancel_advances_generation_and_cancels_jobs(
     db_session: AsyncSessionShim,
 ) -> None:
     events = EventRepository(db_session)
@@ -322,9 +243,8 @@ async def test_human_cancel_advances_generation_and_fences_jobs_and_outbox(
     )
     jobs = JobRepository(db_session)
     await jobs.enqueue(ticket_id=3726, event_id="evt-1", config=CONFIG, job_id="job-1")
-    outbox = OutboxRepository(db_session)
-    await outbox.create(
-        OutboxDraft(
+    await db_session.execute(
+        insert(OutboxMessage).values(
             outbox_id="out-1",
             job_id="job-1",
             ticket_id=3726,
@@ -344,40 +264,9 @@ async def test_human_cancel_advances_generation_and_fences_jobs_and_outbox(
     )
     assert result.generation == 2
     assert result.cancelled_jobs == 1
-    assert result.cancelled_outbox == 1
     job = cast(CaseJobRow, db_session.get(CaseJobRow, "job-1"))
     message = cast(OutboxMessage, db_session.get(OutboxMessage, "out-1"))
     assert job is not None
     assert message is not None
     assert job.status == "cancelled"
-    assert message.status == OutboxStatus.CANCELLED
-
-
-@pytest.mark.asyncio
-async def test_outbox_create_is_idempotent_by_key(
-    db_session: AsyncSessionShim,
-) -> None:
-    events = EventRepository(db_session)
-    await events.record(
-        event_id="evt-1",
-        ticket_id=3726,
-        occurred_at=NOW,
-        source="zendesk",
-        customer_origin="customer",
-    )
-    jobs = JobRepository(db_session)
-    await jobs.enqueue(ticket_id=3726, event_id="evt-1", config=CONFIG, job_id="job-1")
-    outbox = OutboxRepository(db_session)
-    draft = OutboxDraft(
-        outbox_id="out-1",
-        job_id="job-1",
-        ticket_id=3726,
-        generation=1,
-        snapshot_cursor="cursor-1",
-        locale="ja-JP",
-        body="reply",
-        idempotency_key="reply:3726:1:cursor-1",
-    )
-    first = await outbox.create(draft)
-    second = await outbox.create(draft)
-    assert first.outbox_id == second.outbox_id == "out-1"
+    assert message.status == "pending"

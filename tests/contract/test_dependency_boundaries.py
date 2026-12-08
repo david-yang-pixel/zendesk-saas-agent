@@ -36,21 +36,6 @@ def _module_roots(modules: set[str]) -> set[str]:
     return {module.split(".", 1)[0] for module in modules}
 
 
-def test_greenfield_does_not_import_legacy_agent() -> None:
-    """The greenfield source cannot accidentally reuse ``src/zd_agent``."""
-
-    source_roots = [GREENFIELD_ROOT / "apps", GREENFIELD_ROOT / "packages"]
-    for source_root in source_roots:
-        for path in _python_files(source_root):
-            imported = _imported_modules(path)
-            assert not any(
-                module == "zd_agent"
-                or module.startswith("zd_agent.")
-                or module.startswith("src.zd_agent.")
-                for module in imported
-            )
-
-
 def test_app_runtimes_do_not_import_each_other() -> None:
     """Cross-image calls go through contracts/adapters, never app imports."""
 

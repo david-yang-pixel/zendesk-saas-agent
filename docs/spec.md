@@ -202,6 +202,8 @@ PostgreSQL is the queue and the source of truth. Alembic owns these tables:
 `system_settings` (model, mode and safety settings written by Admin) is read
 and written by `admin-api` and `pi-agent`, but no migration creates it.
 
+The retired `run_events` and `outbox_messages` tables are scheduled for removal in a later migration. Historical delivery traces still read the outbox. The retired `run_records` fields `todo_*`, `subagents`, `subagent_tasks`, `evidence_*`, `context_checkpoint`, `sandbox_lifecycle` and `telemetry_version` are also scheduled for removal. Ingress continues writing the required `case_jobs` fields `model_digest`, `skill_digest`, `tool_digest`, `root_model_config_id` and `child_model_config_ids` until their planned removal.
+
 ## Admin console
 
 `admin-api` serves the built `admin-web` from its own image together with
