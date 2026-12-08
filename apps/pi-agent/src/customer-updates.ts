@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { DeliveryPlan } from './jobs/decisions.js';
 import type { AgentAttachment } from './agent.js';
 import { LANGUAGE_NAMES, type ReplyLanguage } from './reply-policy.js';
 
@@ -85,12 +86,12 @@ export function updateBatchIdsOf(message: unknown): string[] {
   return [...text.matchAll(MARKER)].map(match => match[1]);
 }
 
-export type FinalCheckDecision =
-  | { action: 'deliver' }
+export type FinalCheckDecision<Details = unknown> =
+  | { action: 'deliver'; plan: DeliveryPlan }
   /** New readable customer input exists; it has been pushed to the channel. */
   | { action: 'revise' }
   /** The run must not produce a public reply (handoff, assignment, ineligible ticket). */
-  | { action: 'stop'; reason: string };
+  | { action: 'stop'; reason: string; details?: Details };
 
 /** Called by the agent with the update cursors consumed by its latest draft. */
 export type FinalCheck = (consumedCursors: readonly string[]) => Promise<FinalCheckDecision>;

@@ -1,1 +1,1 @@
-"""Immutable release-manifest helpers for Greenfield deployment tooling."""
+"""Greenfield deployment tooling: runtime preparation, migrations, Nginx switching and log sync."""

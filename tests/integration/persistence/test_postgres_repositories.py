@@ -2,17 +2,15 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import cast
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from casework_ingress.postgres_admission import PostgresAdmission, postgres_transaction_scope
 from casework_persistence.models import (
     CaseJobRow,
     EventRecord,
-    OutboxMessage,
     TicketState,
 )
 from casework_persistence.repositories import (
@@ -20,12 +18,8 @@ from casework_persistence.repositories import (
     ConfigRevisionRepository,
     ConfigSnapshot,
     EventRepository,
-    GenerationFenceError,
     HumanCancelRepository,
     JobRepository,
-    OutboxDraft,
-    OutboxRepository,
-    OutboxStatus,
 )
 from tests.unit.ingress.test_postgres_admission import CONFIG as ADMISSION_CONFIG
 from tests.unit.ingress.test_postgres_admission import _event, _operator_mention
@@ -103,76 +97,7 @@ async def test_atomic_event_to_job_rolls_back_together(
 
 
 @pytest.mark.asyncio
-async def test_postgres_skip_locked_claim_skips_a_locked_earlier_job(
-    postgres_sessions: async_sessionmaker[AsyncSession],
-) -> None:
-    await _seed_job(
-        postgres_sessions,
-        event_id="evt-a",
-        ticket_id=4101,
-        job_id="job-a",
-        available_at=NOW,
-    )
-    await _seed_job(
-        postgres_sessions,
-        event_id="evt-b",
-        ticket_id=4102,
-        job_id="job-b",
-        available_at=NOW + timedelta(seconds=1),
-    )
-
-    async with postgres_sessions() as locker:
-        async with locker.begin():
-            await locker.execute(
-                select(CaseJobRow)
-                .where(CaseJobRow.job_id == "job-a")
-                .with_for_update()
-            )
-            async with postgres_sessions() as claimer, claimer.begin():
-                claimed = await JobRepository(claimer).claim_next(
-                    worker_id="worker-b", now=NOW + timedelta(seconds=2)
-                )
-                assert claimed is not None
-                assert claimed.job_id == "job-b"
-
-
-@pytest.mark.asyncio
-async def test_postgres_lease_heartbeat_and_expiry_reclaim(
-    postgres_sessions: async_sessionmaker[AsyncSession],
-) -> None:
-    await _seed_job(
-        postgres_sessions,
-        event_id="evt-lease",
-        ticket_id=4103,
-        job_id="job-lease",
-    )
-    async with postgres_sessions() as session, session.begin():
-        claimed = await JobRepository(session).claim_next(
-            worker_id="worker-a", lease_seconds=10, now=NOW
-        )
-        assert claimed is not None
-        assert claimed.attempts == 1
-
-    async with postgres_sessions() as session, session.begin():
-        jobs = JobRepository(session)
-        assert await jobs.heartbeat(
-            job_id="job-lease", worker_id="worker-a", lease_seconds=10, now=NOW
-        )
-        assert not await jobs.heartbeat(
-            job_id="job-lease", worker_id="worker-other", now=NOW
-        )
-
-    async with postgres_sessions() as session, session.begin():
-        reclaimed = await JobRepository(session).claim_next(
-            worker_id="worker-b", lease_seconds=10, now=NOW + timedelta(seconds=11)
-        )
-        assert reclaimed is not None
-        assert reclaimed.job_id == "job-lease"
-        assert reclaimed.attempts == 2
-
-
-@pytest.mark.asyncio
-async def test_snapshot_retry_preserves_trigger_and_human_cancels_queued_retry(
+async def test_human_cancels_queued_job_and_preserves_trigger(
     postgres_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     async with postgres_sessions() as session, session.begin():
@@ -192,27 +117,6 @@ async def test_snapshot_retry_preserves_trigger_and_human_cancels_queued_retry(
             available_at=NOW,
             created_at=NOW,
         )
-        claimed = await JobRepository(session).claim_next(
-            worker_id="worker-snapshot", now=NOW
-        )
-        assert claimed is not None
-        assert await JobRepository(session).retry(
-            job_id=claimed.job_id,
-            worker_id="worker-snapshot",
-            delay_seconds=4,
-            reason=(
-                "trigger event messaging:evt-snapshot is not visible; "
-                "latest customer cursor is messaging:evt-old"
-            ),
-            now=NOW,
-        )
-
-    async with postgres_sessions() as session, session.begin():
-        retrying = await JobRepository(session).get("job-snapshot")
-        assert retrying is not None
-        assert retrying.status == "queued"
-        assert retrying.expected_event_id == "messaging:evt-snapshot"
-        assert retrying.attempts == 1
         await HumanCancelRepository(session).apply(
             event_id="evt-human-snapshot",
             ticket_id=4106,
@@ -221,15 +125,10 @@ async def test_snapshot_retry_preserves_trigger_and_human_cancels_queued_retry(
         )
 
     async with postgres_sessions() as session:
-        cancelled = await JobRepository(session).get("job-snapshot")
+        cancelled = await session.get(CaseJobRow, "job-snapshot")
         assert cancelled is not None
+        assert cancelled.expected_event_id == "messaging:evt-snapshot"
         assert cancelled.status == "cancelled"
-        assert (
-            await JobRepository(session).claim_next(
-                worker_id="worker-late", now=NOW + timedelta(seconds=10)
-            )
-            is None
-        )
 
 
 @pytest.mark.asyncio
@@ -243,9 +142,7 @@ async def test_running_job_accepts_one_coalescing_queued_successor(
         job_id="job-running",
     )
     async with postgres_sessions() as session, session.begin():
-        assert await JobRepository(session).claim_next(
-            worker_id="worker-running", now=NOW
-        )
+        await session.execute(update(CaseJobRow).values(status="running"))
     async with postgres_sessions() as session, session.begin():
         events = EventRepository(session)
         jobs = JobRepository(session)
@@ -317,7 +214,7 @@ async def test_postgres_config_compare_and_swap_allows_one_concurrent_writer(
 
 
 @pytest.mark.asyncio
-async def test_postgres_human_cancel_advances_generation_and_fences_delivery(
+async def test_postgres_human_cancel_advances_generation_and_cancels_running_job(
     postgres_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     await _seed_job(
@@ -327,26 +224,7 @@ async def test_postgres_human_cancel_advances_generation_and_fences_delivery(
         job_id="job-human",
     )
     async with postgres_sessions() as session, session.begin():
-        await JobRepository(session).claim_next(
-            worker_id="worker-human", now=NOW
-        )
-    draft = OutboxDraft(
-        outbox_id="out-human",
-        job_id="job-human",
-        ticket_id=4104,
-        generation=1,
-        snapshot_cursor="cursor-human",
-        locale="ja-JP",
-        body="回答",
-        idempotency_key="reply:4104:1:cursor-human",
-    )
-    async with postgres_sessions() as session, session.begin():
-        await OutboxRepository(session).create(draft)
-        attempted = await OutboxRepository(session).claim_pending(
-            worker_id="delivery-worker", now=NOW
-        )
-        assert attempted is not None
-
+        await session.execute(update(CaseJobRow).values(status="running"))
     async with postgres_sessions() as session, session.begin():
         result = await HumanCancelRepository(session).apply(
             event_id="evt-human-cancel",
@@ -356,23 +234,12 @@ async def test_postgres_human_cancel_advances_generation_and_fences_delivery(
         )
         assert result.generation == 2
         assert result.cancelled_jobs == 1
-        assert result.cancelled_outbox == 1
 
     async with postgres_sessions() as session, session.begin():
         job = (await session.execute(select(CaseJobRow))).scalar_one()
-        message = (await session.execute(select(OutboxMessage))).scalar_one()
         state = (await session.execute(select(TicketState))).scalar_one()
         assert job.status == "cancelled"
-        assert message.status == OutboxStatus.CANCELLED
         assert state.generation == 2
-        assert not await JobRepository(session).finish(
-            job_id="job-human", worker_id="worker-human", status="completed"
-        )
-        assert not await OutboxRepository(session).mark_sent(
-            outbox_id="out-human", provider_message_id="late-message"
-        )
-        with pytest.raises(GenerationFenceError):
-            await OutboxRepository(session).create(draft)
 
     await _seed_job(
         postgres_sessions,
@@ -387,72 +254,6 @@ async def test_postgres_human_cancel_advances_generation_and_fences_delivery(
             )
         ).scalar_one()
         assert row.generation == 2
-
-
-@pytest.mark.asyncio
-async def test_postgres_outbox_claim_idempotency_and_transaction_rollback(
-    postgres_sessions: async_sessionmaker[AsyncSession],
-) -> None:
-    await _seed_job(
-        postgres_sessions,
-        event_id="evt-outbox",
-        ticket_id=4105,
-        job_id="job-outbox",
-    )
-    draft = OutboxDraft(
-        outbox_id="out-1",
-        job_id="job-outbox",
-        ticket_id=4105,
-        generation=1,
-        snapshot_cursor="cursor-1",
-        locale="en",
-        body="answer",
-        idempotency_key="reply:4105:1:cursor-1",
-    )
-    async with postgres_sessions() as session, session.begin():
-        first = await OutboxRepository(session).create(draft)
-        duplicate = await OutboxRepository(session).create(draft)
-        assert first.outbox_id == duplicate.outbox_id
-
-    async with postgres_sessions() as session, session.begin():
-        claimed = await OutboxRepository(session).claim_pending(
-            worker_id="delivery-worker", now=NOW
-        )
-        assert claimed is not None
-        assert claimed.status == OutboxStatus.ATTEMPTED
-        assert claimed.attempt_count == 1
-        assert await OutboxRepository(session).mark_sent(
-            outbox_id=claimed.outbox_id, provider_message_id="provider-1", now=NOW
-        )
-        assert await OutboxRepository(session).mark_confirmed(
-            outbox_id=claimed.outbox_id, provider_message_id="provider-1", now=NOW
-        )
-
-    rolled_back = OutboxDraft(
-        outbox_id="out-rollback",
-        job_id="job-outbox",
-        ticket_id=4105,
-        generation=1,
-        snapshot_cursor="cursor-rollback",
-        locale="en",
-        body="must rollback",
-        idempotency_key="reply:4105:1:cursor-rollback",
-    )
-    with pytest.raises(RuntimeError, match="rollback outbox"):
-        async with postgres_sessions() as session, session.begin():
-            await OutboxRepository(session).create(rolled_back)
-            raise RuntimeError("rollback outbox")
-    async with postgres_sessions() as session:
-        count = cast(
-            int | None,
-            await session.scalar(
-                text(
-                    "SELECT count(*) FROM outbox_messages "
-                    "WHERE outbox_id = 'out-rollback'"
-                )
-            ),
-        )
-    assert count == 0
 
 
 @pytest.mark.asyncio

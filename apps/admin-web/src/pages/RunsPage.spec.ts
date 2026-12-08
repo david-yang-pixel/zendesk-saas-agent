@@ -60,15 +60,6 @@ function apiFixture(): AdminApiClient {
     changePassword: async () => undefined,
     getConfig: async () => { throw new Error('not used') },
     saveConfig: async () => { throw new Error('not used') },
-    getSandboxPolicy: async () => { throw new Error('not used') },
-    getOverview: async () => { throw new Error('not used') },
-    getRuns: async () => ({ items: [], total: 0 }),
-    getRun: async () => { throw new Error('not used') },
-    getRegistry: async () => ({ skills: [], tools: [] }),
-    testTool: async () => ({ toolId: 'unknown', status: 'untested', latencyMs: null, errorCode: 'unknown_tool' as const, detail: 'Tool is not registered' }),
-    getModelCredentials: async () => [],
-    replaceModelCredential: async () => { throw new Error('not used') },
-    discoverModels: async () => { throw new Error('not used') },
     getTraces: async () => ({ items: [mockTraceItem], total: 1 }),
     getTrace: async () => mockTraceDetail,
     retryJob: async () => ({ ok: true, message: 'requeued' }),
@@ -93,12 +84,20 @@ function apiFixture(): AdminApiClient {
     }),
     saveSafetySettings: async () => ({ ok: true, message: 'saved' }),
     testFeishuWebhook: async () => ({ ok: true, status_code: 200, latency_ms: 15, message: 'ok' }),
-    getMeshHealth: async () => ({ items: [], overall_status: 'healthy' as const }),
     getLiveLogs: async () => ({ lines: ['[Worker] Mock system live log 1'], total: 1 }),
   }
 }
 
 describe('RunsPage Trace Player', () => {
+  it('shows the translated reason of a cancelled run', async () => {
+    const fixture = apiFixture()
+    fixture.getTrace = async () => ({ ...mockTraceDetail, status: 'cancelled', error: 'ticket_assigned_to_human' })
+    const wrapper = mount(RunsPage, { global: { provide: { [ADMIN_API_KEY as symbol]: fixture } } })
+    await flushPromises()
+
+    expect(wrapper.get('.system-event-card__body').text()).toBe('工单已分配给人工')
+  })
+
   it('renders ticket list and selects trace details', async () => {
     const wrapper = mount(RunsPage, { global: { provide: { [ADMIN_API_KEY as symbol]: apiFixture() } } })
     await flushPromises()

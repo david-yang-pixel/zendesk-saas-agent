@@ -154,36 +154,76 @@ Per job:
    stays in run telemetry and is never written to Zendesk.
 6. **Footer**: the worker adds the customer footer in English, Spanish,
    Japanese or Chinese and uses the same language for a handoff acknowledgement.
-7. **In-flight monitor** (every 5 seconds): a human takeover, a request for a
-   human or a person being assigned aborts the run at once, without waiting for
-   running tools. A new readable customer message is steered into the same Pi
+7. **In-flight monitor**. Every 5 seconds a customer job checks for human
+   takeover, then loads message coverage. With no unseen messages, it checks
+   ticket metadata for assignment, eligibility and changes since the last read.
+   Unseen messages or a changed ticket timestamp trigger a full conversation
+   read. Takeover, a human request, assignment to a person or an ineligible
+   status aborts the run. If a check is still running, the next tick is skipped.
+   A new readable customer message is steered into the same Pi
    session (`session.steer`), keeping the investigation; it reaches the model
    after the current tool calls. A message counts as read only when it entered
    the model context, and a draft records exactly the messages it saw. Reply
-   language follows the latest consumed message.
+   language follows the latest consumed message. If shutdown interrupts the
+   investigation before the monitor records a stop reason, the worker uses
+   existing message coverage to check for a successor without rereading Zendesk.
+   It then records the run as `cancelled` with reason `processing_interrupted`.
+   After restart, the successor runs the usual preflight checks, including the
+   check for a human request received during shutdown.
 8. **Final check** (inside the live session, before a draft may leave it):
-   reread the ticket under the same rules. Unread messages are added to the
-   session and the draft is revised and reviewed again (at most three
-   revisions); a takeover, assignment, ineligible status or staff reply stops
-   the public reply and keeps the draft in the run record. Input the session
-   could not absorb is requeued as a durable successor.
+   check for takeover and reread the ticket if automation is still active.
+   The agent returns the final decision with its result. Only `deliver` carries
+   the message cursors and coverage sequence used to request a delivery permit.
+   A `revise` decision feeds unread messages into the session for another draft
+   and review, up to three revisions. A `stop` decision gives the worker the
+   reason to withhold the reply. A monitor stop after review and before dispatch
+   uses the same stop handling. A human request triggers handoff, and assignment
+   or ineligible status preserves the available draft in the run record.
+   When revisions run out, the worker records newly observed messages with
+   known identifiers.
+   Before ending an interrupted or already-answered job, or one that exhausted
+   its revisions, the worker calls `ensureSuccessor` to check for unanswered
+   messages under the ticket lock for the current claim. If any remain, it
+   delays an existing queued customer job until at least 10 seconds from now,
+   or queues a job for 10 seconds from now if no other customer job is active.
+   A takeover or lost
+   lease stops this work. A queue error fails the job and sends the standard
+   failure alert.
 9. **Delivery**:
-   - Customer job: persist the reply and message cursors under a stable delivery
-     ID, then commit a dispatch permit before calling Browser Relay `/send`.
+   - For a customer job, the worker locks the ticket, checks takeover, lease,
+     message coverage and existing deliveries, and writes a `pending` permit
+     in one transaction. The permit stores the reply and cursors under a stable
+     delivery ID, including when the job reuses an old `reserved` permit.
+     After commit, the worker abandons the permit if the job has been aborted.
+     Otherwise it calls Browser Relay `/send`. A permit superseded by an abort
+     ends like any other abort: by the monitor's stop reason, or as
+     `processing_interrupted` with a successor check after a shutdown.
      The ticket remains available for ingress and takeover during the network call.
      The permit is refused while any known unanswered message is missing from
-     the draft. A matching receipt
-     commits coverage for the exact messages read and queues a successor for
-     messages still unanswered. After an
-     interruption the worker checks Zendesk for the opaque marker on a public
+     the draft. If the conversation or its coverage changed, the worker records
+     the identified messages it observed and checks for a successor before
+     ending the job. A matching receipt commits coverage for the exact messages
+     read and applies the same successor rules under the same ticket lock, even
+     if the sending worker's lease has ended. To reconcile an interrupted public send,
+     the worker checks Zendesk for the opaque marker on a public
      staff message. Newer customer messages retain their pending state.
      An uncertain outcome pauses automated public replies for that ticket
      and alerts support. Reconciliation reads history without resending.
    - Mention job: an idempotent internal note through the Zendesk API, marked
      `[DIFY_AI_AGENT_DRAFT:<job_id>]` and recorded in
      `internal_draft_deliveries`.
-10. **Outcome**: upsert `run_records` with the trace, rounds, tokens, tool calls
-    and delivery result, and mark the job `completed`, `cancelled` or `failed`.
+10. **Outcome**. Every job the worker ends writes a row in `run_records` with
+    its terminal status and any available trace, rounds, tokens, tool calls
+    and delivery result. This write is best-effort: if it fails, the error is
+    logged and the job still ends with its own status. For a confirmed or uncertain public send, the delivery
+    transaction stores the outcome and the worker adds the trace afterward.
+    Jobs that exhaust their lease attempts or are cancelled during a model
+    quota pause get a minimal record with the status
+    and reason in the same transaction. A deferred job gets its record when it ends.
+    The worker records `human_takeover` for an existing handoff and `human_request`
+    when it detects a customer's request for a person. Feishu handoff alerts
+    explain the reason in Chinese. When an exception fails a job, the worker
+    records the exception message.
 
 `FEISHU_WEBHOOK_URL` is optional. When it is unset, alerts are disabled and
 the worker logs a warning at startup.
@@ -202,13 +242,19 @@ PostgreSQL is the queue and the source of truth. Alembic owns these tables:
 `system_settings` (model, mode and safety settings written by Admin) is read
 and written by `admin-api` and `pi-agent`, but no migration creates it.
 
+The retired `run_events` and `outbox_messages` tables are scheduled for removal in a later migration. Historical delivery traces still read the outbox. The retired `run_records` fields `todo_*`, `subagents`, `subagent_tasks`, `evidence_*`, `context_checkpoint`, `sandbox_lifecycle` and `telemetry_version` are also scheduled for removal. Ingress continues writing the required `case_jobs` fields `model_digest`, `skill_digest`, `tool_digest`, `root_model_config_id` and `child_model_config_ids` until their planned removal.
+
 ## Admin console
 
 `admin-api` serves the built `admin-web` from its own image together with
-`/api/v2`: run traces (retry, skip, escalate), model settings and connection
-test, operating mode, safety and Feishu test, the MCP mesh and tool probes,
-Skills, and live logs. Authentication uses the mounted admin auth file and an
-internal token used by deployment scripts.
+the `/api` routes for run traces (`/api/traces`, with retry, skip and escalate
+controls), model settings and connection tests, operating mode, safety settings
+and Feishu tests, the live MCP tool catalog, Skills, and live logs. Authentication uses the mounted admin
+auth file and an internal token used by deployment scripts.
+Run details show known reason codes in the console's selected language
+(Chinese or English), display unknown reasons verbatim and omit empty reasons.
+For historical runs with only outbox delivery data, the trace shows the
+recorded delivery status without a duration.
 `GET /api/deliveries/{delivery_id}` returns the current public delivery status.
 For an uncertain send, open its Zendesk conversation and handle the customer
 messages there. In the run detail, record the public message ID under **Record
@@ -230,12 +276,11 @@ operator's attestation and leaves the original AI send unconfirmed.
   recorded in `previous-release.env` against the applied schema. Before
   stopping services, it compares the pinned images' required schema heads
   with the live Alembic revision. A mismatch requires a compatible bundle.
-  Unresolved
-  public deliveries and an unverifiable journal block rollback. A rollback
-  to a legacy bundle also requires one queued job per ticket and no queued
-  operator mentions. After those checks pass, it adds a compatibility index
-  for the legacy worker's queue upsert. The next forward deployment restores
-  modern queue behavior before starting its ingress and worker.
+  Rollback requires `CASEWORK_RELEASE_QUEUE_LAYOUT=operator_mentions` in the
+  previous release file. A missing or unsupported layout stops rollback before
+  services stop. Unresolved public deliveries and an unverifiable journal
+  also block rollback. Forward deployment restores queued mention classification
+  and drops the compatibility index if an earlier rollback left it behind.
 - The drain defaults to 300 seconds. Set `CASEWORK_DEPLOY_DRAIN_TIMEOUT` on
   the host to a value from 1 to 600 seconds for a manual run. A drain timeout
   or failed rollback check resumes the previously running containers and

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type pg from 'pg';
+import { recordEndedRuns } from './job-queue.js';
 
 const COOLDOWN_SECONDS = 5 * 60;
 const ENDPOINT_LOCK_KEY = "hashtextextended('pi-agent:model-quota:' || $1::text, 0)";
@@ -148,10 +149,11 @@ async function settleRunningJob(
               finished_at = clock_timestamp(), updated_at = clock_timestamp()
           WHERE job_id = $1
         `, [queued.job_id]);
+        await recordEndedRuns(client, [queued.job_id], 'cancelled', 'stale_ticket_generation');
       }
     }
-    // The legacy interception path can insert a successor without the ticket lock.
-    // Recover the unique-index race and reconsider that successor under its row lock.
+    // Defensive: if a queued successor already holds the ticket's queued slot,
+    // recover the unique-index conflict and reconsider that successor under its row lock.
     await client.query('SAVEPOINT model_quota_requeue');
     try {
       await client.query(`
@@ -175,6 +177,7 @@ async function settleRunningJob(
         finished_at = clock_timestamp(), dead_letter_reason = $2, updated_at = clock_timestamp()
     WHERE job_id = $1
   `, [lease.jobId, cancellation]);
+  await recordEndedRuns(client, [lease.jobId], 'cancelled', cancellation);
   return successorFound ? 'coalesced' : 'cancelled';
 }
 

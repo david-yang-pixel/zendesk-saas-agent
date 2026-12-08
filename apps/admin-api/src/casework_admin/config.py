@@ -176,19 +176,3 @@ class AdminConfigService:
             config=config,
             actor=actor,
         )
-
-    @staticmethod
-    def fixed_sandbox_policy() -> dict[str, object]:
-        return {
-            "attempt_1": {
-                "cpu": 0.5,
-                "memory_mib": 1024,
-                "timeout_seconds": 1800,
-            },
-            "attempt_2": {
-                "cpu": 1.0,
-                "memory_mib": 1024,
-                "timeout_seconds": 1800,
-            },
-            "retry_condition": "resource_exhausted_only",
-        }

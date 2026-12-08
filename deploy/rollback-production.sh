@@ -39,11 +39,10 @@ set -a
 source "$PREVIOUS_RELEASE_ENV"
 set +a
 
-case "${CASEWORK_RELEASE_QUEUE_LAYOUT:-legacy}" in
-  legacy) legacy_queue=true ;;
-  operator_mentions) legacy_queue=false ;;
-  *) echo 'Previous release queue layout is unrecognized.' >&2; exit 1 ;;
-esac
+if [[ "${CASEWORK_RELEASE_QUEUE_LAYOUT:-}" != operator_mentions ]]; then
+  echo 'Rollback only supports the operator_mentions queue layout.' >&2
+  exit 1
+fi
 
 if [[ ! "${CASEWORK_RELEASE_REVISION:-}" =~ ^[0-9a-f]{40}$ ]]; then
   echo "Previous release revision is invalid" >&2
@@ -103,10 +102,9 @@ if [[ "$claim_fenced" != 1 ]]; then
   echo 'Rollback requires an initialized and fenced Greenfield queue.' >&2
   exit 1
 fi
-production_db -v "legacy_queue=$legacy_queue" < "$DEPLOY_DIR/production-rollback-check.sql"
+production_db < "$DEPLOY_DIR/production-rollback-check.sql"
 
 release_change_started=1
-production_db -v "legacy_queue=$legacy_queue" < "$DEPLOY_DIR/production-queue-layout.sql"
 python3 "$DEPLOY_DIR/prepare_runtime.py" \
   --state-dir "$STATE_DIR" \
   --revision "$CASEWORK_RELEASE_REVISION" \

@@ -14,6 +14,8 @@ import { ModelTurnWatchdog } from './model-turn-watchdog.js';
 import { CustomerUpdateChannel, type CustomerUpdate, type FinalCheckDecision } from './customer-updates.js';
 import { finalOutput } from '../test-support/fake-pi-session.js';
 
+const plan = { messages: [], startingSeq: 1n };
+
 const update = (cursor: string, text: string, language?: CustomerUpdate['language']): CustomerUpdate =>
   ({ cursors: [cursor], text, attachments: [], ...(language ? { language } : {}) });
 
@@ -95,7 +97,7 @@ describe('customer updates steered into a live Pi session', () => {
     sdk.model = model;
     const checks: string[][] = [];
     const result = await runPiSupportAgent({ ...baseOptions, customerUpdates: channel,
-      finalCheck: async consumed => { checks.push([...consumed]); return { action: 'deliver' }; } });
+      finalCheck: async consumed => { checks.push([...consumed]); return { action: 'deliver', plan }; } });
 
     const session = sdk.sessions[0];
     expect(sdk.sessions).toHaveLength(1);
@@ -107,7 +109,7 @@ describe('customer updates steered into a live Pi session', () => {
     expect(result.customerReply).toContain('FACT-WORKFLOW');
     expect(result.consumedUpdateCursors).toEqual(['messaging:pdf']);
     expect(checks).toEqual([['messaging:pdf']]);
-    expect(result.finalCheck).toBe('passed');
+    expect(result.finalCheck).toEqual({ action: 'deliver', plan });
   });
 
   it('reviews again when an update reaches the model during the review, using the evidence and draft as they are then', async () => {
@@ -119,7 +121,7 @@ describe('customer updates steered into a live Pi session', () => {
       channel.push([update('messaging:correction', 'Sorry, the workspace is ws-2. FACT-WS2')]);
     } });
     sdk.model = model;
-    const result = await runPiSupportAgent({ ...baseOptions, customerUpdates: channel, finalCheck: async () => ({ action: 'deliver' }) });
+    const result = await runPiSupportAgent({ ...baseOptions, customerUpdates: channel, finalCheck: async () => ({ action: 'deliver', plan }) });
 
     expect(seen.reviews).toHaveLength(2);
     // The steered correction was answered after the first review, so the
@@ -136,7 +138,7 @@ describe('customer updates steered into a live Pi session', () => {
     const channel = new CustomerUpdateChannel();
     const { model, seen } = factModel();
     sdk.model = model;
-    const decisions: FinalCheckDecision[] = [{ action: 'revise' }, { action: 'deliver' }];
+    const decisions: FinalCheckDecision[] = [{ action: 'revise' }, { action: 'deliver', plan }];
     const checks: string[][] = [];
     const result = await runPiSupportAgent({ ...baseOptions, customerUpdates: channel, finalCheck: async consumed => {
       checks.push([...consumed]);
@@ -152,7 +154,7 @@ describe('customer updates steered into a live Pi session', () => {
     expect(seen.reviews).toHaveLength(2);
     expect(checks).toEqual([[], ['zendesk:late']]);
     expect(result.customerReply).toContain('FACT-APIKEY');
-    expect(result.finalCheck).toBe('passed');
+    expect(result.finalCheck).toEqual({ action: 'deliver', plan });
   });
 
   it('consumes a steer queued after the last answer only through another model call', async () => {
@@ -171,7 +173,7 @@ describe('customer updates steered into a live Pi session', () => {
         return { action: 'revise' };
       }
       expect(consumed).toEqual(['messaging:queued']);
-      return { action: 'deliver' };
+      return { action: 'deliver', plan };
     } });
     expect(result.customerReply).toContain('FACT-QUEUED');
     expect(result.consumedUpdateCursors).toEqual(['messaging:queued']);
@@ -183,7 +185,7 @@ describe('customer updates steered into a live Pi session', () => {
       channel.push([update('messaging:es', 'Hola, solo falla con archivos PDF. ¿Pueden ayudarme? FACT-ES', 'es')]);
     } });
     sdk.model = model;
-    const result = await runPiSupportAgent({ ...baseOptions, customerUpdates: channel, finalCheck: async () => ({ action: 'deliver' }) });
+    const result = await runPiSupportAgent({ ...baseOptions, customerUpdates: channel, finalCheck: async () => ({ action: 'deliver', plan }) });
     expect(seen.reviews.at(-1)).toContain('must be written in Spanish');
     expect(result.customerReply).toMatch(/^Hola/);
     expect(result.reply).toContain('Dify AI Agent envió esta respuesta');
@@ -193,7 +195,7 @@ describe('customer updates steered into a live Pi session', () => {
     sdk.model = factModel().model;
     const result = await runPiSupportAgent({ ...baseOptions, customerUpdates: new CustomerUpdateChannel(),
       finalCheck: async () => ({ action: 'stop', reason: 'ticket_assigned_to_human' }) });
-    expect(result).toMatchObject({ reply: '', finalCheck: 'stopped', stopReason: 'ticket_assigned_to_human' });
+    expect(result).toMatchObject({ reply: '', finalCheck: { action: 'stop', reason: 'ticket_assigned_to_human' } });
     expect(result.customerReply).toContain('FACT-WORKFLOW');
   });
 
@@ -205,7 +207,7 @@ describe('customer updates steered into a live Pi session', () => {
       channel.push([update(`messaging:burst-${n++}`, `More FACT-B${n}`)]);
       return { action: 'revise' };
     } });
-    expect(result).toMatchObject({ reply: '', finalCheck: 'unsettled' });
+    expect(result).toMatchObject({ reply: '', finalCheck: { action: 'revise' } });
     expect(n).toBe(MAX_UPDATE_REVISIONS + 1);
   });
 
@@ -220,7 +222,7 @@ describe('customer updates steered into a live Pi session', () => {
           channel.push([update('messaging:real-question', 'My billing shows two charges. FACT-BILLING')]);
           return { action: 'revise' };
         }
-        return { action: 'deliver' };
+        return { action: 'deliver', plan };
       } });
     expect(sdk.sessions).toHaveLength(1);
     expect(sdk.sessions[0].prompts[0]).toContain('FACT-BILLING');

@@ -41,6 +41,24 @@ pnpm --dir apps/pi-agent build
 docker compose -f deploy/compose.yaml up --build
 ```
 
+### Running the Worker directly
+
+Export all eight required settings or put them in `apps/pi-agent/.env` when running the commands below.
+
+| Service | Required settings |
+| --- | --- |
+| PostgreSQL | `DATABASE_URL` |
+| OpenConnector | `CASEWORK_OPENCONNECTOR_MCP_URL`, `CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME` |
+| Browser Relay | `CASEWORK_BROWSER_RELAY_URL`, `CASEWORK_BROWSER_RELAY_API_KEY` |
+| Zendesk | `ZENDESK_BASE_URL`, `ZENDESK_EMAIL`, `ZENDESK_API_TOKEN` |
+
+The Worker fills unset environment variables from the working directory's `.env`, then loads overrides from `/app/credentials.env` if present. Quote any value that contains `#`; unquoted, the rest of the line is read as a comment. Startup lists every missing required setting and exits with status 1.
+
+```bash
+pnpm --dir apps/pi-agent build
+pnpm --dir apps/pi-agent start
+```
+
 ### Read-only investigation evaluation
 
 After building Pi Agent, run `pnpm --dir apps/pi-agent eval:investigation education`
@@ -59,11 +77,11 @@ latency to decide whether a change is ready for production.
 
 ## Production & Deployment (`deploy/`)
 
-- **Release Orchestration**: Production runs via `deploy/compose.release.yaml`, managing PostgreSQL, Ingress, Pi-Agent, and Admin. CI deploys the three application images by digest; Compose refuses to start without them, and every container runs the code baked into its image. `deploy/rollback-production.sh` restores the images recorded in `previous-release.env`.
+- **Release Orchestration**: Production runs via `deploy/compose.release.yaml`, managing PostgreSQL, Ingress, Pi-Agent, and Admin. CI deploys the three application images by digest; Compose refuses to start without them, and every container runs the code baked into its image. `deploy/rollback-production.sh` restores the images recorded in `previous-release.env` only if that file declares `CASEWORK_RELEASE_QUEUE_LAYOUT=operator_mentions` and the target schema heads match the live database.
 - **Deploy Tags**: Every successful production deploy tags its commit `deploy-YYYY-MM-DD-<short sha>` (Beijing date), so `git checkout deploy-2026-10-03-7bd1bc4` shows exactly what ran. Tags are not moved or reused.
 - **Worker Reasoning**: `apps/pi-agent` operates as the primary concurrency worker, consuming admissions from PostgreSQL, executing tool calls via the MCP Mesh, and delivering replies through the Zendesk Browser Relay.
 - **Tool Boundary**: OpenConnector is the sole read-only investigation gateway (including Zendesk, Dify DB, SigNoz, source, docs, GitHub MCP, and approved native providers). Zendesk Browser Relay is the separate and only public-reply write path; Gmail is excluded.
-- **Zero-Secret Boundary**: Production credentials are mount-injected via `/run/casework-credentials/credentials.env` and never committed to the repository. The Admin console allows hot-updating model endpoints and tokens without container rebuilds.
+- **Zero-Secret Boundary**: Production credentials are mounted at `/app/credentials.env` in the Worker and `/run/casework-credentials/credentials.env` in Admin and never committed to the repository. The Admin console allows hot-updating model endpoints and tokens without container rebuilds.
 - **Configuration**: Deployment settings and secrets live only in the GitHub `production` environment (variables `ZENDESK_SUBDOMAIN`, `ZENDESK_EMAIL`, `CASEWORK_OPENCONNECTOR_MCP_URL`, `CASEWORK_LOG_SYNC_ENABLED`, `CASEWORK_REUSE_TOOL_CONFIG`, `HC_CLIENT_URL`; secrets `OPENCONNECTOR_RUNTIME_TOKEN`, `ZENDESK_API_TOKEN`, `ZENDESK_MESSAGING_WEBHOOK_SECRET`, `ZENDESK_BROWSER_RELAY_API_KEY`, `ZENDESK_TICKET_EVENTS_WEBHOOK_SECRET`, `FEISHU_WEBHOOK_URL`, `HC_CLIENT_API_KEY`). The model, its endpoint and API key are set only on the Admin 模型配置 page; there is no default model in code. `runtime.env` and `credentials.env` on the server are generated, and a rollback reuses them.
 - **Feishu Alerts**: Human-takeover and failure alerts go to the Feishu bot in `FEISHU_WEBHOOK_URL`. Alerts are disabled when it is unset.
 - **Webhook Signatures**: Every Ingress webhook verifies the Zendesk HMAC signature. The legacy `/webhook/zendesk` route uses `ZENDESK_CLASSIC_WEBHOOK_SECRET`; while that is unset, the route rejects every request with 401.

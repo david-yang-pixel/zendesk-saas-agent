@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
@@ -57,19 +55,9 @@ class DatabaseReadiness:
             return False
 
 
-async def session_scope(
-    factory: async_sessionmaker[AsyncSession],
-) -> AsyncIterator[AsyncSession]:
-    """Yield one session; callers decide transaction boundaries."""
-
-    async with factory() as session:
-        yield session
-
-
 __all__ = [
     "SCHEMA_HEAD",
     "DatabaseReadiness",
     "create_engine",
     "create_session_factory",
-    "session_scope",
 ]

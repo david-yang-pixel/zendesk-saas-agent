@@ -152,7 +152,7 @@ interface CustomerMessage extends ReadCustomerMessage {
   requestsHuman: boolean;
 }
 
-interface ConversationCoverage {
+export interface ConversationCoverage {
   pendingCursors: ReadonlySet<string>;
   coveredCursors: ReadonlySet<string>;
 }
@@ -189,7 +189,7 @@ function resumeNoteIndex(events: any[], resume: HandoffResume | null | undefined
   ));
 }
 
-interface TicketDetails {
+export interface TicketDetails {
   message: string;
   conversationContext: string;
   ticketUpdatedAt?: string;

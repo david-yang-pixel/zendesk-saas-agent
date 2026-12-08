@@ -11,13 +11,12 @@ if (!Number.isSafeInteger(ticketId) || ticketId <= 0) {
 }
 const credentialsPath = process.env.CASEWORK_CREDENTIALS_FILE || '/app/credentials.env';
 if (existsSync(credentialsPath)) dotenv.config({ path: credentialsPath });
-const token = process.env.CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME || process.env.OPENCONNECTOR_RUNTIME_TOKEN;
+const mcpUrl = process.env.CASEWORK_OPENCONNECTOR_MCP_URL;
+if (!mcpUrl) throw new Error('CASEWORK_OPENCONNECTOR_MCP_URL is required');
+const token = process.env.CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME;
 if (!token) throw new Error('OpenConnector runtime token is not configured');
 
-const config = createOpenConnectorServiceConfig(
-  process.env.CASEWORK_OPENCONNECTOR_MCP_URL || 'https://open-connector.yyg066340.workers.dev/mcp',
-  token,
-);
+const config = createOpenConnectorServiceConfig(mcpUrl, token);
 const tools = await discoverOpenConnectorTools(config);
 const byName = (name) => {
   const tool = tools.find(item => item.name === name);

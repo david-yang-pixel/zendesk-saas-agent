@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { expect, it, vi } from 'vitest';
+import type { AgentRunOptions } from './agent.js';
 import { publicDeliveryIdsInBody } from './relay.js';
 
 const external = vi.hoisted(() => ({
   events: [] as Record<string, unknown>[],
   directoryRefreshes: [] as unknown[],
-  runAgent: vi.fn(async ({ customerMessage }: { customerMessage: string }) => ({
+  runAgent: vi.fn(async ({ customerMessage, finalCheck }: AgentRunOptions) => ({
+    finalCheck: await finalCheck!([]),
     reply: `Answer to ${customerMessage}`,
     trace: { toolCalls: [], finalReply: `Answer to ${customerMessage}` },
   })),
@@ -58,18 +60,18 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
     };
   }
 
-  async function enqueue(cursor: string, sequence: number) {
+  async function enqueue(cursor: string, sequence: number, eventId: string = randomUUID(), expectedEventId = cursor) {
     const jobId = randomUUID();
     await db.query(`
       INSERT INTO events (event_id, ticket_id, occurred_at, source, customer_origin, event_type, message_id, customer_seq, payload)
       VALUES ($1, $2, NOW(), 'test', 'customer', 'ticket.updated', $3, $4, '{}')
-    `, [jobId, ticketId, cursor, sequence]);
+    `, [eventId, ticketId, cursor, sequence]);
     await db.query('UPDATE ticket_states SET latest_customer_seq = $2 WHERE ticket_id = $1', [ticketId, sequence]);
     await db.query(`
       INSERT INTO case_jobs (job_id, session_id, event_id, expected_event_id, ticket_id, generation, status,
         config_revision, root_model_config_id, child_model_config_ids, model_digest, skill_digest, tool_digest)
-      VALUES ($1, $1, $1, $2, $3, 1, 'queued', 'test', 'test', '[]', 'test', 'test', 'test')
-    `, [jobId, cursor, ticketId]);
+      VALUES ($1, $1, $4, $2, $3, 1, 'queued', 'test', 'test', '[]', 'test', 'test', 'test')
+    `, [jobId, expectedEventId, ticketId, eventId]);
     return jobId;
   }
 
@@ -91,6 +93,10 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
       INSERT INTO ticket_states (ticket_id) VALUES (5691);`);
     vi.stubEnv('DATABASE_URL', dbUrl.toString());
     vi.stubEnv('SERVICE_PORT', '0');
+    vi.stubEnv('CASEWORK_OPENCONNECTOR_MCP_URL', 'https://connector.example/mcp');
+    vi.stubEnv('ZENDESK_BASE_URL', 'https://example.zendesk.com');
+    vi.stubEnv('ZENDESK_EMAIL', 'agent@example.test');
+    vi.stubEnv('ZENDESK_API_TOKEN', 'test-token');
     vi.stubEnv('CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME', 'test');
     vi.stubEnv('CASEWORK_BROWSER_RELAY_URL', 'https://relay.example');
     vi.stubEnv('CASEWORK_BROWSER_RELAY_API_KEY', 'test-relay-key');
@@ -145,7 +151,8 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
     expect(external.runAgent).toHaveBeenCalledWith(expect.objectContaining({ customerMessage: submittedForm }));
     expect(outbound[0].body.startsWith('Answer to ' + submittedForm)).toBe(true);
     expect(publicDeliveryIdsInBody(outbound[0].body)).toEqual([firstPermit.delivery_id]);
-    const followUp = await enqueue('messaging:follow-up', 2);
+    // The worker must route this customer follow-up by its persisted flag even with mention-looking IDs.
+    const followUp = await enqueue('messaging:follow-up', 2, 'mention:1', 'mention:1');
     await stopWorker();
     stopWorker = undefined;
 
@@ -165,6 +172,12 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
     external.events.push({ id: 'verified-remote-message', created_at: postedAt!, public: true,
       author: { type: 'agent', id: 'browser-relay-operator' }, content: { text: outbound[0].body } });
     await db.query('UPDATE public_deliveries SET next_check_at = NOW() WHERE job_id = $1', [first]);
+    await waitFor(async () => expect(await row('public_deliveries', first)).toMatchObject({ status: 'sent' }));
+    // The coalescing update writes updated_at and the delayed available_at in one statement.
+    const deferred = await db.query(`SELECT status, available_at >= updated_at + interval '10 seconds' AS delayed
+      FROM case_jobs WHERE job_id = $1`, [followUp]);
+    expect(deferred.rows).toEqual([{ status: 'queued', delayed: true }]);
+    await db.query('UPDATE case_jobs SET available_at = NOW() WHERE job_id = $1', [followUp]);
     await waitFor(async () => expect(await row('public_deliveries', followUp)).toMatchObject({ status: 'sent' }));
     expect(outbound).toHaveLength(2);
     expect(outbound[1].body).toMatch(/^Answer to Still broken\./);

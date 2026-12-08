@@ -16,6 +16,7 @@ const mocked = vi.hoisted(() => ({
   splitReviewText: false,
   fileHook: undefined as ((event: any) => any) | undefined,
   loaderOptions: undefined as any,
+  abort: vi.fn(),
   dispose: vi.fn(),
   results: new Map<string, any>(),
 }));
@@ -48,6 +49,8 @@ vi.mock('@earendil-works/pi-coding-agent', () => ({
         mocked.messages.push({ role: 'assistant', content: [{ type: 'text', text: mocked.initialText ??
           '=== INTERNAL NOTE ===\nEvidence checked.\n=== CUSTOMER REPLY ===\nHello, here is what we verified.' }] });
       },
+      clearQueue() {},
+      abort: mocked.abort,
       dispose: mocked.dispose,
     } };
   },
@@ -72,6 +75,7 @@ vi.mock('./project-skills.js', () => ({
 }));
 
 import { runPiSupportAgent, type AgentTracePayload } from './agent.js';
+import { ModelTurnTimeout } from './model-turn-watchdog.js';
 import { buildInternalDraftBody } from './internal-draft-delivery.js';
 const external: CustomTool = { name: 'execute_action', label: '', description: '', promptSnippet: '', parameters: {},
   execute: async id => mocked.results.get(id) ?? { ok: true, data: { content: 'Current dated policy body.' } } };
@@ -90,6 +94,7 @@ const options = { ticketId: 3726, customerMessage: 'Check the education offer an
 beforeEach(() => {
   mocked.messages = []; mocked.prompts = []; mocked.tools = []; mocked.results.clear();
   mocked.subscriber = undefined; mocked.initial = undefined; mocked.recovery = undefined;
+  mocked.abort.mockReset();
   mocked.initialText = undefined;
   mocked.review = undefined; mocked.reviewText = undefined; mocked.rawReviewText = undefined; mocked.fixText = undefined; mocked.dispose.mockClear();
   mocked.reviewDecision = { approved: true, claimMode: 'qualified', answersLatestQuestion: true, requestsOnlyMissingDetails: true, usesApplicableEvidence: true };
@@ -220,8 +225,17 @@ describe('Pi Agent evidence continuation and delivery', () => {
   it('answers a complete thank-you without initializing a model or investigating', async () => {
     const result = await runPiSupportAgent({ ...options, publicReplyAllowed: true,
       customerMessage: 'Perfect I should be able to work with that. Thank you' });
+    expect(result).not.toHaveProperty('finalCheck');
     expect(result.customerReply).toBe("You're welcome!");
     expect(result.trace.toolCalls).toEqual([]);
+    expect(mocked.prompts).toEqual([]);
+  });
+  it('returns the final-check decision from the greeting shortcut', async () => {
+    const decision = { action: 'deliver' as const, plan: { messages: [{ cursors: ['zendesk:1'] }], startingSeq: 7n } };
+    const finalCheck = vi.fn(async () => decision);
+    const result = await runPiSupportAgent({ ...options, publicReplyAllowed: true, customerMessage: 'Hello!', finalCheck });
+    expect(finalCheck).toHaveBeenCalledExactlyOnceWith([]);
+    expect(result.finalCheck).toBe(decision);
     expect(mocked.prompts).toEqual([]);
   });
   it('answers a Japanese language request directly in Japanese without tool calls', async () => {
@@ -350,6 +364,28 @@ describe('Pi Agent evidence continuation and delivery', () => {
     mocked.splitReviewText = true;
     expect((await runPiSupportAgent(options)).customerReply).toContain('Additional reviewed next step.');
   });
+  it('surfaces a model turn timeout during the first prompt as ModelTurnTimeout', async () => {
+    vi.useFakeTimers();
+    try {
+      mocked.initial = () => new Promise<void>(resolve => {
+        // The SDK settles the pending prompt when the session aborts.
+        mocked.abort.mockImplementationOnce(resolve);
+        mocked.subscriber?.({ type: 'turn_start' });
+      });
+      const run = runPiSupportAgent(options);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocked.prompts).toHaveLength(1);
+      expect(mocked.abort).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(60_001);
+      expect(mocked.abort).toHaveBeenCalledOnce();
+      await expect(run).rejects.toBeInstanceOf(ModelTurnTimeout);
+      await expect(run).rejects.not.toHaveProperty('name', 'AbortError');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not deliver the first draft when the review is cancelled', async () => {
     const controller = new AbortController();
     mocked.review = async () => { controller.abort(); };
