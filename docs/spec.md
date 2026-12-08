@@ -164,7 +164,12 @@ Per job:
    session (`session.steer`), keeping the investigation; it reaches the model
    after the current tool calls. A message counts as read only when it entered
    the model context, and a draft records exactly the messages it saw. Reply
-   language follows the latest consumed message.
+   language follows the latest consumed message. If shutdown interrupts the
+   investigation before the monitor records a stop reason, the worker uses
+   existing message coverage to check for a successor without rereading Zendesk.
+   It then records the run as `cancelled` with reason `processing_interrupted`.
+   After restart, the successor runs the usual preflight checks, including the
+   check for a human request received during shutdown.
 8. **Final check** (inside the live session, before a draft may leave it):
    reread the ticket under the same rules. Unread messages are added to the
    session and the draft is revised and reviewed again (at most three
@@ -191,8 +196,8 @@ Per job:
      the identified messages it observed and checks for a successor before
      ending the job. A matching receipt commits coverage for the exact messages
      read and checks for a successor under the same ticket lock, even if the
-     sending worker's lease has ended. After an
-     interruption the worker checks Zendesk for the opaque marker on a public
+     sending worker's lease has ended. To reconcile an interrupted public send,
+     the worker checks Zendesk for the opaque marker on a public
      staff message. Newer customer messages retain their pending state.
      An uncertain outcome pauses automated public replies for that ticket
      and alerts support. Reconciliation reads history without resending.

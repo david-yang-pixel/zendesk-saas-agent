@@ -117,6 +117,32 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     )).rows;
   }
 
+  it('does not claim a successor while the interrupted job still has a pending public delivery', async () => {
+    const ticketId = await createTicket();
+    const source = await addJob(ticketId, 'running');
+    await admitMessage(ticketId, 'zendesk:pending');
+    await pool.query(`
+      INSERT INTO public_deliveries (job_id, ticket_id, delivery_id, status, messages, reply_body, started_at, next_check_at)
+      VALUES ($1, $2, $3, 'pending', '[{"cursors":["zendesk:pending"]}]', 'Answer', NOW(), NOW() + interval '2 minutes')
+    `, [source.job_id, ticketId, randomUUID()]);
+    const successor = await ensureSuccessor(pool, source, { ...successorOptions, reason: 'processing_interrupted' });
+    expect(successor).not.toBeNull();
+    await pool.query("UPDATE case_jobs SET status = 'cancelled' WHERE job_id = $1", [source.job_id]);
+    await pool.query('UPDATE case_jobs SET available_at = NOW() WHERE job_id = $1', [successor]);
+
+    // Other suites enqueue jobs concurrently. Scope this claim session to our ticket.
+    const claimPool = new pg.Pool({ connectionString: pool.options.connectionString, max: 1 });
+    try {
+      await claimPool.query(`CREATE TEMP VIEW case_jobs AS SELECT * FROM public.case_jobs WHERE ticket_id = ${ticketId}`);
+      expect(await claimNextJob(claimPool, workerId)).toBeNull();
+      await pool.query(`UPDATE public_deliveries SET status = 'sent', confirmed_at = NOW(),
+        receipt = '{"message_id":"sent-reply"}', next_check_at = NULL WHERE job_id = $1`, [source.job_id]);
+      expect(await claimNextJob(claimPool, workerId)).toMatchObject({ job_id: successor });
+    } finally {
+      await claimPool.end();
+    }
+  });
+
   it('ensureSuccessor queues a successor 10 seconds out for an unanswered message', async () => {
     const ticketId = await createTicket();
     const source = await addJob(ticketId, 'running');

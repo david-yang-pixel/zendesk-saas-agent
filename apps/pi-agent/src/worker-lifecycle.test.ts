@@ -462,22 +462,29 @@ it.each([
   expect(vi.mocked(queue.ensureSuccessor).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(endJob).mock.invocationCallOrder[0]);
 });
 
-it('queues observed messages after an in-flight abort for a new customer message and stays cancelled', async () => {
+it('ends an abort without a stop reason as processing_interrupted after queueing a successor, without rereading the ticket', async () => {
   vi.useFakeTimers();
   const abortController = new AbortController();
   const h = interceptionHarness({
     runAgent: async () => {
       abortController.abort();
-      const err = new Error('aborted'); err.name = 'AbortError'; throw err;
+      throw new DOMException('aborted', 'AbortError');
     },
   });
-  await runCustomerJob(claimedJob(ticket5352Job), abortController, h.deps);
+  const readTicket = vi.spyOn(h.deps, 'readTicket');
+  const job = claimedJob(ticket5352Job);
+  const reason = 'processing_interrupted';
+  await runCustomerJob(job, abortController, h.deps);
+  expect(readTicket).toHaveBeenCalledTimes(1);
   expectCancelledNotFailed(h);
   expect(h.sendAlert).not.toHaveBeenCalled();
-  expect(queue.ensureSuccessor).toHaveBeenCalledWith(h.deps.pool, claimedJob(ticket5352Job), {
-    reason: 'customer_conversation_changed_during_processing', observed: afterReasoning.readCustomerMessages,
-    lease: { workerId: 'worker-test', attempt: 1 },
-  });
+  expect(queue.ensureSuccessor).toHaveBeenCalledOnce();
+  expect(vi.mocked(queue.ensureSuccessor).mock.calls[0]).toStrictEqual([
+    h.deps.pool, job, { reason, lease: { workerId: 'worker-test', attempt: 1 } },
+  ]);
+  expect(recordRun).toHaveBeenCalledWith(h.deps.pool, job, expect.objectContaining({ status: 'cancelled', reason }));
+  expect(endJob).toHaveBeenCalledWith(h.deps.pool, job, 'cancelled', reason);
+  expect(vi.mocked(queue.ensureSuccessor).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(endJob).mock.invocationCallOrder[0]);
 });
 
 it('hands a human request found by the worker to the handoff queue and cancels the job', async () => {

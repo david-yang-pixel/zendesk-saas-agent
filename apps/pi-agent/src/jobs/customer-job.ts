@@ -222,42 +222,15 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       } catch (agentErr: any) {
         if (abortController.signal.aborted || agentErr.name === 'AbortError') {
           console.warn(`[Worker] 🚨 Job ${job.job_id} for ticket #${job.ticket_id} was aborted in-flight.`);
-          // An explicit handoff, takeover or assignment needs no re-read.
           if (state.stop) {
             await finishStopped(state.stop.reason, execution.trace, state.stop.details);
             return;
           }
-          const freshCoverage = await loadCustomerCoverage(pool, job.ticket_id);
-          const freshDetails = await deps.readTicket(job.ticket_id, { coverage: freshCoverage, eligibility: true });
-          if (freshDetails.staffAnsweredCursors?.length) await recordStaffCoverage(pool, job.ticket_id, freshDetails.staffAnsweredCursors);
-          if (freshDetails.hasRequestedHuman) {
-            const humanReason = `模式 B 人工优先保护：推理中途检测到客户转人工诉求，旧答复已即时打断并移交人工。`;
-            if (await handOffToHuman(deps, job, freshDetails, humanReason) === 'superseded') return;
-            await recordRun(pool, job, {
-              status: 'cancelled',
-              startedAt,
-              trace: execution.trace,
-              delivery: null,
-              reason: humanReason,
-            });
-            await endJob(pool, job, 'cancelled', humanReason);
-            return;
-          } else {
-            const changed = freshDetails.lastEventId !== initialDetails.lastEventId ||
-              freshDetails.message !== initialDetails.message || freshCoverage.pending.some(({ seq, cursor }) =>
-                seq > coverage.latestSeq && (!cursor || !state.contextCursors.has(cursor)));
-            const reason = changed ? 'customer_conversation_changed_during_processing' : 'processing_interrupted';
-            await ensureSuccessor(pool, job, { reason, lease, observed: changed ? freshDetails.readCustomerMessages : undefined });
-            await recordRun(pool, job, {
-              status: 'cancelled',
-              startedAt,
-              trace: execution.trace,
-              delivery: null,
-              reason,
-            });
-            await endJob(pool, job, 'cancelled', reason);
-            return;
-          }
+          const reason = 'processing_interrupted';
+          await ensureSuccessor(pool, job, { reason, lease });
+          await recordRun(pool, job, { status: 'cancelled', startedAt, trace: execution.trace, delivery: null, reason });
+          await endJob(pool, job, 'cancelled', reason);
+          return;
         }
         throw agentErr;
       }
