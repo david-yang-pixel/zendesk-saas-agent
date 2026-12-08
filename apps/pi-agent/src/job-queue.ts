@@ -317,8 +317,8 @@ async function ensureSuccessorLocked(client: pg.PoolClient, source: TicketJob, o
   `, [jobId, `session-${jobId}`, eventId, pending.rows[0].message_id || eventId, generation, sourceId, ticketId]);
   if (!successor.rows.length) throw new Error(`Source job ${sourceId} not found for ticket #${ticketId}`);
   const successorId = successor.rows[0].job_id;
-  // A concurrent writer can take the queued slot without using the ticket lock.
-  // Its job keeps its original event, so discard the unused event from this attempt.
+  // Defensive: every queued-job writer holds the ticket lock, but if the queued slot
+  // is taken anyway, that job keeps its own event, so discard this attempt's event.
   if (successorId !== jobId) await client.query('DELETE FROM events WHERE event_id = $1', [eventId]);
   return successorId;
 }

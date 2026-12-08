@@ -77,7 +77,6 @@ services:
     image: ${CASEWORK_ADMIN_IMAGE:?set it to a digest-pinned image reference}
     environment:
       <<: *common-environment
-      CASEWORK_TOOL_PROBE_ENDPOINTS: ${CASEWORK_TOOL_PROBE_ENDPOINTS:-}
       # The Tools page probes the relay with the same key Pi Agent delivers with.
       CASEWORK_BROWSER_RELAY_API_KEY: ${CASEWORK_BROWSER_RELAY_API_KEY:-}
       CASEWORK_OPENCONNECTOR_MCP_URL: ${CASEWORK_OPENCONNECTOR_MCP_URL:-https://open-connector.yyg066340.workers.dev/mcp}

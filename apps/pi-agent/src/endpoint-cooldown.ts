@@ -152,8 +152,8 @@ async function settleRunningJob(
         await recordEndedRuns(client, [queued.job_id], 'cancelled', 'stale_ticket_generation');
       }
     }
-    // The legacy interception path can insert a successor without the ticket lock.
-    // Recover the unique-index race and reconsider that successor under its row lock.
+    // Defensive: if a queued successor already holds the ticket's queued slot,
+    // recover the unique-index conflict and reconsider that successor under its row lock.
     await client.query('SAVEPOINT model_quota_requeue');
     try {
       await client.query(`

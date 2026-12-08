@@ -76,7 +76,6 @@ async function main() {
     jobId: string;
     ticketId: number;
     abortController: AbortController;
-    startedAt: number;
     completion?: Promise<void>;
   }
   const activeJobs = new Map<string, ActiveJobContext>();
@@ -206,7 +205,6 @@ async function main() {
         jobId: job.job_id,
         ticketId: job.ticket_id,
         abortController,
-        startedAt: Date.now(),
       };
       activeJobs.set(job.lease_owner, jobContext);
 

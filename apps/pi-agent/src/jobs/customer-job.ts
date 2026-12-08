@@ -84,7 +84,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
 
   const lease = { workerId: job.lease_owner, attempt: job.attempts };
   try {
-    // Guard 1: Has this ticket already been transferred to human in database?
+    // A ticket already handed to a person is never processed.
     const isHumanInDb = await isHumanCancelled(pool, job.ticket_id);
     if (isHumanInDb) {
       const alertNote = '模式 B 人工优先保护：该工单此前已转人工客服，AI 坚决不介入。';
