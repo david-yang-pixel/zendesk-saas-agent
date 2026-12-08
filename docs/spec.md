@@ -212,9 +212,10 @@ Per job:
    - Mention job: an idempotent internal note through the Zendesk API, marked
      `[DIFY_AI_AGENT_DRAFT:<job_id>]` and recorded in
      `internal_draft_deliveries`.
-10. **Outcome**. Every job the worker ends has a row in `run_records` with
+10. **Outcome**. Every job the worker ends writes a row in `run_records` with
     its terminal status and any available trace, rounds, tokens, tool calls
-    and delivery result. For a confirmed or uncertain public send, the delivery
+    and delivery result. This write is best-effort: if it fails, the error is
+    logged and the job still ends with its own status. For a confirmed or uncertain public send, the delivery
     transaction stores the outcome and the worker adds the trace afterward.
     Jobs that exhaust their lease attempts or are cancelled during a model
     quota pause get a minimal record with the status
