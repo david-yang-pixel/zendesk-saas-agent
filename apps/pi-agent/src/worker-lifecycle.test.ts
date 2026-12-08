@@ -8,7 +8,7 @@ import * as internalDraft from './internal-draft-delivery.js';
 import * as queue from './job-queue.js';
 import { runCustomerJob } from './jobs/customer-job.js';
 import { runMentionJob } from './jobs/mention-job.js';
-import { finish, type TerminalStatus } from './jobs/finish.js';
+import { finish, recordPublicDeliveryTrace, type TerminalStatus } from './jobs/finish.js';
 import type { ClaimedJob, JobDeps, TicketRead } from './jobs/types.js';
 import { parseModelConfig } from './model-config.js';
 import * as ticketContext from './ticket-context.js';
@@ -428,6 +428,7 @@ function expectCancelledNotFailed(h: ReturnType<typeof interceptionHarness>) {
   expect(endsWithStatus('cancelled')).toHaveLength(1);
   expect(endsWithStatus('failed')).toHaveLength(0);
   expect(finish).toHaveBeenCalledTimes(1);
+  expect(recordPublicDeliveryTrace).not.toHaveBeenCalled();
   expect(finish).toHaveBeenCalledWith(h.deps.pool, expect.anything(), expect.objectContaining({ status: 'cancelled' }));
   expect(h.sendAlert).not.toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringContaining('失败警告') }));
   expect(vi.getTimerCount()).toBe(0);
@@ -606,7 +607,8 @@ it('waits when there is no identifiable unanswered customer input', async () => 
     runAgent,
   });
   await runCustomerJob(claimedJob({ job_id: 'form-job', ticket_id: 5691, attempts: 1 }), new AbortController(), deps);
-  expect(finish).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'form-job' }), expect.objectContaining({ status: 'awaiting_customer', delivery: null }));
+  expect(finish).toHaveBeenCalledExactlyOnceWith(deps.pool, expect.objectContaining({ job_id: 'form-job' }), expect.objectContaining({ status: 'awaiting_customer', delivery: null }));
+  expect(vi.mocked(finish).mock.calls[0][2].reason).toBeUndefined();
   expect(runAgent).not.toHaveBeenCalled();
 });
 
