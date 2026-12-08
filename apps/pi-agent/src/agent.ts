@@ -23,7 +23,7 @@ import { ModelTurnWatchdog } from './model-turn-watchdog.js';
 import { ModelFileInputs } from './model-files.js';
 import {
   formatCustomerUpdates, newUpdateBatchId, updateBatchIdsOf,
-  type CustomerUpdate, type CustomerUpdateChannel, type FinalCheck,
+  type CustomerUpdate, type CustomerUpdateChannel, type FinalCheck, type FinalCheckDecision,
 } from './customer-updates.js';
 
 import { createCompactionExtension, type CompactionRecord } from './context-compaction.js';
@@ -128,8 +128,7 @@ export interface AgentRunResult {
   /** Cursors of customer updates that were in the model context of the final draft. */
   consumedUpdateCursors?: string[];
   /** Outcome of the Worker's final check; absent when no check was supplied. */
-  finalCheck?: 'passed' | 'unsettled' | 'stopped';
-  stopReason?: string;
+  finalCheck?: FinalCheckDecision;
 }
 
 export function supportsExplicitReasoningEffort(baseUrl: string): boolean {
@@ -598,13 +597,13 @@ export async function runPiSupportAgent(options: AgentRunOptions): Promise<Agent
     };
     options.onTrace?.(trace);
     // A greeting needs no model run unless the customer has since written more.
-    const decision = options.finalCheck ? await options.finalCheck([]) : { action: 'deliver' as const };
-    if (decision.action === 'stop') {
-      return { reply: '', customerReply: acknowledgement, trace, consumedUpdateCursors: [], finalCheck: 'stopped', stopReason: decision.reason };
+    const decision = await options.finalCheck?.([]);
+    if (decision?.action === 'stop') {
+      return { reply: '', customerReply: acknowledgement, trace, consumedUpdateCursors: [], finalCheck: decision };
     }
-    if (decision.action === 'deliver') {
+    if (!decision || decision.action === 'deliver') {
       return { reply, customerReply: acknowledgement, internalNote: 'Conversational acknowledgement; no account or product claims and no business evidence required.', trace,
-        consumedUpdateCursors: [], ...(options.finalCheck ? { finalCheck: 'passed' as const } : {}) };
+        consumedUpdateCursors: [], ...(decision ? { finalCheck: decision } : {}) };
     }
     // Revise: the new messages are queued on the channel and enter the first model prompt below.
   }
@@ -952,12 +951,11 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
     // of the revised draft with the evidence collected so far.
     let reviewError: unknown;
     let checkOutcome: AgentRunResult['finalCheck'];
-    let stopReason: string | undefined;
     let reviewedVersion = -1;
     const runStopped = () => Boolean(signal.aborted || getTerminalAssistantError(session.messages));
     try {
       for (let round = 0; !runStopped(); round++) {
-        if (round > MAX_UPDATE_REVISIONS + 1) { checkOutcome = 'unsettled'; break; }
+        if (round > MAX_UPDATE_REVISIONS + 1) { checkOutcome = { action: 'revise' }; break; }
         if (reviewedVersion !== consumptionVersion) {
           if (idleBatches.length) await sendPrompt(withUpdates(CUSTOMER_UPDATE_REVISION_PROMPT));
           const versionAtReview = consumptionVersion;
@@ -980,9 +978,10 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
         }
         if (!options.finalCheck || runStopped()) break;
         const decision = await options.finalCheck(consumedCursors(consumedAtLastAnswer));
-        if (decision.action === 'deliver') { checkOutcome = 'passed'; break; }
-        if (decision.action === 'stop') { checkOutcome = 'stopped'; stopReason = decision.reason; break; }
-        if (round >= MAX_UPDATE_REVISIONS) { checkOutcome = 'unsettled'; break; }
+        if (decision.action !== 'revise' || round >= MAX_UPDATE_REVISIONS) {
+          checkOutcome = decision;
+          break;
+        }
         await sendPrompt(withUpdates(CUSTOMER_UPDATE_REVISION_PROMPT));
         // The revision is a new draft; review it before the next check.
         reviewedVersion = -1;
@@ -1003,11 +1002,11 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
     // validation fails. The Worker records this trace as a failed run.
     emitTraceOnce(trace);
     const consumedUpdateCursors = consumedCursors(consumedAtLastAnswer);
-    if (checkOutcome === 'stopped' || checkOutcome === 'unsettled') {
+    if (checkOutcome?.action === 'stop' || checkOutcome?.action === 'revise') {
       // No public reply leaves this run; keep the draft for the record only.
       return {
         reply: '', customerReply: extractDualTrackOutputs(finalAnswer).customerReply.trim(), trace,
-        consumedUpdateCursors, finalCheck: checkOutcome, ...(stopReason ? { stopReason } : {}),
+        consumedUpdateCursors, ...(options.finalCheck ? { finalCheck: checkOutcome } : {}),
       };
     }
 

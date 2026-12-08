@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { AgentTracePayload } from './agent.js';
+import type { AgentRunOptions, AgentTracePayload } from './agent.js';
 import { HumanAlertTracker } from './alerts.js';
 import { readWorkerConfig } from './config.js';
 import * as cooldown from './endpoint-cooldown.js';
@@ -219,6 +219,26 @@ it('clears the heartbeat when a duplicate-reply guard cancels before analysis', 
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it('delivers with the plan returned by the final check without checking again', async () => {
+  const cursors = ['zendesk:42'];
+  const occurredAt = '2026-12-02T07:24:00Z';
+  const deps = testDeps({
+    pool: testPool({ query: vi.fn(async () => ({ rows: [{ latest_customer_seq: '9' }] })) }),
+    readTicket: vi.fn(ticketReader(async () => ({
+      readCustomerMessages: [{ cursors, occurredAt }],
+      unrepliedMessages: [{ cursors, occurredAt, text: 'Hello', requestsHuman: false, attachments: [] }],
+    }))),
+    runAgent: async opts => ({ reply: 'Hello!', customerReply: 'Hello!', trace: agentTrace(), finalCheck: await opts.finalCheck!([]) }),
+  });
+  vi.mocked(queue.deliverWithCustomerCoverage).mockResolvedValue({
+    outcome: 'delivered', deliveryId: 'id', delivery: {}, jobStatus: 'completed',
+  });
+  await runCustomerJob(claimedJob({ job_id: 'customer', ticket_id: 42 }), new AbortController(), deps);
+  expect(deps.readTicket).toHaveBeenCalledTimes(2);
+  expect(queue.deliverWithCustomerCoverage).toHaveBeenCalledExactlyOnceWith(deps.pool,
+    expect.objectContaining({ messages: [{ cursors, occurredAt }], startingSeq: 9n }), expect.any(Function));
+});
+
 it('uses two context reads before delivering a customer-origin public reply', async () => {
   vi.useFakeTimers();
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -238,7 +258,8 @@ it('uses two context reads before delivering a customer-origin public reply', as
   const deps = testDeps({
     pool: testPool({ query }),
     readTicket: ticketReader(getTicketDetails),
-    runAgent: async () => ({
+    runAgent: async opts => ({
+      finalCheck: await opts.finalCheck!([]),
       reply: 'safe reply', customerReply: 'safe reply', trace: agentTrace(),
     }),
     config: relayConfig('test', 'test'),
@@ -371,7 +392,7 @@ function interceptionHarness(overrides: Partial<JobDeps> = {}) {
   const deps = testDeps({
     pool: testPool(db.pool),
     readTicket: ticketReader(getTicketDetails),
-    runAgent: async () => ({ reply: 'stale reply', customerReply: 'stale reply', trace: agentTrace('stale reply') }),
+    runAgent: async opts => ({ finalCheck: await opts.finalCheck!([]), reply: 'stale reply', customerReply: 'stale reply', trace: agentTrace('stale reply') }),
     sendAlert: spies.sendAlert,
     config: relayConfig('test', 'test'),
     relay: testRelay({ send: spies.sendBrowserRelay }),
@@ -683,7 +704,7 @@ it('ignores empty investigation checkpoints on restore and skips persisting empt
       opts.onCheckpoint?.({
         version: 1, capturedAt: '2026-12-02T07:20:00.000Z', messages: ['messaging:m1'], checks: [], observations: [],
       });
-      return { reply: 'ok', customerReply: 'ok', finalCheck: 'passed' as const, trace: agentTrace() };
+      return { reply: 'ok', customerReply: 'ok', finalCheck: await opts.finalCheck([]), trace: agentTrace() };
     });
     vi.mocked(queue.loadInvestigationCheckpoint).mockResolvedValue({
       version: 1, capturedAt: '2026-12-02T07:10:00.000Z', messages: ['messaging:old'], checks: [], observations: [],
@@ -793,13 +814,13 @@ it('prewarms relay in parallel with public investigation without blocking agent 
       });
     });
     const releaseBrowserRelayPrepare = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: true }));
-    const runAgent = vi.fn(async () => {
+    const runAgent = vi.fn(async (opts: AgentRunOptions) => {
       // Prewarm is already in-flight before agent reasoning runs, without blocking agent start.
       expect(prepareBrowserRelay).toHaveBeenCalledExactlyOnceWith(
         'https://relay.test', 'relay-key', 5868, expect.objectContaining({ signal: expect.any(AbortSignal) }),
       );
       resolvePrewarm({ ok: true, ticket_id: 5868, status: 'prepared' });
-      return { reply: 'done', customerReply: 'done', trace: agentTrace('', 5) };
+      return { finalCheck: await opts.finalCheck!([]), reply: 'done', customerReply: 'done', trace: agentTrace('', 5) };
     });
     vi.mocked(queue.deliverWithCustomerCoverage).mockImplementation(async (_pool, _opts, deliver) => {
       await deliver('d1', 'done');
@@ -854,7 +875,7 @@ it('skips relay prewarm for operator mentions, disabled prewarm flag, or model c
         unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'hi', attachments: [], requestsHuman: false }],
         visibleCustomerCursors: new Set(['messaging:m1']),
       })),
-      runAgent: async () => ({ reply: 'ok', customerReply: 'ok', trace: agentTrace() }),
+      runAgent: async opts => ({ finalCheck: await opts.finalCheck!([]), reply: 'ok', customerReply: 'ok', trace: agentTrace() }),
       config: relayConfig('https://relay.test', 'relay-key', false),
       relay: testRelay({ prepare: prepareBrowserRelay, release: releaseBrowserRelayPrepare }),
     });
@@ -950,7 +971,7 @@ it('releases prewarm on agent error, skips release when relay reported unsupport
     });
     const okDeps = testDeps({
       readTicket: ticketReader(baseDetails),
-      runAgent: async () => ({ reply: 'ok', customerReply: 'ok', trace: agentTrace() }),
+      runAgent: async opts => ({ finalCheck: await opts.finalCheck!([]), reply: 'ok', customerReply: 'ok', trace: agentTrace() }),
       config: relayConfig('https://relay.test', 'relay-key'),
       relay: testRelay({ prepare: vi.fn(async () => { throw new Error('relay unreachable'); }), release: releaseOnOk }),
     });

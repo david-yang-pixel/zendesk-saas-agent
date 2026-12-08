@@ -1,3 +1,4 @@
+import type { FinalCheckDecision } from '../customer-updates.js';
 import type { CustomerCoverage } from '../job-queue.js';
 import type { ReadCustomerMessage } from '../ticket-context.js';
 import type { TicketRead } from './types.js';
@@ -55,8 +56,7 @@ export function judgeBeforeRun(input: {
 }
 
 export interface DeliveryPlan { messages: ReadCustomerMessage[]; startingSeq: bigint }
-export type FinalCheckVerdict =
-  | { action: 'deliver'; plan: DeliveryPlan } | { action: 'revise' } | { action: 'stop'; reason: StopReason };
+export type FinalCheckVerdict = FinalCheckDecision<never> & { reason?: StopReason };
 
 export function judgeFinalCheck(input: {
   humanCancelled: boolean; details: TicketRead; latest: CustomerCoverage;

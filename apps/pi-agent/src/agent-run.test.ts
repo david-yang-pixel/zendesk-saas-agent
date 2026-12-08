@@ -225,8 +225,17 @@ describe('Pi Agent evidence continuation and delivery', () => {
   it('answers a complete thank-you without initializing a model or investigating', async () => {
     const result = await runPiSupportAgent({ ...options, publicReplyAllowed: true,
       customerMessage: 'Perfect I should be able to work with that. Thank you' });
+    expect(result).not.toHaveProperty('finalCheck');
     expect(result.customerReply).toBe("You're welcome!");
     expect(result.trace.toolCalls).toEqual([]);
+    expect(mocked.prompts).toEqual([]);
+  });
+  it('returns the final-check decision from the greeting shortcut', async () => {
+    const decision = { action: 'deliver' as const, plan: { messages: [{ cursors: ['zendesk:1'] }], startingSeq: 7n } };
+    const finalCheck = vi.fn(async () => decision);
+    const result = await runPiSupportAgent({ ...options, publicReplyAllowed: true, customerMessage: 'Hello!', finalCheck });
+    expect(finalCheck).toHaveBeenCalledExactlyOnceWith([]);
+    expect(result.finalCheck).toBe(decision);
     expect(mocked.prompts).toEqual([]);
   });
   it('answers a Japanese language request directly in Japanese without tool calls', async () => {

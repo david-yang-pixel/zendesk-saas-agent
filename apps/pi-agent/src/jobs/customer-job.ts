@@ -1,7 +1,5 @@
 import { describeReadToolDirectory } from '../openconnector.js';
 import { detectCustomerLanguage } from '../reply-policy.js';
-import { readTicketMetadata } from '../ticket-context.js';
-import { CustomerUpdateChannel, type FinalCheckDecision } from '../customer-updates.js';
 import type { InvestigationDigest } from '../investigation-digest.js';
 import {
   completePreviouslySentPublicJob, deferUnconfirmedConversation, deliverWithCustomerCoverage, isHumanCancelled,
@@ -10,7 +8,9 @@ import {
 } from '../job-queue.js';
 import { recordWorkerHandoff } from '../human-handoff.js';
 import { RelayPrewarm } from '../relay-prewarm.js';
-import { judgeBeforeRun, judgeFinalCheck, stopReasonFor, type DeliveryPlan } from './decisions.js';
+import { judgeBeforeRun } from './decisions.js';
+import { startRunMonitor } from './run-monitor.js';
+import { CustomerRunState } from './run-state.js';
 import { endJob, recordRun } from './finish.js';
 import type { ClaimedJob, JobDeps, TicketRead } from './types.js';
 import { JobExecution, prepareJobModel } from './job-execution.js';
@@ -71,7 +71,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
   const { pool, config, activeJobs, humanAlertTracker } = deps;
   const execution = new JobExecution(job, deps);
   const { startedAt } = execution;
-  let monitorTimer: ReturnType<typeof setInterval> | undefined;
+  let stopMonitor: (() => void) | undefined;
   const prewarm = new RelayPrewarm({
     ticketId: job.ticket_id, settings: config.browserRelay, relay: deps.relay,
     hasOtherActiveJob: () => {
@@ -172,152 +172,10 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       return;
     }
 
-    // Customer messages that become readable during the run are steered into
-    // the same Pi session instead of discarding the investigation. Ingress
-    // persisted them first; the in-memory channel is only the notification.
-    const updates = new CustomerUpdateChannel();
-    const readCursors = new Set<string>(initialDetails.readCustomerMessages?.flatMap(message => message.cursors));
-    const contextCursors = new Set(readCursors);
-    const steeredCursors = new Set<string>();
-    let lastReadSeq = coverage.latestSeq;
-    let stopReason: string | undefined;
-    let stopDetails: TicketRead | undefined;
-    let latestDetails: TicketRead = initialDetails;
-    let deliveryPlan: (DeliveryPlan & { consumedKey: string }) | undefined;
-    const consumedKey = (cursors: readonly string[]) => [...new Set(cursors)].sort().join('\n');
-    const stopRun = (reason: string, details?: TicketRead, abort = false) => {
-      stopReason ??= reason;
-      stopDetails ??= details;
-      if (abort) abortController.abort();
-      void prewarm.release(reason);
-    };
-    // Monitor reads and the final check never overlap.
-    let readQueue: Promise<unknown> = Promise.resolve();
-    const serially = <T>(task: () => Promise<T>): Promise<T> => {
-      const run = readQueue.then(task, task);
-      readQueue = run.catch(() => undefined);
-      return run;
-    };
-    async function readLatest() {
-      const latest = await loadCustomerCoverage(pool, job.ticket_id);
-      // Messages already handed to the model stay recoverable before an automated reply.
-      for (const cursor of [...contextCursors, ...steeredCursors]) {
-        if (!latest.coveredCursors.has(cursor)) latest.pendingCursors.add(cursor);
-      }
-      const details = await deps.readTicket(job.ticket_id, { signal: abortController.signal, coverage: latest, eligibility: true });
-      if (details.staffAnsweredCursors?.length) await recordStaffCoverage(pool, job.ticket_id, details.staffAnsweredCursors);
-      latestDetails = details;
-      return { latest, details };
-    }
-    const steerNewMessages = (details: TicketRead) => {
-      const fresh = (details.unrepliedMessages ?? []).filter(message => message.cursors.length > 0 &&
-        !message.cursors.some(cursor => contextCursors.has(cursor) || steeredCursors.has(cursor)));
-      if (!fresh.length) return;
-      fresh.forEach(message => message.cursors.forEach(cursor => steeredCursors.add(cursor)));
-      updates.push(fresh.map(message => ({
-        cursors: message.cursors, occurredAt: message.occurredAt, text: message.text, attachments: message.attachments,
-        language: detectCustomerLanguage(message.text, details.conversationContext),
-      })));
-      console.log(`[Worker] Queued ${fresh.length} customer update(s) for the running session on ticket #${job.ticket_id}`);
-    };
-
-    /** Fresh history, handoff and assignment check before a draft may leave the session. */
-    const finalCheck = (consumedCursors: readonly string[]): Promise<FinalCheckDecision> => serially(async () => {
-      const consumed = new Set([...contextCursors, ...consumedCursors]);
-      const humanCancelled = await isHumanCancelled(pool, job.ticket_id);
-      const { latest, details } = humanCancelled ? { latest: coverage, details: latestDetails } : await readLatest();
-      const verdict = judgeFinalCheck({
-        humanCancelled, details, latest, consumed,
-        draftedCursors: [...(initialDetails.readCustomerMessages ?? []).map(message => message.cursors), consumedCursors],
-      });
-      if (verdict.action === 'stop') {
-        stopRun(verdict.reason, humanCancelled ? undefined : details);
-        return verdict;
-      }
-      if (verdict.action === 'revise') {
-        steerNewMessages(details);
-        return verdict;
-      }
-      lastReadSeq = verdict.plan.startingSeq;
-      deliveryPlan = { ...verdict.plan, consumedKey: consumedKey(consumedCursors) };
-      return { action: 'deliver' };
+    const state = new CustomerRunState(job, deps, {
+      details: initialDetails, coverage, abortController, onStop: reason => { void prewarm.release(reason); },
     });
-
-    // In-flight monitor: check local human takeover every 1s without blocking on
-    // remote Zendesk reads, and check customer coverage / ticket metadata every 5s.
-    let takeoverCheckBusy = false;
-    let monitorBusy = false;
-    let monitorTicks = 0;
-    const runTakeoverCheck = async (): Promise<boolean> => {
-      if (abortController.signal.aborted || takeoverCheckBusy) return false;
-      takeoverCheckBusy = true;
-      try {
-        if (await isHumanCancelled(pool, job.ticket_id)) {
-          console.warn(`[Worker] In-flight abort: human takeover for ticket #${job.ticket_id}`);
-          stopRun('human_takeover', undefined, true);
-          return true;
-        }
-        return false;
-      } catch (e: any) {
-        if (!abortController.signal.aborted) console.warn(`[Worker] Error checking human takeover for job ${job.job_id}:`, e.message);
-        return false;
-      } finally {
-        takeoverCheckBusy = false;
-      }
-    };
-    const runRemoteMonitor = async () => {
-      if (abortController.signal.aborted || monitorBusy) return;
-      monitorBusy = true;
-      try {
-        const latestCoverage = await loadCustomerCoverage(pool, job.ticket_id);
-        if (abortController.signal.aborted) return;
-        const unseen = latestCoverage.pending.some(({ seq, cursor }) => cursor
-          ? !contextCursors.has(cursor) && !steeredCursors.has(cursor)
-          : seq > lastReadSeq);
-        if (!unseen) {
-          // A human assignment can change independently of customer messages.
-          // Read only the ticket metadata while the conversation is quiet.
-          const { ticketState, updatedAt } = await readTicketMetadata(job.ticket_id, deps.openConnector, abortController.signal);
-          const eligibility = await deps.readEligibility(job.ticket_id, ticketState, abortController.signal);
-          if (eligibility === 'assigned_to_human' || eligibility === 'status_ineligible') {
-            stopRun(eligibility === 'assigned_to_human' ? 'ticket_assigned_to_human' : 'ticket_status_ineligible', undefined, true);
-            return;
-          }
-          if (!updatedAt || updatedAt === latestDetails.ticketUpdatedAt) return;
-        }
-        await serially(async () => {
-          if (abortController.signal.aborted) return;
-          const { latest, details } = await readLatest();
-          const reason = stopReasonFor(details);
-          if (reason) {
-            console.warn(`[Worker] In-flight abort for ticket #${job.ticket_id}: ${reason}`);
-            stopRun(reason, details, true);
-            return;
-          }
-          if (details.staffAnsweredCursors.some(cursor => contextCursors.has(cursor) || steeredCursors.has(cursor))) {
-            stopRun('customer_message_already_answered', details, true);
-            return;
-          }
-          steerNewMessages(details);
-          lastReadSeq = latest.latestSeq;
-        });
-      } catch (e: any) {
-        if (!abortController.signal.aborted) console.warn(`[Worker] Error in in-flight monitor loop for job ${job.job_id}:`, e.message);
-      } finally {
-        monitorBusy = false;
-      }
-    };
-    monitorTimer = setInterval(() => {
-      if (abortController.signal.aborted) return;
-      monitorTicks++;
-      const shouldRunRemote = monitorTicks % 5 === 0;
-      const takeoverPromise = runTakeoverCheck();
-      if (shouldRunRemote) {
-        void takeoverPromise.then(aborted => {
-          if (!aborted) return runRemoteMonitor();
-        });
-      }
-    }, 1000);
+    stopMonitor = startRunMonitor(state, deps, abortController.signal);
 
     async function keepSuccessor(reason: string) {
       await requeuePendingCustomerMessages(pool, job, reason)
@@ -330,15 +188,14 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       }
     }
 
-    async function finishStopped(reason: string, trace: any, draft?: string): Promise<void> {
+    async function finishStopped(reason: string, trace: any, details?: TicketRead, draft?: string): Promise<void> {
       if (reason === 'waiting_for_ticket_state' || reason === 'waiting_for_conversation_snapshot') {
         await postponeUntilVerified(reason);
         return;
       }
       if (reason === 'human_request') {
         const humanReason = '模式 B 人工优先保护：处理中检测到客户转人工诉求，旧答复已拦截并移交人工。';
-        const details = stopDetails ?? latestDetails;
-        if (await handOffToHuman(deps, job, details, humanReason) === 'superseded') return;
+        if (await handOffToHuman(deps, job, details ?? state.latestDetails, humanReason) === 'superseded') return;
         reason = humanReason;
       }
       await recordRun(pool, job, {
@@ -370,8 +227,8 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       const restoredInvestigation = loadedCheckpoint && (loadedCheckpoint.checks.length > 0 || loadedCheckpoint.observations.length > 0)
         ? loadedCheckpoint
         : null;
-      const restoredSamePlan = Boolean(restoredInvestigation) && readCursors.size > 0 &&
-        [...readCursors].every(cursor => restoredInvestigation!.messages.includes(cursor));
+      const restoredSamePlan = Boolean(restoredInvestigation) && state.contextCursors.size > 0 &&
+        [...state.contextCursors].every(cursor => restoredInvestigation!.messages.includes(cursor));
       if (restoredInvestigation) {
         console.log(`[Worker] Restored investigation for ticket #${job.ticket_id} from ${restoredInvestigation.capturedAt} (${restoredSamePlan ? 'same messages' : 'new messages'}).`);
       }
@@ -394,9 +251,9 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
           toolDirectory,
           abortSignal: abortController.signal,
           attachments: initialDetails.attachments,
-          customerUpdates: updates,
-          initialCustomerCursors: [...contextCursors],
-          finalCheck,
+          customerUpdates: state.updates,
+          initialCustomerCursors: [...state.contextCursors],
+          finalCheck: consumed => state.finalCheck(consumed),
           ...(restoredInvestigation ? { restoredInvestigation, restoredSamePlan } : {}),
           onCheckpoint,
         }, () => checkpointWrites);
@@ -406,8 +263,8 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
         if (abortController.signal.aborted || agentErr.name === 'AbortError') {
           console.warn(`[Worker] 🚨 Job ${job.job_id} for ticket #${job.ticket_id} was aborted in-flight.`);
           // An explicit handoff, takeover or assignment needs no re-read.
-          if (stopReason) {
-            await finishStopped(stopReason, execution.trace);
+          if (state.stop) {
+            await finishStopped(state.stop.reason, execution.trace, state.stop.details);
             return;
           }
           const freshCoverage = await loadCustomerCoverage(pool, job.ticket_id);
@@ -428,7 +285,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
           } else {
             const changed = freshDetails.lastEventId !== initialDetails.lastEventId ||
               freshDetails.message !== initialDetails.message || freshCoverage.pending.some(({ seq, cursor }) =>
-                seq > coverage.latestSeq && (!cursor || !readCursors.has(cursor)));
+                seq > coverage.latestSeq && (!cursor || !state.contextCursors.has(cursor)));
             const reason = changed
               ? await requeueAfterInterception(freshDetails, 'customer_conversation_changed_during_processing')
               : 'processing_interrupted';
@@ -451,27 +308,15 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
 
     await checkpointWrites;
 
-    // The final check must describe exactly the draft being sent. A run that
-    // did not perform it (or whose session could not absorb the latest input)
-    // is checked here; new input then goes to a durable successor.
-    const consumedCursors: string[] = agentResult.consumedUpdateCursors ?? [];
-    let decision: FinalCheckDecision;
-    if (agentResult.finalCheck === 'stopped') {
-      decision = { action: 'stop', reason: agentResult.stopReason ?? stopReason ?? 'processing_interrupted' };
-    } else if (agentResult.finalCheck === 'unsettled') {
-      decision = { action: 'revise' };
-    } else if (agentResult.finalCheck === 'passed' && deliveryPlan?.consumedKey === consumedKey(consumedCursors)) {
-      decision = { action: 'deliver' };
-    } else {
-      decision = await finalCheck(consumedCursors);
-    }
-    if (decision.action === 'stop') {
-      await finishStopped(decision.reason, agentResult.trace, agentResult.customerReply);
+    const decision = agentResult.finalCheck;
+    if (decision?.action === 'stop') {
+      // The agent returns the decision from this run's CustomerRunState verbatim.
+      await finishStopped(decision.reason, agentResult.trace, decision.details as TicketRead | undefined, agentResult.customerReply);
       return;
     }
-    if (decision.action === 'revise' || abortController.signal.aborted || !deliveryPlan) {
-      const interceptReason = decision.action === 'revise'
-        ? await requeueAfterInterception(latestDetails, 'customer_conversation_changed_during_processing')
+    if (decision?.action !== 'deliver' || abortController.signal.aborted) {
+      const interceptReason = decision?.action === 'revise'
+        ? await requeueAfterInterception(state.latestDetails, 'customer_conversation_changed_during_processing')
         : 'processing_interrupted';
       await recordRun(pool, job, {
         status: 'cancelled',
@@ -488,7 +333,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       console.log(`[Worker] Retained internal investigation analysis in telemetry for ticket #${job.ticket_id}; no Zendesk note was written.`);
     }
 
-    const plan = deliveryPlan;
+    const { plan } = decision;
     const delivered = await deliverWithCustomerCoverage(pool, {
       job, workerId: job.lease_owner, attempt: job.attempts, startingSeq: plan.startingSeq,
       messages: plan.messages, reply: agentResult.reply, signal: abortController.signal,
@@ -513,7 +358,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     if (delivered.outcome !== 'delivered') {
       let reason = 'customer_delivery_superseded';
       if (delivered.outcome === 'new_customer_message' || delivered.outcome === 'already_covered') {
-        reason = await requeueAfterInterception(latestDetails, delivered.outcome === 'new_customer_message'
+        reason = await requeueAfterInterception(state.latestDetails, delivered.outcome === 'new_customer_message'
           ? 'customer_conversation_changed_before_delivery' : 'customer_coverage_changed_before_delivery');
       }
       if (delivered.outcome === 'unidentified_messages') reason = 'customer_message_identity_unconfirmed';
@@ -537,7 +382,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
   } catch (runErr: any) {
     await execution.fail(runErr.message);
   } finally {
-    clearInterval(monitorTimer);
+    stopMonitor?.();
     clearInterval(execution.leaseTimer);
     await prewarm.release('job_exit');
   }

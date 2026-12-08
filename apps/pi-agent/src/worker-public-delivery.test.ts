@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { expect, it, vi } from 'vitest';
+import type { AgentRunOptions } from './agent.js';
 import { publicDeliveryIdsInBody } from './relay.js';
 
 const external = vi.hoisted(() => ({
   events: [] as Record<string, unknown>[],
   directoryRefreshes: [] as unknown[],
-  runAgent: vi.fn(async ({ customerMessage }: { customerMessage: string }) => ({
+  runAgent: vi.fn(async ({ customerMessage, finalCheck }: AgentRunOptions) => ({
+    finalCheck: await finalCheck!([]),
     reply: `Answer to ${customerMessage}`,
     trace: { toolCalls: [], finalReply: `Answer to ${customerMessage}` },
   })),
