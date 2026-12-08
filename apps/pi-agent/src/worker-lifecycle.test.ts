@@ -237,6 +237,8 @@ it.each([
   })) });
   await runCustomerJob(job, new AbortController(), deps);
   expect(deps.runAgent).not.toHaveBeenCalled();
+  // Ending before analysis never queues a follow-up; admission queues jobs for new messages.
+  expect(queue.ensureSuccessor).not.toHaveBeenCalled();
   expect(finish).toHaveBeenCalledExactlyOnceWith(deps.pool, job, expect.objectContaining({ status: 'cancelled', reason }));
 });
 

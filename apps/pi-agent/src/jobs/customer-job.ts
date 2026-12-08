@@ -123,7 +123,6 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     }
     if (beforeRun.action === 'end') {
       const { status, reason } = beforeRun;
-      if (reason === 'customer_message_already_answered') await ensureSuccessor(pool, job, { reason, lease });
       await finish(pool, job, { status, startedAt, trace: null, delivery: null, reason });
       return;
     }
