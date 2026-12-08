@@ -1,116 +1,195 @@
-import fs from 'node:fs';
-import ts from 'typescript';
-import { afterEach, expect, it, vi } from 'vitest';
-import { formatInternalDraft } from './internal-draft-delivery.js';
-import { detectCustomerLanguage } from './reply-policy.js';
-import { ModelTurnTimeout } from './model-turn-watchdog.js';
-import { isModelQuotaError } from './endpoint-cooldown.js';
-import { loadCustomerCoverage, requeueLatestConversation } from './job-queue.js';
-import { CustomerUpdateChannel } from './customer-updates.js';
-import { sumRoundTokens } from './round-telemetry.js';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { AgentTracePayload } from './agent.js';
+import { HumanAlertTracker } from './alerts.js';
+import { readWorkerConfig } from './config.js';
+import * as cooldown from './endpoint-cooldown.js';
+import { recordWorkerHandoff } from './human-handoff.js';
+import * as internalDraft from './internal-draft-delivery.js';
+import * as queue from './job-queue.js';
+import { processJob } from './jobs/process-job.js';
+import { endJob, recordRun, type TerminalStatus } from './jobs/finish.js';
+import type { ClaimedJob, JobDeps, TicketRead } from './jobs/types.js';
+import { parseModelConfig } from './model-config.js';
+import * as ticketContext from './ticket-context.js';
 
-// Exercise the actual worker closure without importing its process startup,
-// production DB connection, mention polling, or delivery services.
-function workerJob(overrides: Record<string, unknown>) {
-  // The production wrapper adds the ticket's assignee/status eligibility; these doubles describe an eligible ticket.
-  const readDetails = overrides.getTicketDetails as ((...args: unknown[]) => Promise<any>) | undefined;
-  if (readDetails) overrides = { ...overrides, getTicketDetails: async (...args: unknown[]) => {
-    const details = await readDetails(...args);
-    return details && typeof details === 'object' ? { eligibility: 'eligible', ...details } : details;
-  } };
-  const dependencies = {
-    formatInternalDraft, detectCustomerLanguage, requeueLatestConversation, loadCustomerCoverage,
-    ModelTurnTimeout, CustomerUpdateChannel, sumRoundTokens, requeuePendingCustomerMessages: vi.fn(async () => null),
-    loadInvestigationCheckpoint: async () => null, saveInvestigationCheckpoint: async () => true,
-    modelEndpointKey: () => 'test-endpoint', isModelQuotaError, oldestWaitingTicket: async () => undefined,
-    prepareModelEndpoint: async () => ({ outcome: 'ready', observedWindowId: null }),
-    deferUnconfirmedConversation: vi.fn(async () => false), WORKER_ID: 'worker-test',
-    completePreviouslySentPublicJob: async () => false,
-    describeReadToolDirectory: async () => undefined,
-    config: {
-      workerConcurrency: overrides.MAX_CONCURRENT_JOBS,
-      browserRelay: {
-        url: overrides.BROWSER_RELAY_URL ?? '',
-        apiKey: overrides.BROWSER_RELAY_KEY ?? '',
-        prewarmEnabled: overrides.BROWSER_RELAY_PREWARM_ENABLED ?? true,
-      },
-      zendesk: {
-        baseUrl: overrides.ZENDESK_BASE_URL,
-        email: overrides.ZENDESK_EMAIL,
-        apiToken: overrides.ZENDESK_API_TOKEN,
-      },
-      feishuWebhookUrl: overrides.FEISHU_WEBHOOK_URL,
-    },
-    prepareBrowserRelay: vi.fn(async (_url: string, _key: string, ticketId: number) => ({
-      ok: true, ticket_id: ticketId, status: 'prepared',
-    })),
-    releaseBrowserRelayPrepare: vi.fn(async (_url: string, _key: string, ticketId: number) => ({
-      ok: true, ticket_id: ticketId, released: true,
-    })),
+vi.mock('./job-queue.js', async () => {
+  const actual = await vi.importActual<typeof import('./job-queue.js')>('./job-queue.js');
+  return {
+    ...actual,
+    completePreviouslySentPublicJob: vi.fn(),
+    deferUnconfirmedConversation: vi.fn(),
+    deliverWithCustomerCoverage: vi.fn(),
+    isHumanCancelled: vi.fn(),
+    loadInvestigationCheckpoint: vi.fn(),
+    recordStaffCoverage: vi.fn(),
+    requeueLatestConversation: vi.fn(actual.requeueLatestConversation),
+    requeuePendingCustomerMessages: vi.fn(),
+    saveInvestigationCheckpoint: vi.fn(),
+  };
+});
+vi.mock('./endpoint-cooldown.js', async () => {
+  const actual = await vi.importActual<typeof import('./endpoint-cooldown.js')>('./endpoint-cooldown.js');
+  return {
+    ...actual,
+    modelEndpointKey: vi.fn(),
+    postponeJobForModelQuota: vi.fn(),
+    prepareModelEndpoint: vi.fn(),
+  };
+});
+vi.mock('./human-handoff.js', async () => {
+  const actual = await vi.importActual<typeof import('./human-handoff.js')>('./human-handoff.js');
+  return {
+    ...actual,
+    recordWorkerHandoff: vi.fn(),
+  };
+});
+vi.mock('./internal-draft-delivery.js', async () => {
+  const actual = await vi.importActual<typeof import('./internal-draft-delivery.js')>('./internal-draft-delivery.js');
+  return {
+    ...actual,
+    deliverInternalDraft: vi.fn(),
+  };
+});
+vi.mock('./openconnector.js', async () => {
+  const actual = await vi.importActual<typeof import('./openconnector.js')>('./openconnector.js');
+  return {
+    ...actual,
+    describeReadToolDirectory: vi.fn(),
+  };
+});
+vi.mock('./jobs/finish.js', async () => {
+  const actual = await vi.importActual<typeof import('./jobs/finish.js')>('./jobs/finish.js');
+  return {
+    ...actual,
+    recordRun: vi.fn(),
+    endJob: vi.fn(),
+  };
+});
+vi.mock('./ticket-context.js', async () => {
+  const actual = await vi.importActual<typeof import('./ticket-context.js')>('./ticket-context.js');
+  return {
+    ...actual,
+    readTicketMetadata: vi.fn(),
+  };
+});
+vi.mock('./model-config.js', async () => {
+  const actual = await vi.importActual<typeof import('./model-config.js')>('./model-config.js');
+  return {
+    ...actual,
+    parseModelConfig: vi.fn(),
+  };
+});
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.mocked(queue.isHumanCancelled).mockResolvedValue(false);
+  vi.mocked(queue.completePreviouslySentPublicJob).mockResolvedValue(false);
+  vi.mocked(queue.deferUnconfirmedConversation).mockResolvedValue(false);
+  vi.mocked(queue.requeuePendingCustomerMessages).mockResolvedValue(null);
+  vi.mocked(queue.loadInvestigationCheckpoint).mockResolvedValue(null);
+  vi.mocked(queue.saveInvestigationCheckpoint).mockResolvedValue(true);
+  vi.mocked(cooldown.modelEndpointKey).mockReturnValue('test-endpoint');
+  vi.mocked(cooldown.prepareModelEndpoint).mockResolvedValue({ outcome: 'ready', observedWindowId: null });
+  vi.mocked(parseModelConfig).mockReturnValue({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' });
+});
+afterEach(() => vi.useRealTimers());
+
+function claimedJob(fields: Partial<ClaimedJob> & Pick<ClaimedJob, 'job_id' | 'ticket_id'>): ClaimedJob {
+  return {
+    generation: 1, attempts: 1, lease_owner: 'worker-test', event_id: 'event',
+    expected_event_id: null, is_operator_mention: false, ...fields,
+  };
+}
+
+function testPool(pool: { query: unknown; connect?: unknown }): JobDeps['pool'] {
+  return pool as JobDeps['pool'];
+}
+
+function relayConfig(url = '', apiKey = '', prewarmEnabled = true) {
+  return { ...readWorkerConfig({}), browserRelay: { url, apiKey, prewarmEnabled } };
+}
+
+function testRelay(overrides: Partial<JobDeps['relay']> = {}): JobDeps['relay'] {
+  return {
+    send: vi.fn(),
+    prepare: vi.fn<JobDeps['relay']['prepare']>(async (_url, _key, ticketId) => ({ ok: true, ticket_id: ticketId, status: 'prepared' })),
+    release: vi.fn<JobDeps['relay']['release']>(async (_url, _key, ticketId) => ({ ok: true, ticket_id: ticketId, released: true })),
     ...overrides,
   };
-  const source = fs.readFileSync(new URL('./worker.ts', import.meta.url), 'utf8');
-  const start = source.indexOf('  async function processJob(');
-  const end = source.indexOf('\n  while (running)', start);
-  if (start < 0 || end < 0) throw new Error('Worker lifecycle test boundary changed');
-  const js = ts.transpileModule(source.slice(start, end), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  return new Function(...Object.keys(dependencies), `${js}; return processJob;`)(...Object.values(dependencies));
 }
-afterEach(() => vi.useRealTimers());
+
+function ticketReader(read: () => Promise<Partial<TicketRead>>): JobDeps['readTicket'] {
+  return async () => ({
+    message: '', conversationContext: '', attachments: [], customerEventsCount: 1,
+    isAlreadyAnswered: false, hasRequestedHuman: false, latestRequestedHuman: false, hasSupportReply: false,
+    unrepliedCount: 1, contactFormOnly: false, readCustomerMessages: [], unrepliedMessages: [],
+    ticketState: null, visibleCustomerCursors: new Set<string>(), staffAnsweredCursors: [],
+    observedResume: null, eligibility: 'eligible', ...await read(),
+  });
+}
+
+function testDeps(overrides: Partial<JobDeps>): JobDeps {
+  return {
+    pool: testPool({ query: vi.fn(async () => ({ rows: [] })) }), config: relayConfig(),
+    openConnector: { name: 'test', endpoint: 'https://connector.test', apiKey: 'test' }, tools: [],
+    activeJobs: new Map(), humanAlertTracker: new HumanAlertTracker(),
+    now: () => new Date('2026-12-02T07:25:00.000Z'),
+    readTicket: vi.fn(), readEligibility: async () => 'eligible', runAgent: vi.fn(),
+    sendAlert: vi.fn(), relay: testRelay(), ...overrides,
+  };
+}
+
+function agentTrace(finalReply = '', totalDurationMs = 1): AgentTracePayload {
+  const timestamp = '2026-12-02T07:25:00.000Z';
+  return { finalReply, totalDurationMs, toolCalls: [], rounds: [], steps: [], thinking: [], startedAt: timestamp, finishedAt: timestamp };
+}
+
+function endsWithStatus(status: TerminalStatus) {
+  return vi.mocked(endJob).mock.calls.filter(call => call[2] === status);
+}
+
 it('webhook UUID jobs load instructions by event ID and bypass customer-only guards without logging the note', async () => {
   vi.useFakeTimers();
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const query = vi.fn(async () => ({ rows: [{ payload: { body: '@agent private-test-note' } }] }));
-  const runPiSupportAgent = vi.fn(async () => { throw new Error('test-stop'); });
-  const markJobCancelled = vi.fn();
-  const process = workerJob({
-    activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query },
-    isTicketHumanCancelled: async () => true,
-    getTicketDetails: async () => ({ isAlreadyAnswered: true, hasRequestedHuman: true, message: 'customer' }),
-    getActiveModelConfig: async () => ({ model: 'test' }),
-    openConnectorService: {}, allTools: [], runPiSupportAgent,
-    recordJobOutcome: vi.fn(), markJobFailed: vi.fn(), markJobCancelled,
-    sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+  const runAgent = vi.fn(async () => { throw new Error('test-stop'); });
+  vi.mocked(queue.isHumanCancelled).mockImplementation(async () => true);
+  const deps = testDeps({
+    pool: testPool({ query }),
+    readTicket: ticketReader(async () => ({ isAlreadyAnswered: true, hasRequestedHuman: true, message: 'customer' })),
+    runAgent,
   });
   try {
-    await process({ job_id: 'test', ticket_id: 99999, event_id: 'uuid-webhook', expected_event_id: 'mention:1234' }, new AbortController());
+    await processJob(claimedJob({ job_id: 'test', ticket_id: 99999, event_id: 'uuid-webhook', expected_event_id: 'mention:1234' }), new AbortController(), deps);
     expect(query).toHaveBeenCalledWith('SELECT payload FROM events WHERE event_id = $1 LIMIT 1', ['uuid-webhook']);
-    expect(runPiSupportAgent).toHaveBeenCalledWith(expect.objectContaining({ customerMessage: expect.stringContaining('@agent private-test-note') }));
-    expect(markJobCancelled).not.toHaveBeenCalled();
+    expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ customerMessage: expect.stringContaining('@agent private-test-note') }));
+    expect(endsWithStatus('cancelled')).toHaveLength(0);
     expect(JSON.stringify(log.mock.calls)).not.toContain('private-test-note');
     expect(vi.getTimerCount()).toBe(0);
   } finally { log.mockRestore(); }
 });
 it('records a context-read failure, marks the job failed, and clears its lease heartbeat', async () => {
   vi.useFakeTimers();
-  const recordJobOutcome = vi.fn();
-  const markJobFailed = vi.fn();
-  const sendFeishuAlert = vi.fn();
-  const job = workerJob({
-    activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn() },
-    isTicketHumanCancelled: vi.fn(async () => false),
-    getTicketDetails: vi.fn(async () => { throw new Error('context unavailable'); }),
-    openConnectorService: {}, recordJobOutcome, markJobFailed, sendFeishuAlert, FEISHU_WEBHOOK_URL: 'test',
+  const sendAlert = vi.fn();
+  const deps = testDeps({
+    pool: testPool({ query: vi.fn() }),
+    readTicket: ticketReader(vi.fn(async () => { throw new Error('context unavailable'); })),
+    sendAlert,
   });
-  await job({ job_id: 'test-job', ticket_id: 3726, event_id: 'mention:test' }, new AbortController());
-  expect(recordJobOutcome).toHaveBeenCalledWith(expect.objectContaining({ status: 'failed', errorReason: 'context unavailable' }));
-  expect(markJobFailed).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'test-job' }), 'context unavailable');
-  expect(sendFeishuAlert).toHaveBeenCalledOnce();
+  await processJob(claimedJob({ job_id: 'test-job', ticket_id: 3726, event_id: 'mention:test' }), new AbortController(), deps);
+  expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({ status: 'failed', reason: 'context unavailable' }));
+  expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'test-job' }), 'failed', 'context unavailable');
+  expect(sendAlert).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
 });
 it('clears the heartbeat when a duplicate-reply guard cancels before analysis', async () => {
   vi.useFakeTimers();
-  const markJobCancelled = vi.fn();
-  const markJobFailed = vi.fn();
-  const job = workerJob({
-    activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-    isTicketHumanCancelled: vi.fn(async () => false),
-    getTicketDetails: vi.fn(async () => ({ isAlreadyAnswered: true })),
-    openConnectorService: {}, markJobCancelled, markJobFailed,
+  const deps = testDeps({
+    readTicket: ticketReader(async () => ({ isAlreadyAnswered: true })),
   });
-  await job({ job_id: 'test-job', ticket_id: 3726 }, new AbortController());
-  expect(markJobCancelled).toHaveBeenCalledOnce();
-  expect(markJobFailed).not.toHaveBeenCalled();
+  await processJob(claimedJob({ job_id: 'test-job', ticket_id: 3726 }), new AbortController(), deps);
+  expect(endsWithStatus('cancelled')).toHaveLength(1);
+  expect(endsWithStatus('failed')).toHaveLength(0);
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -125,31 +204,29 @@ it('uses two context reads before delivering a customer-origin public reply', as
     ? { rows: [{ payload: { body: '@agent reply to the customer' } }] }
     : { rows: [], rowCount: 0 });
   const sendBrowserRelay = vi.fn(async () => ({ ok: true, status: 'sent', ticket_id: 3726, total_duration_ms: 5 }));
-  const deliverWithCustomerCoverage = vi.fn(async (_pool, _opts, deliver) => ({
-    outcome: 'delivered', deliveryId: 'id', delivery: await deliver('id', _opts.reply), jobStatus: 'completed',
-  }));
-  const markJobFailed = vi.fn();
-  const process = workerJob({
-    activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query },
-    isTicketHumanCancelled: async () => false, getTicketDetails,
-    getActiveModelConfig: async () => ({ model: 'test' }),
-    openConnectorService: {}, allTools: [],
-    runPiSupportAgent: async () => ({
-      reply: 'safe reply', trace: { toolCalls: [], rounds: [], totalDurationMs: 1 },
+  const deliverWithCustomerCoverage = vi.mocked(queue.deliverWithCustomerCoverage);
+  deliverWithCustomerCoverage.mockImplementation(async (_pool, opts, deliver) => {
+    await deliver('id', opts.reply);
+    return { outcome: 'delivered', deliveryId: 'id', delivery: { source: 'browser-relay' }, jobStatus: 'completed' };
+  });
+  const deps = testDeps({
+    pool: testPool({ query }),
+    readTicket: ticketReader(getTicketDetails),
+    runAgent: async () => ({
+      reply: 'safe reply', customerReply: 'safe reply', trace: agentTrace(),
     }),
-    sendBrowserRelay, BROWSER_RELAY_URL: 'test', BROWSER_RELAY_KEY: 'test',
-    recordJobOutcome: vi.fn(), deliverWithCustomerCoverage, markJobFailed,
-    sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    config: relayConfig('test', 'test'),
+    relay: testRelay({ send: sendBrowserRelay }),
   });
   try {
-    await process({
+    await processJob(claimedJob({
       job_id: 'test-job', ticket_id: 3726, generation: 1,
       event_id: 'webhook-uuid', expected_event_id: 'customer:1234',
-    }, new AbortController());
+    }), new AbortController(), deps);
     expect(getTicketDetails).toHaveBeenCalledTimes(2);
     expect(sendBrowserRelay).toHaveBeenCalledExactlyOnceWith('test', 'test', 3726, 'safe reply', expect.objectContaining({ deliveryId: 'id' }));
     expect(deliverWithCustomerCoverage).toHaveBeenCalledOnce();
-    expect(markJobFailed).not.toHaveBeenCalled();
+    expect(endsWithStatus('failed')).toHaveLength(0);
     expect(vi.getTimerCount()).toBe(0);
   } finally {
     log.mockRestore();
@@ -162,26 +239,21 @@ it('writes the English customer draft as an internal note for a mention, never a
     ? { rows: [{ payload: { body: '@David Yang 看下这个工单用户的教育积分情况' } }] }
     : { rows: [], rowCount: 0 });
   const sendBrowserRelay = vi.fn();
-  const deliverInternalDraft = vi.fn(async () => ({ channel: 'zendesk-internal-note', status: 'sent' }));
-  const recordJobOutcome = vi.fn();
-  const markJobSucceeded = vi.fn();
-  const runPiSupportAgent = vi.fn(async () => ({
+  const deliverInternalDraft = vi.mocked(internalDraft.deliverInternalDraft);
+  deliverInternalDraft.mockResolvedValue({ channel: 'zendesk-internal-note', status: 'sent' });
+  const runAgent = vi.fn(async () => ({
     reply: '', customerReply: 'We are reviewing the current credits policy.', internalNote: 'private analysis',
     operatorAnswer: '该工作区在教育优惠期内，积分是一次性 200，不按月刷新。',
-    trace: { toolCalls: [], rounds: [], totalDurationMs: 1, finalReply: '' },
+    trace: agentTrace(),
   }));
-  const process = workerJob({
-    activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query },
-    isTicketHumanCancelled: async () => false,
-    getTicketDetails: async () => ({ isAlreadyAnswered: true, hasRequestedHuman: false, message: 'customer' }),
-    getActiveModelConfig: async () => ({ model: 'test' }),
-    openConnectorService: {}, allTools: [], runPiSupportAgent,
-    sendBrowserRelay, deliverInternalDraft, recordJobOutcome, markJobSucceeded, markJobFailed: vi.fn(),
-    ZENDESK_BASE_URL: 'https://example.zendesk.com', ZENDESK_EMAIL: 'agent@example.com', ZENDESK_API_TOKEN: 'test-token',
-    sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+  const deps = testDeps({
+    pool: testPool({ query }),
+    readTicket: ticketReader(async () => ({ isAlreadyAnswered: true, hasRequestedHuman: false, message: 'customer' })),
+    runAgent,
+    relay: testRelay({ send: sendBrowserRelay }),
   });
-  await process({ job_id: 'test-job', ticket_id: 3726, generation: 1, event_id: 'mention:test' }, new AbortController());
-  expect(runPiSupportAgent).toHaveBeenCalledWith(expect.objectContaining({ publicReplyAllowed: false }));
+  await processJob(claimedJob({ job_id: 'test-job', ticket_id: 3726, generation: 1, event_id: 'mention:test' }), new AbortController(), deps);
+  expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ publicReplyAllowed: false }));
   expect(sendBrowserRelay).not.toHaveBeenCalled();
   expect(deliverInternalDraft).toHaveBeenCalledWith(expect.objectContaining({
     jobId: 'test-job', ticketId: 3726,
@@ -189,35 +261,31 @@ it('writes the English customer draft as an internal note for a mention, never a
     operatorAnswer: '该工作区在教育优惠期内，积分是一次性 200，不按月刷新。',
   }));
   expect(deliverInternalDraft.mock.calls[0]?.[0]).not.toHaveProperty('internalNote');
-  expect(recordJobOutcome).toHaveBeenCalledWith(expect.objectContaining({
+  expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({
     status: 'completed', delivery: { channel: 'zendesk-internal-note', status: 'sent' },
     internalDraft: expect.stringMatching(/^AI 调查结论（仅内部可见）\n\n该工作区在教育优惠期内.*\n---\n客户回复草稿（英文，未发送给客户）：\n\nWe are reviewing the current credits policy\.$/s),
   }));
-  expect(markJobSucceeded).toHaveBeenCalledOnce();
+  expect(endsWithStatus('completed')).toHaveLength(1);
   expect(vi.getTimerCount()).toBe(0);
 });
 
 it('does not treat an explicit public-reply request inside an operator mention as public authorization', async () => {
   vi.useFakeTimers();
   const sendBrowserRelay = vi.fn();
-  const deliverInternalDraft = vi.fn(async () => ({ channel: 'zendesk-internal-note', status: 'sent' }));
-  const runPiSupportAgent = vi.fn(async () => ({
+  const deliverInternalDraft = vi.mocked(internalDraft.deliverInternalDraft);
+  deliverInternalDraft.mockResolvedValue({ channel: 'zendesk-internal-note', status: 'sent' });
+  const runAgent = vi.fn(async () => ({
     reply: '', customerReply: 'Hello, here is the draft.',
-    trace: { toolCalls: [], rounds: [], totalDurationMs: 1, finalReply: '' },
+    trace: agentTrace(),
   }));
-  const job = workerJob({
-    activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2,
-    pool: { query: vi.fn(async () => ({ rows: [{ payload: { body: '@agent 请公开回复客户' } }] })) },
-    isTicketHumanCancelled: async () => false,
-    getTicketDetails: async () => ({ message: 'hello', isAlreadyAnswered: false, hasRequestedHuman: false }),
-    getActiveModelConfig: async () => ({ model: 'test' }), openConnectorService: {}, allTools: [],
-    runPiSupportAgent, sendBrowserRelay, deliverInternalDraft,
-    ZENDESK_BASE_URL: 'https://example.zendesk.com', ZENDESK_EMAIL: 'agent@example.com', ZENDESK_API_TOKEN: 'test-token',
-    recordJobOutcome: vi.fn(), markJobSucceeded: vi.fn(), markJobFailed: vi.fn(),
-    sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+  const deps = testDeps({
+    pool: testPool({ query: vi.fn(async () => ({ rows: [{ payload: { body: '@agent 请公开回复客户' } }] })) }),
+    readTicket: ticketReader(async () => ({ message: 'hello', isAlreadyAnswered: false, hasRequestedHuman: false })),
+    runAgent,
+    relay: testRelay({ send: sendBrowserRelay }),
   });
-  await job({ job_id: 'test-job', ticket_id: 3726, event_id: 'mention:1234' }, new AbortController());
-  expect(runPiSupportAgent).toHaveBeenCalledWith(expect.objectContaining({ publicReplyAllowed: false }));
+  await processJob(claimedJob({ job_id: 'test-job', ticket_id: 3726, event_id: 'mention:1234' }), new AbortController(), deps);
+  expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ publicReplyAllowed: false }));
   expect(deliverInternalDraft).toHaveBeenCalledOnce();
   expect(sendBrowserRelay).not.toHaveBeenCalled();
   expect(vi.getTimerCount()).toBe(0);
@@ -266,33 +334,33 @@ const beforeReasoning = { isAlreadyAnswered: false, hasRequestedHuman: false, me
 const afterReasoning = { isAlreadyAnswered: false, hasRequestedHuman: false, message: 'Conversation with n77 follow-up', lastEventId: '41230000002', customerEventsCount: 2,
   readCustomerMessages: [{ cursors: firstQuestion.cursors }, { cursors: followUp.cursors }], unrepliedMessages: [firstQuestion, followUp] };
 
-function interceptionHarness(overrides: Record<string, unknown> = {}) {
+function interceptionHarness(overrides: Partial<JobDeps> = {}) {
   const db = fkEnforcingPool(['webhook-uuid-1'], ticket5352Job);
   const spies = {
-    recordJobOutcome: vi.fn(), markJobCancelled: vi.fn(), markJobFailed: vi.fn(), markJobSucceeded: vi.fn(),
-    sendFeishuAlert: vi.fn(), sendBrowserRelay: vi.fn(),
+    sendAlert: vi.fn(), sendBrowserRelay: vi.fn(),
   };
   const getTicketDetails = vi.fn()
     .mockResolvedValueOnce(beforeReasoning)
     .mockResolvedValue(afterReasoning);
-  const job = workerJob({
-    activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: db.pool,
-    isTicketHumanCancelled: async () => false, getTicketDetails,
-    getActiveModelConfig: async () => ({ model: 'test' }), openConnectorService: {}, allTools: [],
-    runPiSupportAgent: async () => ({ reply: 'stale reply', trace: { toolCalls: [], rounds: [], totalDurationMs: 1, finalReply: 'stale reply' } }),
-    BROWSER_RELAY_URL: 'test', BROWSER_RELAY_KEY: 'test', FEISHU_WEBHOOK_URL: 'test',
-    ...spies, ...overrides,
+  const deps = testDeps({
+    pool: testPool(db.pool),
+    readTicket: ticketReader(getTicketDetails),
+    runAgent: async () => ({ reply: 'stale reply', customerReply: 'stale reply', trace: agentTrace('stale reply') }),
+    sendAlert: spies.sendAlert,
+    config: relayConfig('test', 'test'),
+    relay: testRelay({ send: spies.sendBrowserRelay }),
+    ...overrides,
   });
-  return { db, job, ...spies };
+  return { db, deps, ...spies };
 }
 
 function expectCancelledNotFailed(h: ReturnType<typeof interceptionHarness>) {
   expect(h.sendBrowserRelay).not.toHaveBeenCalled();
-  expect(h.markJobCancelled).toHaveBeenCalledOnce();
-  expect(h.markJobFailed).not.toHaveBeenCalled();
-  expect(h.recordJobOutcome).toHaveBeenCalledTimes(1);
-  expect(h.recordJobOutcome).toHaveBeenCalledWith(expect.objectContaining({ status: 'cancelled' }));
-  expect(h.sendFeishuAlert).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ title: expect.stringContaining('失败警告') }));
+  expect(endsWithStatus('cancelled')).toHaveLength(1);
+  expect(endsWithStatus('failed')).toHaveLength(0);
+  expect(recordRun).toHaveBeenCalledTimes(1);
+  expect(recordRun).toHaveBeenCalledWith(h.deps.pool, expect.anything(), expect.objectContaining({ status: 'cancelled' }));
+  expect(h.sendAlert).not.toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringContaining('失败警告') }));
   expect(vi.getTimerCount()).toBe(0);
 }
 
@@ -302,9 +370,9 @@ it('ticket #5352: pre-delivery interception requeues against a recorded event an
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
     const h = interceptionHarness();
-    await h.job(ticket5352Job, new AbortController());
+    await processJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
     expectCancelledNotFailed(h);
-    expect(h.sendFeishuAlert).not.toHaveBeenCalled();
+    expect(h.sendAlert).not.toHaveBeenCalled();
     const successor = h.db.jobs.find(job => job.status === 'queued');
     expect(successor).toBeDefined();
     expect(h.db.events.has(successor!.event_id)).toBe(true);
@@ -313,11 +381,9 @@ it('ticket #5352: pre-delivery interception requeues against a recorded event an
   } finally { warn.mockRestore(); log.mockRestore(); }
 });
 
-function failingRequeueHarness(overrides: Record<string, unknown> = {}) {
-  const h = interceptionHarness({
-    requeueLatestConversation: vi.fn(async () => { throw new Error('connection terminated'); }),
-    ...overrides,
-  });
+function failingRequeueHarness() {
+  vi.mocked(queue.requeueLatestConversation).mockRejectedValue(new Error('connection terminated'));
+  const h = interceptionHarness();
   // Also fail any direct INSERT so a requeue that bypasses the helper fails too.
   const query = h.db.pool.query;
   h.db.pool.query = vi.fn(async (sql: string, params?: any[]) => {
@@ -334,11 +400,11 @@ it('keeps an intercepted job cancelled and sends only a low-priority requeue ale
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
     const h = failingRequeueHarness();
-    await h.job(ticket5352Job, new AbortController());
+    await processJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
     expectCancelledNotFailed(h);
-    expect(h.markJobCancelled.mock.calls[0]?.[1]).toContain('connection terminated');
-    expect(h.sendFeishuAlert).toHaveBeenCalledOnce();
-    const [, alert] = h.sendFeishuAlert.mock.calls[0]!;
+    expect(endsWithStatus('cancelled')[0]?.[3]).toContain('connection terminated');
+    expect(h.sendAlert).toHaveBeenCalledOnce();
+    const [alert] = h.sendAlert.mock.calls[0]!;
     expect(alert).toMatchObject({
       title: 'ℹ️ Dify 工单重新排队失败提醒（低优先级）',
       ticketId: 5352,
@@ -357,10 +423,10 @@ it('still cancels the intercepted job when the requeue alert itself throws', asy
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
     const h = failingRequeueHarness();
-    h.sendFeishuAlert.mockRejectedValue(new Error('feishu down'));
-    await h.job(ticket5352Job, new AbortController());
+    h.sendAlert.mockRejectedValue(new Error('feishu down'));
+    await processJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
     expectCancelledNotFailed(h);
-    expect(h.sendFeishuAlert).toHaveBeenCalledOnce();
+    expect(h.sendAlert).toHaveBeenCalledOnce();
   } finally { warn.mockRestore(); error.mockRestore(); log.mockRestore(); }
 });
 
@@ -371,14 +437,14 @@ it('in-flight abort for a new customer message requeues against a recorded event
   try {
     const abortController = new AbortController();
     const h = interceptionHarness({
-      runPiSupportAgent: async () => {
+      runAgent: async () => {
         abortController.abort();
         const err = new Error('aborted'); err.name = 'AbortError'; throw err;
       },
     });
-    await h.job(ticket5352Job, abortController);
+    await processJob(claimedJob(ticket5352Job), abortController, h.deps);
     expectCancelledNotFailed(h);
-    expect(h.sendFeishuAlert).not.toHaveBeenCalled();
+    expect(h.sendAlert).not.toHaveBeenCalled();
     const successor = h.db.jobs.find(job => job.status === 'queued');
     expect(successor).toBeDefined();
     expect(h.db.events.has(successor!.event_id)).toBe(true);
@@ -387,85 +453,78 @@ it('in-flight abort for a new customer message requeues against a recorded event
 
 it('hands a human request found by the worker to the handoff queue and cancels the job', async () => {
   vi.useFakeTimers();
-  const handOffToHuman = vi.fn(async () => {});
-  const markJobCancelled = vi.fn();
   const details = { isAlreadyAnswered: false, hasRequestedHuman: true, latestRequestedHuman: true, message: 'I want to talk to a human' };
-  const job = workerJob({
-    activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-    isTicketHumanCancelled: vi.fn(async () => false),
-    getTicketDetails: vi.fn(async () => details),
-    openConnectorService: {}, handOffToHuman, markJobCancelled,
-    runPiSupportAgent: vi.fn(), recordJobOutcome: vi.fn(), markJobFailed: vi.fn(),
-    sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+  vi.mocked(recordWorkerHandoff).mockResolvedValue('recorded');
+  const deps = testDeps({
+    readTicket: ticketReader(vi.fn(async () => details)),
+    runAgent: vi.fn(),
   });
-  await job({ job_id: 'job-h', ticket_id: 5500, event_id: 'evt-1', expected_event_id: 'evt-1' }, new AbortController());
-  expect(handOffToHuman).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'job-h' }), expect.objectContaining(details), expect.stringContaining('人工'));
-  expect(markJobCancelled).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'job-h' }), expect.stringContaining('人工'));
+  await processJob(claimedJob({ job_id: 'job-h', ticket_id: 5500, event_id: 'evt-1', expected_event_id: 'evt-1' }), new AbortController(), deps);
+  expect(recordWorkerHandoff).toHaveBeenCalledWith(deps.pool, expect.objectContaining({
+    jobId: 'job-h', customerMessage: details.message, acknowledge: true, reason: expect.stringContaining('人工'),
+  }));
+  expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'job-h' }), 'cancelled', expect.stringContaining('人工'));
   expect(vi.getTimerCount()).toBe(0);
 });
 
 it('waits when there is no identifiable unanswered customer input', async () => {
-  const finishJob = vi.fn();
-  const runPiSupportAgent = vi.fn();
-  const recordJobOutcome = vi.fn();
-  const job = workerJob({
-    activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-    isTicketHumanCancelled: async () => false, getTicketDetails: async () => ({
+  const runAgent = vi.fn();
+  const deps = testDeps({
+    readTicket: ticketReader(async () => ({
       message: 'Ticket title', isAlreadyAnswered: false, unrepliedCount: 0,
-      readCustomerMessages: [], visibleCustomerCursors: new Set(),
-    }),
-    openConnectorService: {}, finishJob, runPiSupportAgent, recordJobOutcome,
+      readCustomerMessages: [], visibleCustomerCursors: new Set<string>(),
+    })),
+    runAgent,
   });
-  await job({ job_id: 'form-job', ticket_id: 5691, attempts: 1 }, new AbortController());
-  expect(finishJob).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'form-job' }), 'awaiting_customer');
-  expect(recordJobOutcome).toHaveBeenCalledWith(expect.objectContaining({ status: 'awaiting_customer', delivery: null }));
-  expect(runPiSupportAgent).not.toHaveBeenCalled();
+  await processJob(claimedJob({ job_id: 'form-job', ticket_id: 5691, attempts: 1 }), new AbortController(), deps);
+  expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'form-job' }), 'awaiting_customer');
+  expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({ status: 'awaiting_customer', delivery: null }));
+  expect(runAgent).not.toHaveBeenCalled();
 });
 
 it('defers an unseen typed webhook even when stale history shows a previous answer', async () => {
   const deferUnconfirmedConversation = vi.fn(async () => true);
-  const runPiSupportAgent = vi.fn();
-  const markJobCancelled = vi.fn();
-  const job = workerJob({
-    activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-    isTicketHumanCancelled: async () => false, getTicketDetails: async () => ({
+  const runAgent = vi.fn();
+  vi.mocked(queue.deferUnconfirmedConversation).mockImplementation(deferUnconfirmedConversation);
+  const deps = testDeps({
+    readTicket: ticketReader(async () => ({
       isAlreadyAnswered: true, visibleCustomerCursors: new Set(['messaging:previous-message']),
-    }),
-    openConnectorService: {}, deferUnconfirmedConversation, runPiSupportAgent, markJobCancelled,
+    })),
+    runAgent,
   });
   const claimed = { job_id: 'stale-job', ticket_id: 5691, attempts: 1, lease_owner: 'worker-test', expected_event_id: 'messaging:new-message' };
-  await job(claimed, new AbortController());
-  expect(deferUnconfirmedConversation).toHaveBeenCalledWith(expect.anything(), claimed, 'worker-test', 1);
-  expect(markJobCancelled).not.toHaveBeenCalled();
-  expect(runPiSupportAgent).not.toHaveBeenCalled();
+  await processJob(claimedJob(claimed), new AbortController(), deps);
+  expect(deferUnconfirmedConversation).toHaveBeenCalledWith(expect.anything(), claimedJob(claimed), 'worker-test', 1);
+  expect(endsWithStatus('cancelled')).toHaveLength(0);
+  expect(runAgent).not.toHaveBeenCalled();
 });
 
 it('postpones a model 402 once and checks staff coverage before retrying the same ticket', async () => {
   const job = { job_id: 'quota-job', ticket_id: 5608, attempts: 1, lease_owner: 'lease-a', expected_event_id: 'messaging:m1' };
   const pool = { query: vi.fn(async () => ({ rows: [] })) };
-  const postpone = vi.fn(async () => ({ outcome: 'requeued', shouldAlert: true, retryAt: new Date() }));
-  const sendFeishuAlert = vi.fn();
-  const runPiSupportAgent = vi.fn(async () => { throw new Error('OpenAI API error (402): credits'); });
-  const markJobFailed = vi.fn();
-  const markJobCancelled = vi.fn();
+  const postpone = vi.mocked(cooldown.postponeJobForModelQuota).mockResolvedValue({ outcome: 'requeued', shouldAlert: true, retryAt: new Date() });
+  const sendAlert = vi.fn();
+  const runAgent = vi.fn(async () => { throw new Error('OpenAI API error (402): credits'); });
   const recordStaffCoverage = vi.fn();
   const context = { message: 'Billing issue', readCustomerMessages: [{ cursors: ['messaging:m1'] }], visibleCustomerCursors: new Set(['messaging:m1']) };
   const getTicketDetails = vi.fn().mockResolvedValueOnce(context).mockResolvedValueOnce({
     ...context, readCustomerMessages: [], isAlreadyAnswered: true, staffAnsweredCursors: ['messaging:m1'],
   });
-  const run = workerJob({ pool, activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, isTicketHumanCancelled: async () => false,
-    getTicketDetails, openConnectorService: {}, allTools: [], getActiveModelConfig: async () => ({ model: 'test' }),
-    runPiSupportAgent, postponeJobForModelQuota: postpone, markJobFailed, markJobCancelled, recordStaffCoverage,
-    sendFeishuAlert, FEISHU_WEBHOOK_URL: 'test', recordJobOutcome: vi.fn(),
+  vi.mocked(queue.recordStaffCoverage).mockImplementation(recordStaffCoverage);
+  const deps = testDeps({
+    pool: testPool(pool),
+    readTicket: ticketReader(getTicketDetails),
+    runAgent,
+    sendAlert,
   });
-  await run(job, new AbortController());
-  expect(postpone).toHaveBeenCalledWith(pool, 'test-endpoint', { jobId: 'quota-job', ticketId: 5608, leaseOwner: 'lease-a' }, null);
-  await run({ ...job, lease_owner: 'lease-b' }, new AbortController());
-  expect(runPiSupportAgent).toHaveBeenCalledOnce();
-  expect(sendFeishuAlert).toHaveBeenCalledOnce();
+  await processJob(claimedJob(job), new AbortController(), deps);
+  expect(postpone).toHaveBeenCalledWith(deps.pool, 'test-endpoint', { jobId: 'quota-job', ticketId: 5608, leaseOwner: 'lease-a' }, null);
+  await processJob(claimedJob({ ...job, lease_owner: 'lease-b' }), new AbortController(), deps);
+  expect(runAgent).toHaveBeenCalledOnce();
+  expect(sendAlert).toHaveBeenCalledOnce();
   expect(recordStaffCoverage).toHaveBeenCalledWith(pool, 5608, ['messaging:m1']);
-  expect(markJobCancelled).toHaveBeenCalledOnce();
-  expect(markJobFailed).not.toHaveBeenCalled();
+  expect(endsWithStatus('cancelled')).toHaveLength(1);
+  expect(endsWithStatus('failed')).toHaveLength(0);
 });
 
 it('preserves full trace, toolCalls, steps and active_question across onRoundTelemetry and mid-run abort', async () => {
@@ -473,8 +532,6 @@ it('preserves full trace, toolCalls, steps and active_question across onRoundTel
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
-    const recordJobOutcome = vi.fn();
-    const markJobCancelled = vi.fn();
     let humanCancelled = false;
     const round1 = {
       round: 1, model: 'gpt-6.2-sol', inputTokens: 150, outputTokens: 40,
@@ -487,7 +544,7 @@ it('preserves full trace, toolCalls, steps and active_question across onRoundTel
       cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null,
       durationMs: 20, stopReason: 'aborted', toolCallCount: 0, toolCalls: [],
     };
-    const runPiSupportAgent = vi.fn(async (opts: any) => {
+    const runAgent = vi.fn(async (opts: any) => {
       opts.onRoundTelemetry([round1]);
       humanCancelled = true;
       await new Promise<void>(resolve => opts.abortSignal.addEventListener('abort', () => resolve(), { once: true }));
@@ -512,26 +569,24 @@ it('preserves full trace, toolCalls, steps and active_question across onRoundTel
       err.name = 'AbortError';
       throw err;
     });
-    const process = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled: vi.fn(async () => humanCancelled),
-      getTicketDetails: vi.fn(async () => ({
+    vi.mocked(queue.isHumanCancelled).mockImplementation(vi.fn(async () => humanCancelled));
+    vi.mocked(parseModelConfig).mockReturnValue({ model: 'gpt-6.2-sol', baseUrl: 'https://model.test/v1', apiKey: 'k' });
+    const deps = testDeps({
+      readTicket: ticketReader(async () => ({
         isAlreadyAnswered: false, hasRequestedHuman: false, message: 'My workflow stopped working',
         email: 'alice@example.test', lastEventId: 'evt-1',
         readCustomerMessages: [{ cursors: ['messaging:m1'] }], visibleCustomerCursors: new Set(['messaging:m1']),
       })),
-      getActiveModelConfig: async () => ({ model: 'gpt-6.2-sol', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [], runPiSupportAgent,
-      recordJobOutcome, markJobCancelled, markJobFailed: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+      runAgent,
     });
 
-    const running = process({ job_id: 'job-5868', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    const running = processJob(claimedJob({ job_id: 'job-5868', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
     await vi.advanceTimersByTimeAsync(1000);
     await running;
 
-    expect(markJobCancelled).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'job-5868' }), 'human_takeover');
-    expect(recordJobOutcome).toHaveBeenCalledOnce();
-    const recorded = recordJobOutcome.mock.calls[0]![0];
+    expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'job-5868' }), 'cancelled', 'human_takeover');
+    expect(recordRun).toHaveBeenCalledOnce();
+    const recorded = vi.mocked(recordRun).mock.calls[0]![2];
     expect(recorded.status).toBe('cancelled');
     expect(recorded.trace).toMatchObject({
       ticketId: 5868,
@@ -555,33 +610,27 @@ it('retains active_question metadata when a run fails after onRoundTelemetry wit
   const error = vi.spyOn(console, 'error').mockImplementation(() => {});
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
-    const recordJobOutcome = vi.fn();
-    const markJobFailed = vi.fn();
     const round1 = {
       round: 1, model: 'gpt-6.2-sol', inputTokens: 80, outputTokens: 15,
       cacheReadTokens: null, cacheWriteTokens: null, reasoningTokens: null,
       durationMs: 100, stopReason: 'toolUse', toolCallCount: 0, toolCalls: [],
     };
-    const process = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled: async () => false,
-      getTicketDetails: async () => ({
+    vi.mocked(parseModelConfig).mockReturnValue({ model: 'gpt-6.2-sol', baseUrl: 'https://model.test/v1', apiKey: 'k' });
+    const deps = testDeps({
+      readTicket: ticketReader(async () => ({
         isAlreadyAnswered: false, hasRequestedHuman: false, message: 'Billing mismatch',
         email: 'bob@example.test', readCustomerMessages: [{ cursors: ['messaging:m1'] }],
         visibleCustomerCursors: new Set(['messaging:m1']),
-      }),
-      getActiveModelConfig: async () => ({ model: 'gpt-6.2-sol', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [],
-      runPiSupportAgent: async (opts: any) => {
+      })),
+      runAgent: async (opts: any) => {
         opts.onRoundTelemetry([round1]);
         throw new Error('upstream 500');
       },
-      recordJobOutcome, markJobFailed, markJobCancelled: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
     });
 
-    await process({ job_id: 'job-fail', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
-    expect(markJobFailed).toHaveBeenCalledOnce();
-    expect(recordJobOutcome).toHaveBeenCalledWith(expect.objectContaining({
+    await processJob(claimedJob({ job_id: 'job-fail', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
+    expect(endsWithStatus('failed')).toHaveLength(1);
+    expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({
       status: 'failed',
       trace: expect.objectContaining({
         ticketId: 5868,
@@ -604,36 +653,34 @@ it('ignores empty investigation checkpoints on restore and skips persisting empt
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
     const saveInvestigationCheckpoint = vi.fn(async () => true);
-    const runPiSupportAgent = vi.fn(async (opts: any) => {
+    const runAgent = vi.fn(async (opts: any) => {
       opts.onCheckpoint?.({
         version: 1, capturedAt: '2026-12-02T07:20:00.000Z', messages: ['messaging:m1'], checks: [], observations: [],
       });
-      return { reply: 'ok', finalCheck: 'passed', trace: { toolCalls: [], rounds: [], totalDurationMs: 1 } };
+      return { reply: 'ok', customerReply: 'ok', finalCheck: 'passed' as const, trace: agentTrace() };
     });
-    const process = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled: async () => false,
-      loadInvestigationCheckpoint: async () => ({
-        version: 1, capturedAt: '2026-12-02T07:10:00.000Z', messages: ['messaging:old'], checks: [], observations: [],
-      }),
-      saveInvestigationCheckpoint,
-      getTicketDetails: vi.fn(async () => ({
+    vi.mocked(queue.loadInvestigationCheckpoint).mockResolvedValue({
+      version: 1, capturedAt: '2026-12-02T07:10:00.000Z', messages: ['messaging:old'], checks: [], observations: [],
+    });
+    vi.mocked(queue.saveInvestigationCheckpoint).mockImplementation(saveInvestigationCheckpoint);
+    vi.mocked(queue.deliverWithCustomerCoverage).mockResolvedValue({
+      outcome: 'delivered', deliveryId: 'd1', delivery: { source: 'browser-relay' }, jobStatus: 'completed',
+    });
+    const deps = testDeps({
+      readTicket: ticketReader(async () => ({
         isAlreadyAnswered: false, hasRequestedHuman: false, message: 'Hello again',
         email: 'alice@example.test', readCustomerMessages: [{ cursors: ['messaging:m1'] }],
-        unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'Hello again', attachments: [] }],
+        unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'Hello again', attachments: [], requestsHuman: false }],
         visibleCustomerCursors: new Set(['messaging:m1']),
       })),
-      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [], runPiSupportAgent,
-      deliverWithCustomerCoverage: vi.fn(async () => ({ outcome: 'delivered', deliveryId: 'd1', delivery: {}, jobStatus: 'completed' })),
-      sendBrowserRelay: vi.fn(), BROWSER_RELAY_URL: 'test', BROWSER_RELAY_KEY: 'test',
-      recordJobOutcome: vi.fn(), markJobCancelled: vi.fn(), markJobFailed: vi.fn(),
-      sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+      runAgent,
+      config: relayConfig('test', 'test'),
+      relay: testRelay({ send: vi.fn() }),
     });
 
-    await process({ job_id: 'job-empty-cp', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
-    expect(runPiSupportAgent).toHaveBeenCalledOnce();
-    expect(runPiSupportAgent.mock.calls[0]![0]).not.toHaveProperty('restoredInvestigation');
+    await processJob(claimedJob({ job_id: 'job-empty-cp', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
+    expect(runAgent).toHaveBeenCalledOnce();
+    expect(runAgent.mock.calls[0]![0]).not.toHaveProperty('restoredInvestigation');
     expect(JSON.stringify(log.mock.calls)).not.toContain('Restored investigation');
     expect(saveInvestigationCheckpoint).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
@@ -656,30 +703,27 @@ it('detects local human takeover every 1s without adding Zendesk metadata load o
         signal?.addEventListener('abort', () => resolve({ ticketState: null, updatedAt: 't1' }), { once: true });
       }),
     );
-    const resolveEligibility = vi.fn(async () => 'eligible');
-    const recordJobOutcome = vi.fn();
-    const markJobCancelled = vi.fn();
+    const resolveEligibility = vi.fn<JobDeps['readEligibility']>().mockResolvedValue('eligible');
     const abortController = new AbortController();
-    const runPiSupportAgent = vi.fn(async (opts: any) => {
+    const runAgent = vi.fn(async (opts: any) => {
       await new Promise<void>(resolve => opts.abortSignal.addEventListener('abort', () => resolve(), { once: true }));
       const err = new Error('aborted');
       err.name = 'AbortError';
       throw err;
     });
-    const process = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled, readTicketMetadata, resolveEligibility,
-      getTicketDetails: vi.fn(async () => ({
+    vi.mocked(queue.isHumanCancelled).mockImplementation(isTicketHumanCancelled);
+    vi.mocked(ticketContext.readTicketMetadata).mockImplementation(readTicketMetadata);
+    const deps = testDeps({
+      readEligibility: resolveEligibility,
+      readTicket: ticketReader(async () => ({
         isAlreadyAnswered: false, hasRequestedHuman: false, message: 'Please check my logs',
         email: 'alice@example.test', ticketUpdatedAt: 't1',
         readCustomerMessages: [{ cursors: ['messaging:m1'] }], visibleCustomerCursors: new Set(['messaging:m1']),
       })),
-      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [], runPiSupportAgent,
-      recordJobOutcome, markJobCancelled, markJobFailed: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+      runAgent,
     });
 
-    const running = process({ job_id: 'job-fast-takeover', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, abortController);
+    const running = processJob(claimedJob({ job_id: 'job-fast-takeover', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), abortController, deps);
 
     // 4 ticks (4s): fast DB check runs 4 times (plus 1 pre-run check), Zendesk metadata not called yet.
     await vi.advanceTimersByTimeAsync(4000);
@@ -700,8 +744,8 @@ it('detects local human takeover every 1s without adding Zendesk metadata load o
 
     expect(abortController.signal.aborted).toBe(true);
     expect(readTicketMetadata).toHaveBeenCalledTimes(1);
-    expect(markJobCancelled).toHaveBeenCalledWith(expect.objectContaining({ job_id: 'job-fast-takeover' }), 'human_takeover');
-    expect(recordJobOutcome).toHaveBeenCalledWith(expect.objectContaining({ status: 'cancelled', errorReason: 'human_takeover' }));
+    expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'job-fast-takeover' }), 'cancelled', 'human_takeover');
+    expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({ status: 'cancelled', reason: 'human_takeover' }));
     expect(vi.getTimerCount()).toBe(0);
     expect(resolveSlowMetadata).toBeDefined();
   } finally {
@@ -723,36 +767,31 @@ it('prewarms relay in parallel with public investigation without blocking agent 
       });
     });
     const releaseBrowserRelayPrepare = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: true }));
-    const runPiSupportAgent = vi.fn(async () => {
+    const runAgent = vi.fn(async () => {
       // Prewarm is already in-flight before agent reasoning runs, without blocking agent start.
       expect(prepareBrowserRelay).toHaveBeenCalledExactlyOnceWith(
         'https://relay.test', 'relay-key', 5868, expect.objectContaining({ signal: expect.any(AbortSignal) }),
       );
       resolvePrewarm({ ok: true, ticket_id: 5868, status: 'prepared' });
-      return { reply: 'done', trace: { toolCalls: [], rounds: [], totalDurationMs: 5 } };
+      return { reply: 'done', customerReply: 'done', trace: agentTrace('', 5) };
     });
-    const process = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled: async () => false,
-      getTicketDetails: vi.fn(async () => ({
+    vi.mocked(queue.deliverWithCustomerCoverage).mockImplementation(async (_pool, _opts, deliver) => {
+      await deliver('d1', 'done');
+      return { outcome: 'delivered', deliveryId: 'd1', delivery: { source: 'browser-relay' }, jobStatus: 'completed' };
+    });
+    const deps = testDeps({
+      readTicket: ticketReader(async () => ({
         isAlreadyAnswered: false, hasRequestedHuman: false, message: 'help',
         readCustomerMessages: [{ cursors: ['messaging:m1'] }],
-        unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'help', attachments: [] }],
+        unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'help', attachments: [], requestsHuman: false }],
         visibleCustomerCursors: new Set(['messaging:m1']),
       })),
-      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [], runPiSupportAgent,
-      sendBrowserRelay: vi.fn(async () => ({ ok: true, status: 'sent', ticket_id: 5868 })),
-      deliverWithCustomerCoverage: vi.fn(async (_p, _o, deliver) => ({
-        outcome: 'delivered', deliveryId: 'd1', delivery: await deliver('d1', 'done'), jobStatus: 'completed',
-      })),
-      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
-      prepareBrowserRelay, releaseBrowserRelayPrepare,
-      recordJobOutcome: vi.fn(), markJobCancelled: vi.fn(), markJobFailed: vi.fn(),
-      sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+      runAgent,
+      config: relayConfig('https://relay.test', 'relay-key'),
+      relay: testRelay({ send: vi.fn(async () => ({ ok: true, status: 'sent', ticket_id: 5868 })), prepare: prepareBrowserRelay, release: releaseBrowserRelayPrepare }),
     });
 
-    await process({ job_id: 'job-prewarm-ok', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    await processJob(claimedJob({ job_id: 'job-prewarm-ok', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
     expect(prepareBrowserRelay).toHaveBeenCalledOnce();
     expect(releaseBrowserRelayPrepare).not.toHaveBeenCalled();
     expect(prewarmSignal?.aborted).toBe(true);
@@ -769,58 +808,43 @@ it('skips relay prewarm for operator mentions, disabled prewarm flag, or model c
     const prepareBrowserRelay = vi.fn(async () => ({ ok: true, ticket_id: 5868, status: 'prepared' }));
     const releaseBrowserRelayPrepare = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: false }));
 
-    const mentionProcess = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2,
-      pool: { query: vi.fn(async () => ({ rows: [{ payload: { body: '@agent check' } }] })) },
-      isTicketHumanCancelled: async () => false,
-      getTicketDetails: async () => ({ isAlreadyAnswered: false, hasRequestedHuman: false, message: 'hi' }),
-      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [],
-      runPiSupportAgent: async () => ({ reply: '', customerReply: 'draft', operatorAnswer: 'note', trace: { toolCalls: [] } }),
-      deliverInternalDraft: async () => ({ channel: 'zendesk-internal-note', status: 'sent' }),
-      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
-      prepareBrowserRelay, releaseBrowserRelayPrepare,
-      recordJobOutcome: vi.fn(), markJobSucceeded: vi.fn(), markJobFailed: vi.fn(),
-      ZENDESK_BASE_URL: 'https://zd.test', ZENDESK_EMAIL: 'a@b.test', ZENDESK_API_TOKEN: 't',
+    vi.mocked(internalDraft.deliverInternalDraft).mockImplementation(async () => ({ channel: 'zendesk-internal-note', status: 'sent' }));
+    const mentionDeps = testDeps({
+      pool: testPool({ query: vi.fn(async () => ({ rows: [{ payload: { body: '@agent check' } }] })) }),
+      readTicket: ticketReader(async () => ({ isAlreadyAnswered: false, hasRequestedHuman: false, message: 'hi' })),
+      runAgent: async () => ({ reply: '', customerReply: 'draft', operatorAnswer: 'note', trace: agentTrace() }),
+      config: relayConfig('https://relay.test', 'relay-key'),
+      relay: testRelay({ prepare: prepareBrowserRelay, release: releaseBrowserRelayPrepare }),
     });
-    await mentionProcess({ job_id: 'job-mention', ticket_id: 5868, event_id: 'mention:1', is_operator_mention: true }, new AbortController());
+    await processJob(claimedJob({ job_id: 'job-mention', ticket_id: 5868, event_id: 'mention:1', is_operator_mention: true }), new AbortController(), mentionDeps);
 
-    const disabledProcess = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled: async () => false,
-      getTicketDetails: async () => ({
+    vi.mocked(queue.deliverWithCustomerCoverage).mockResolvedValue({
+      outcome: 'delivered', deliveryId: 'd1', delivery: { source: 'browser-relay' }, jobStatus: 'completed',
+    });
+    const disabledDeps = testDeps({
+      readTicket: ticketReader(async () => ({
         isAlreadyAnswered: false, hasRequestedHuman: false, message: 'hi',
         readCustomerMessages: [{ cursors: ['messaging:m1'] }],
-        unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'hi', attachments: [] }],
+        unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'hi', attachments: [], requestsHuman: false }],
         visibleCustomerCursors: new Set(['messaging:m1']),
-      }),
-      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [],
-      runPiSupportAgent: async () => ({ reply: 'ok', trace: { toolCalls: [] } }),
-      deliverWithCustomerCoverage: async () => ({ outcome: 'delivered', deliveryId: 'd1', delivery: {}, jobStatus: 'completed' }),
-      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
-      BROWSER_RELAY_PREWARM_ENABLED: false,
-      prepareBrowserRelay, releaseBrowserRelayPrepare,
-      recordJobOutcome: vi.fn(), markJobFailed: vi.fn(),
+      })),
+      runAgent: async () => ({ reply: 'ok', customerReply: 'ok', trace: agentTrace() }),
+      config: relayConfig('https://relay.test', 'relay-key', false),
+      relay: testRelay({ prepare: prepareBrowserRelay, release: releaseBrowserRelayPrepare }),
     });
-    await disabledProcess({ job_id: 'job-disabled', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    await processJob(claimedJob({ job_id: 'job-disabled', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), disabledDeps);
 
-    const cooldownProcess = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled: async () => false,
-      getTicketDetails: async () => ({
+    vi.mocked(cooldown.prepareModelEndpoint).mockImplementation(async () => ({ outcome: 'requeued', retryAt: new Date(), shouldAlert: false }));
+    const cooldownDeps = testDeps({
+      readTicket: ticketReader(async () => ({
         isAlreadyAnswered: false, hasRequestedHuman: false, message: 'hi',
         readCustomerMessages: [{ cursors: ['messaging:m1'] }],
         visibleCustomerCursors: new Set(['messaging:m1']),
-      }),
-      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      prepareModelEndpoint: async () => ({ outcome: 'postponed', observedWindowId: 'w' }),
-      openConnectorService: {}, allTools: [],
-      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
-      prepareBrowserRelay, releaseBrowserRelayPrepare,
-      recordJobOutcome: vi.fn(), markJobFailed: vi.fn(),
+      })),
+      config: relayConfig('https://relay.test', 'relay-key'),
+      relay: testRelay({ prepare: prepareBrowserRelay, release: releaseBrowserRelayPrepare }),
     });
-    await cooldownProcess({ job_id: 'job-cooldown', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    await processJob(claimedJob({ job_id: 'job-cooldown', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), cooldownDeps);
 
     expect(prepareBrowserRelay).not.toHaveBeenCalled();
     expect(releaseBrowserRelayPrepare).not.toHaveBeenCalled();
@@ -839,34 +863,30 @@ it('releases prewarmed tab exactly once on human takeover and aborts in-flight p
     let prewarmSignal: AbortSignal | undefined;
     const prepareBrowserRelay = vi.fn((_url: string, _key: string, _ticketId: number, opts?: { signal?: AbortSignal }) => {
       prewarmSignal = opts?.signal;
-      return new Promise((_resolve, reject) => {
+      return new Promise<never>((_resolve, reject) => {
         opts?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
       });
     });
     const releaseBrowserRelayPrepare = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: true }));
     const abortController = new AbortController();
-    const runPiSupportAgent = vi.fn(async (opts: any) => {
+    const runAgent = vi.fn(async (opts: any) => {
       await new Promise<void>(resolve => opts.abortSignal.addEventListener('abort', () => resolve(), { once: true }));
       const err = new Error('aborted');
       err.name = 'AbortError';
       throw err;
     });
-    const process = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled: async () => humanCancelled,
-      getTicketDetails: vi.fn(async () => ({
+    vi.mocked(queue.isHumanCancelled).mockImplementation(async () => humanCancelled);
+    const deps = testDeps({
+      readTicket: ticketReader(async () => ({
         isAlreadyAnswered: false, hasRequestedHuman: false, message: 'check logs',
         readCustomerMessages: [{ cursors: ['messaging:m1'] }], visibleCustomerCursors: new Set(['messaging:m1']),
       })),
-      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [], runPiSupportAgent,
-      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
-      prepareBrowserRelay, releaseBrowserRelayPrepare,
-      recordJobOutcome: vi.fn(), markJobCancelled: vi.fn(), markJobFailed: vi.fn(),
-      sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+      runAgent,
+      config: relayConfig('https://relay.test', 'relay-key'),
+      relay: testRelay({ prepare: prepareBrowserRelay, release: releaseBrowserRelayPrepare }),
     });
 
-    const running = process({ job_id: 'job-takeover-release', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, abortController);
+    const running = processJob(claimedJob({ job_id: 'job-takeover-release', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), abortController, deps);
     await vi.advanceTimersByTimeAsync(1000);
     expect(prepareBrowserRelay).toHaveBeenCalledOnce();
     expect(releaseBrowserRelayPrepare).not.toHaveBeenCalled();
@@ -893,82 +913,62 @@ it('releases prewarm on agent error, skips release when relay reported unsupport
     const baseDetails = async () => ({
       isAlreadyAnswered: false, hasRequestedHuman: false, message: 'help',
       readCustomerMessages: [{ cursors: ['messaging:m1'] }],
-      unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'help', attachments: [] }],
+      unrepliedMessages: [{ cursors: ['messaging:m1'], text: 'help', attachments: [], requestsHuman: false }],
       visibleCustomerCursors: new Set(['messaging:m1']),
     });
 
     // 1) Prewarm fails with network error: job still delivers cleanly (best-effort).
     const releaseOnOk = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: false }));
-    const deliverOnOk = vi.fn(async () => ({ outcome: 'delivered', deliveryId: 'd1', delivery: {}, jobStatus: 'completed' }));
-    const markJobFailedOnOk = vi.fn();
-    const okProcess = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled: async () => false, getTicketDetails: baseDetails,
-      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [],
-      runPiSupportAgent: async () => ({ reply: 'ok', trace: { toolCalls: [] } }),
-      deliverWithCustomerCoverage: deliverOnOk,
-      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
-      prepareBrowserRelay: vi.fn(async () => { throw new Error('relay unreachable'); }),
-      releaseBrowserRelayPrepare: releaseOnOk,
-      recordJobOutcome: vi.fn(), markJobCancelled: vi.fn(), markJobFailed: markJobFailedOnOk,
-      sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    const deliverOnOk = vi.mocked(queue.deliverWithCustomerCoverage).mockResolvedValue({
+      outcome: 'delivered', deliveryId: 'd1', delivery: { source: 'browser-relay' }, jobStatus: 'completed',
     });
-    await okProcess({ job_id: 'job-prewarm-neterr', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    const okDeps = testDeps({
+      readTicket: ticketReader(baseDetails),
+      runAgent: async () => ({ reply: 'ok', customerReply: 'ok', trace: agentTrace() }),
+      config: relayConfig('https://relay.test', 'relay-key'),
+      relay: testRelay({ prepare: vi.fn(async () => { throw new Error('relay unreachable'); }), release: releaseOnOk }),
+    });
+    await processJob(claimedJob({ job_id: 'job-prewarm-neterr', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), okDeps);
     expect(deliverOnOk).toHaveBeenCalledOnce();
-    expect(markJobFailedOnOk).not.toHaveBeenCalled();
+    expect(endsWithStatus('failed')).toHaveLength(0);
     expect(releaseOnOk).not.toHaveBeenCalled();
 
     // 2) Agent fails after successful prewarm -> releases tab in finally.
     const releaseOnFail = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: true }));
-    const failProcess = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled: async () => false, getTicketDetails: baseDetails,
-      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [],
-      runPiSupportAgent: async () => { throw new Error('model crashed'); },
-      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
-      prepareBrowserRelay: vi.fn(async () => ({ ok: true, ticket_id: 5868, status: 'prepared' })),
-      releaseBrowserRelayPrepare: releaseOnFail,
-      recordJobOutcome: vi.fn(), markJobFailed: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    const failDeps = testDeps({
+      readTicket: ticketReader(baseDetails),
+      runAgent: async () => { throw new Error('model crashed'); },
+      config: relayConfig('https://relay.test', 'relay-key'),
+      relay: testRelay({ prepare: vi.fn(async () => ({ ok: true, ticket_id: 5868, status: 'prepared' })), release: releaseOnFail }),
     });
-    await failProcess({ job_id: 'job-agent-fail', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    await processJob(claimedJob({ job_id: 'job-agent-fail', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), failDeps);
     expect(releaseOnFail).toHaveBeenCalledExactlyOnceWith('https://relay.test', 'relay-key', 5868);
 
     // 3) Older relay returned unsupported -> no unnecessary DELETE on failure.
     const releaseOnUnsupported = vi.fn(async () => ({ ok: false, ticket_id: 5868, released: false }));
-    const unsupportedProcess = workerJob({
-      activeJobs: new Map(), MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled: async () => false, getTicketDetails: baseDetails,
-      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [],
-      runPiSupportAgent: async () => {
+    const unsupportedDeps = testDeps({
+      readTicket: ticketReader(baseDetails),
+      runAgent: async () => {
         await Promise.resolve();
         throw new Error('model crashed');
       },
-      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
-      prepareBrowserRelay: vi.fn(async () => ({ ok: false, ticket_id: 5868, status: 'unsupported' })),
-      releaseBrowserRelayPrepare: releaseOnUnsupported,
-      recordJobOutcome: vi.fn(), markJobFailed: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+      config: relayConfig('https://relay.test', 'relay-key'),
+      relay: testRelay({ prepare: vi.fn(async () => ({ ok: false, ticket_id: 5868, status: 'unsupported' })), release: releaseOnUnsupported }),
     });
-    await unsupportedProcess({ job_id: 'job-unsupported', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    await processJob(claimedJob({ job_id: 'job-unsupported', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), unsupportedDeps);
     expect(releaseOnUnsupported).not.toHaveBeenCalled();
 
     // 4) Successor job for the same ticket already active -> finishing job does NOT release successor's tab.
     const activeJobs = new Map([['w2', { jobId: 'job-successor', ticketId: 5868 }]]);
     const releaseWithSuccessor = vi.fn(async () => ({ ok: true, ticket_id: 5868, released: true }));
-    const supersededProcess = workerJob({
-      activeJobs, MAX_CONCURRENT_JOBS: 2, pool: { query: vi.fn(async () => ({ rows: [] })) },
-      isTicketHumanCancelled: async () => false, getTicketDetails: baseDetails,
-      getActiveModelConfig: async () => ({ model: 'test', baseUrl: 'https://model.test/v1', apiKey: 'k' }),
-      openConnectorService: {}, allTools: [],
-      runPiSupportAgent: async () => { throw new Error('old run failed'); },
-      BROWSER_RELAY_URL: 'https://relay.test', BROWSER_RELAY_KEY: 'relay-key',
-      prepareBrowserRelay: vi.fn(async () => ({ ok: true, ticket_id: 5868, status: 'prepared' })),
-      releaseBrowserRelayPrepare: releaseWithSuccessor,
-      recordJobOutcome: vi.fn(), markJobFailed: vi.fn(), sendFeishuAlert: vi.fn(), FEISHU_WEBHOOK_URL: 'test',
+    const supersededDeps = testDeps({
+      activeJobs,
+      readTicket: ticketReader(baseDetails),
+      runAgent: async () => { throw new Error('old run failed'); },
+      config: relayConfig('https://relay.test', 'relay-key'),
+      relay: testRelay({ prepare: vi.fn(async () => ({ ok: true, ticket_id: 5868, status: 'prepared' })), release: releaseWithSuccessor }),
     });
-    await supersededProcess({ job_id: 'job-old', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }, new AbortController());
+    await processJob(claimedJob({ job_id: 'job-old', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), supersededDeps);
     expect(releaseWithSuccessor).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   } finally {

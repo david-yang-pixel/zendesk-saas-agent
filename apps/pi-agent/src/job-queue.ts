@@ -108,7 +108,20 @@ export async function claimNextJob(
   }
 }
 
-interface CustomerCoverage {
+export async function isHumanCancelled(pool: Pick<pg.Pool, 'query'>, ticketId: number): Promise<boolean> {
+  try {
+    const res = await pool.query(
+      'SELECT human_cancelled_at FROM ticket_states WHERE ticket_id = $1',
+      [ticketId]
+    );
+    return Boolean(res.rows[0]?.human_cancelled_at);
+  } catch (err: any) {
+    console.warn(`[Worker] Failed to query ticket_states for ticket #${ticketId}:`, err.message);
+    return false;
+  }
+}
+
+export interface CustomerCoverage {
   latestSeq: bigint;
   pending: Array<{ seq: bigint; cursor: string | null }>;
   pendingCursors: Set<string>;
