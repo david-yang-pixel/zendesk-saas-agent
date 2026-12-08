@@ -195,9 +195,9 @@ Per job:
      in one transaction. The permit stores the reply and cursors under a stable
      delivery ID, including when the job reuses an old `reserved` permit.
      After commit, the worker abandons the permit if the job has been aborted.
-     Otherwise it calls Browser Relay `/send`. If shutdown supersedes the permit
-     before dispatch and the monitor has no stop reason, the worker records
-     `customer_delivery_superseded` and skips the successor check.
+     Otherwise it calls Browser Relay `/send`. A permit superseded by an abort
+     ends like any other abort: by the monitor's stop reason, or as
+     `processing_interrupted` with a successor check after a shutdown.
      The ticket remains available for ingress and takeover during the network call.
      The permit is refused while any known unanswered message is missing from
      the draft. If the conversation or its coverage changed, the worker records

@@ -263,8 +263,9 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     }, (deliveryId, reply) => deps.relay.send(config.browserRelay.url, config.browserRelay.apiKey, job.ticket_id, reply, {
       deliveryId, signal: AbortSignal.timeout(90_000),
     }));
-    if (delivered.outcome === 'superseded' && state.stop) {
-      await finishStopped(state.stop.reason, agentResult.trace, state.stop.details, agentResult.customerReply);
+    if (delivered.outcome === 'superseded' && abortController.signal.aborted) {
+      // A monitor stop or a shutdown during the permit ends like any other abort.
+      await finishAborted(agentResult.trace, agentResult.customerReply);
       return;
     }
     if (delivered.outcome === 'uncertain') {

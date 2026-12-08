@@ -1165,3 +1165,25 @@ it('keeps the original Feishu note when an in-flight handoff cannot be recorded'
   }));
   expect(finish).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({ reason: 'human_request' }));
 });
+
+it('treats a shutdown during the delivery permit like any other interruption', async () => {
+  const job = claimedJob(ticket5352Job);
+  const controller = new AbortController();
+  const deps = testDeps({
+    readTicket: ticketReader(async () => beforeReasoning),
+    readEligibility: vi.fn<JobDeps['readEligibility']>().mockResolvedValue('eligible'),
+    runAgent: async opts => ({ finalCheck: await opts.finalCheck!([]), reply: 'Public reply', customerReply: 'Draft', trace: agentTrace() }),
+  });
+  vi.mocked(queue.deliverWithCustomerCoverage).mockImplementation(async () => {
+    controller.abort();
+    return { outcome: 'superseded' };
+  });
+  await runCustomerJob(job, controller, deps);
+  expect(deps.relay.send).not.toHaveBeenCalled();
+  expect(queue.ensureSuccessor).toHaveBeenCalledExactlyOnceWith(deps.pool, job,
+    { reason: 'processing_interrupted', lease: { workerId: 'worker-test', attempt: 1 } });
+  expect(queue.ensureSuccessor).toHaveBeenCalledBefore(finish);
+  expect(finish).toHaveBeenCalledExactlyOnceWith(deps.pool, job, expect.objectContaining({
+    status: 'cancelled', reason: 'processing_interrupted', delivery: null,
+  }));
+});
