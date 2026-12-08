@@ -204,8 +204,12 @@ Per job:
    - Mention job: an idempotent internal note through the Zendesk API, marked
      `[DIFY_AI_AGENT_DRAFT:<job_id>]` and recorded in
      `internal_draft_deliveries`.
-10. **Outcome**: upsert `run_records` with the trace, rounds, tokens, tool calls
-    and delivery result, and mark the job `completed`, `cancelled` or `failed`.
+10. **Outcome**. Every job that ends has a row in `run_records`. The worker
+    records the outcome and any available trace, rounds, tokens, tool calls and
+    delivery result before marking a job `completed`, `awaiting_customer`,
+    `cancelled` or `failed`. Jobs that exhaust their lease attempts or are
+    cancelled during a model quota pause get a minimal record with the status
+    and reason in the same transaction. A deferred job gets its record when it ends.
 
 `FEISHU_WEBHOOK_URL` is optional. When it is unset, alerts are disabled and
 the worker logs a warning at startup.

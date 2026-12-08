@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from casework_admin import api_v2
 from casework_admin.app import create_app
-from casework_persistence.models import Base, CaseJobRow, OutboxMessage, PublicDelivery, TicketState
+from casework_persistence.models import Base, CaseJobRow, OutboxMessage, PublicDelivery, RunRecordRow, TicketState
 from casework_persistence.repositories import (
     ConfigSnapshot,
     EventRepository,
@@ -79,6 +79,33 @@ async def test_trace_detail_does_not_invent_a_reason_for_a_run_without_reply(
         trace = await client.get("/api/traces/3726", params={"job_id": "job-1"})
     assert trace.status_code == 200
     assert trace.json()["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_trace_detail_shows_a_run_record_without_a_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions = _Sessions(tmp_path / "trace.sqlite")
+    monkeypatch.setattr(api_v2, "_credential_value", lambda _name: "")
+    reason = "lease_expired_max_attempts_exceeded"
+    async with sessions.transaction() as gateway:
+        await EventRepository(gateway).record(
+            event_id="event-1", ticket_id=3726, occurred_at=NOW,
+            source="zendesk", customer_origin="customer",
+        )
+        await JobRepository(gateway).enqueue(ticket_id=3726, event_id="event-1", config=FROZEN, job_id="job-1")
+        await gateway.execute(update(CaseJobRow).where(CaseJobRow.job_id == "job-1").values(status="failed"))
+        await gateway.execute(insert(RunRecordRow).values(
+            session_id="pi-session-job-1", job_id="job-1", ticket_id=3726, generation=1,
+            status="failed", tool_call_records=[],
+            outcome={"status": "failed", "error": reason, "final_reply": "", "delivery": None},
+        ))
+    transport = ASGITransport(app=create_app(transaction_scope=sessions.transaction))
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        trace = await client.get("/api/traces/3726", params={"job_id": "job-1"})
+    assert trace.status_code == 200
+    assert trace.json()["steps"] == []
+    assert trace.json()["error"] == reason
 
 
 @pytest.mark.asyncio

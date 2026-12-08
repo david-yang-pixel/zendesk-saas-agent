@@ -2,6 +2,7 @@ import { randomInt, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { claimNextJob, claimPublicDeliveryCheck, confirmPublicDelivery, deferUnconfirmedConversation, deliverWithCustomerCoverage, loadCustomerCoverage, loadInvestigationCheckpoint, recordStaffCoverage, ensureSuccessor, saveInvestigationCheckpoint, ticketIdFromDatabase } from './job-queue.js';
+import { finish } from './jobs/finish.js';
 import type { InvestigationDigest } from './investigation-digest.js';
 
 it('normalizes PostgreSQL bigint ticket ids before returning a claimed job', async () => {
@@ -40,11 +41,26 @@ it('commits expired-job cleanup even when no job can be claimed', async () => {
   const pool = { connect: vi.fn(async () => client) };
   expect(await claimNextJob(pool as any, 'test')).toBeNull();
   const queries = client.query.mock.calls.map(call => call[0]);
-  expect(queries[0]).toContain('lease_owner = NULL');
+  expect(queries.slice(0, 4)).toEqual(['BEGIN', expect.stringContaining('lease_owner = NULL'), 'COMMIT', 'BEGIN']);
   expect(queries.at(-1)).toBe('COMMIT');
   expect(queries).not.toContain('ROLLBACK');
   expect(client.release).toHaveBeenCalledOnce();
 });
+it('rolls back expired-job cleanup if writing the run records fails', async () => {
+  const client = {
+    query: vi.fn(async (sql: string) => {
+      if (sql.includes('INSERT INTO run_records')) throw new Error('run record unavailable');
+      return { rows: sql.includes('RETURNING job_id') ? [{ job_id: 'expired-job' }] : [] };
+    }),
+    release: vi.fn(),
+  };
+  await expect(claimNextJob({ connect: async () => client } as any, 'test')).rejects.toThrow('run record unavailable');
+  expect(client.query.mock.calls.map(([sql]) => sql)).toEqual([
+    'BEGIN', expect.stringContaining('RETURNING job_id'), expect.stringContaining('INSERT INTO run_records'), 'ROLLBACK',
+  ]);
+  expect(client.release).toHaveBeenCalledOnce();
+});
+
 it('rolls back and releases the client when claiming fails', async () => {
   const client = { query: vi.fn().mockResolvedValueOnce({ rows: [] }).mockRejectedValueOnce(new Error('DB failure')).mockResolvedValue({ rows: [] }), release: vi.fn() };
   await expect(claimNextJob({ connect: async () => client } as any, 'test')).rejects.toThrow('DB failure');
@@ -77,8 +93,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     return ticketId;
   }
 
-  async function addJob(ticketId: number, status: 'running' | 'queued', mention = false) {
-    const jobId = randomUUID();
+  async function addJob(ticketId: number, status: 'running' | 'queued', mention = false, jobId: string = randomUUID()) {
     await pool.query(`
       INSERT INTO events (event_id, ticket_id, occurred_at, source, customer_origin, event_type, payload)
       VALUES ($1, $2, NOW(), 'test', 'internal', 'test', '{}')
@@ -92,6 +107,32 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     `, [jobId, ticketId, status, status === 'running' ? workerId : null, mention]);
     return { job_id: jobId, ticket_id: ticketId };
   }
+
+  it('claimNextJob records a run for a job that exhausted its attempts', async () => {
+    const ticketId = await createTicket();
+    const job = await addJob(ticketId, 'running');
+    await pool.query("UPDATE case_jobs SET attempts = 3, lease_expires_at = NOW() - interval '1 minute' WHERE job_id = $1", [job.job_id]);
+    await claimNextJob(pool, workerId, async () => new Date());
+    const { rows } = await pool.query('SELECT session_id, generation, status, outcome FROM run_records WHERE job_id = $1', [job.job_id]);
+    expect(rows).toEqual([{
+      session_id: `pi-session-${job.job_id}`, generation: '1', status: 'failed',
+      outcome: { status: 'failed', error: 'lease_expired_max_attempts_exceeded', final_reply: '', delivery: null },
+    }]);
+  });
+
+  it('keeps a sent receipt on a job with a long id when a later attempt expires', async () => {
+    const ticketId = await createTicket();
+    const job = await addJob(ticketId, 'running', false, randomUUID().padEnd(255, 'x'));
+    await finish(pool, { ...job, generation: 1, attempts: 1, lease_owner: workerId,
+      event_id: job.job_id, expected_event_id: null, is_operator_mention: false,
+    }, { status: 'completed', startedAt: new Date(), delivery: { status: 'sent' } });
+    await pool.query("UPDATE case_jobs SET status = 'running', attempts = 3, lease_expires_at = NOW() WHERE job_id = $1", [job.job_id]);
+    await claimNextJob(pool, workerId, async () => new Date());
+    const result = await pool.query('SELECT session_id, status, outcome FROM run_records WHERE job_id = $1', [job.job_id]);
+    expect(result.rows).toEqual([{ session_id: job.job_id, status: 'completed', outcome: expect.objectContaining({
+      status: 'completed', error: null, delivery: { status: 'sent' },
+    }) }]);
+  });
 
   async function admitMessage(ticketId: number, cursor: string | null) {
     await pool.query(`

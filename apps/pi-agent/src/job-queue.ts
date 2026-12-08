@@ -32,12 +32,32 @@ const NO_UNRESOLVED_DELIVERY = `NOT EXISTS (
     AND (delivery.job_id = job.job_id OR NOT job.is_operator_mention)
 )`;
 
+export async function recordEndedRuns(
+  client: Pick<pg.PoolClient, 'query'>, jobIds: readonly string[], status: 'cancelled' | 'failed', reason: string,
+): Promise<void> {
+  if (!jobIds.length) return;
+  await client.query(`
+    INSERT INTO run_records (session_id, job_id, ticket_id, generation, status, outcome, created_at, finished_at, updated_at)
+    SELECT CASE WHEN length(job_id) <= 244 THEN 'pi-session-' || job_id ELSE session_id END,
+      job_id, ticket_id, GREATEST(generation, 1), $2::text,
+      jsonb_build_object('status', $2::text, 'error', $3::text, 'final_reply', '', 'delivery', NULL),
+      created_at, finished_at, NOW()
+    FROM case_jobs WHERE job_id = ANY($1::text[])
+    ON CONFLICT (job_id) DO UPDATE SET
+      status = EXCLUDED.status,
+      outcome = run_records.outcome::jsonb || jsonb_build_object('status', $2::text, 'error', $3::text),
+      finished_at = EXCLUDED.finished_at, updated_at = NOW()
+    WHERE run_records.outcome->'delivery'->>'status' IS DISTINCT FROM 'sent'
+  `, [jobIds, status, reason]);
+}
+
 export async function claimNextJob(
   pool: pg.Pool, workerId: string, claimDelay?: (client: pg.PoolClient) => Promise<Date | null>,
 ): Promise<any | null> {
   const client = await pool.connect();
   try {
-    await client.query(`
+    await client.query('BEGIN');
+    const exhausted = await client.query<{ job_id: string }>(`
       UPDATE case_jobs
       SET status = 'failed', dead_letter_reason = 'lease_expired_max_attempts_exceeded',
           finished_at = NOW(), updated_at = NOW(), lease_owner = NULL, lease_expires_at = NULL
@@ -46,8 +66,11 @@ export async function claimNextJob(
         WHERE status = 'running' AND lease_expires_at <= NOW() AND attempts >= $1
           AND ${NO_UNRESOLVED_DELIVERY}
         FOR UPDATE SKIP LOCKED
-      )
+      ) RETURNING job_id
     `, [MAX_ATTEMPTS]);
+    await recordEndedRuns(client, exhausted.rows.map(row => row.job_id), 'failed', 'lease_expired_max_attempts_exceeded');
+    await client.query('COMMIT');
+
     await client.query('BEGIN');
     if (claimDelay && await claimDelay(client)) {
       await client.query('COMMIT');

@@ -4,7 +4,7 @@ import { oldestWaitingTicket } from '../queue-alerts.js';
 import { ModelTurnTimeout } from '../model-turn-watchdog.js';
 import { parseModelConfig } from '../model-config.js';
 import { sumRoundTokens } from '../round-telemetry.js';
-import { endJob, recordRun } from './finish.js';
+import { finish } from './finish.js';
 import type { ClaimedJob, JobDeps } from './types.js';
 
 export async function prepareJobModel(job: ClaimedJob, { pool }: JobDeps) {
@@ -122,14 +122,13 @@ export class JobExecution {
     const { deps, job, startedAt } = this;
     const { pool } = deps;
     console.error(`[Worker] Job ${job.job_id} failed:`, reason);
-    await recordRun(pool, job, {
+    await finish(pool, job, {
       status: 'failed',
       startedAt,
       trace: this.trace,
       delivery: null,
       reason,
     });
-    await endJob(pool, job, 'failed', reason);
 
     // 🚨 Dispatch Feishu failure alert with draft reply (if generated)
     await deps.sendAlert({

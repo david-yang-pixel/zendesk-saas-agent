@@ -47,6 +47,7 @@ describe.skipIf(!databaseUrl)('PostgreSQL endpoint cooldown', () => {
 
   afterAll(async () => {
     try {
+      await pool.query('DELETE FROM run_records WHERE ticket_id = ANY($1::bigint[])', [[...ticketIds]]);
       await pool.query('DELETE FROM case_jobs WHERE ticket_id = ANY($1::bigint[])', [[...ticketIds]]);
       await pool.query('DELETE FROM ticket_states WHERE ticket_id = ANY($1::bigint[])', [[...ticketIds]]);
       await pool.query('DELETE FROM events WHERE ticket_id = ANY($1::bigint[])', [[...ticketIds]]);
@@ -197,6 +198,27 @@ describe.skipIf(!databaseUrl)('PostgreSQL endpoint cooldown', () => {
     expect(await Promise.all([row(successor), row(mention)])).toEqual(before);
     const { rows } = await pool.query('SELECT latest_customer_seq, answered_customer_seq FROM ticket_states WHERE ticket_id = $1', [ticketId]);
     expect(rows[0]).toEqual({ latest_customer_seq: '4', answered_customer_seq: '0' });
+  });
+
+  it('a model-quota cancellation records the run of the cancelled job', async () => {
+    const running = await seedJob();
+    await seedJob({ ticketId: running.ticketId, queued: true });
+    await postponeJobForModelQuota(pool, endpoint(), running, null);
+    const { rows } = await pool.query('SELECT job_id, status, outcome FROM run_records WHERE ticket_id = $1', [running.ticketId]);
+    expect(rows).toEqual([{ job_id: running.jobId, status: 'cancelled', outcome: {
+      status: 'cancelled', error: 'coalesced_into_model_quota_successor', final_reply: '', delivery: null,
+    } }]);
+  });
+
+  it('a stale queued job cancelled during a quota pause gets a run record', async () => {
+    const running = await seedJob({ generation: 2 });
+    await pool.query('UPDATE ticket_states SET generation = 2 WHERE ticket_id = $1', [running.ticketId]);
+    const stale = await seedJob({ ticketId: running.ticketId, queued: true });
+    expect(await postponeJobForModelQuota(pool, endpoint(), running, null)).toMatchObject({ outcome: 'requeued' });
+    const { rows } = await pool.query('SELECT job_id, status, outcome FROM run_records WHERE ticket_id = $1', [running.ticketId]);
+    expect(rows).toEqual([{ job_id: stale.jobId, status: 'cancelled', outcome: {
+      status: 'cancelled', error: 'stale_ticket_generation', final_reply: '', delivery: null,
+    } }]);
   });
 
   it('returns an operator job to its own queue slot even when a customer successor exists', async () => {

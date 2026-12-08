@@ -8,7 +8,7 @@ import * as internalDraft from './internal-draft-delivery.js';
 import * as queue from './job-queue.js';
 import { runCustomerJob } from './jobs/customer-job.js';
 import { runMentionJob } from './jobs/mention-job.js';
-import { endJob, recordRun, type TerminalStatus } from './jobs/finish.js';
+import { finish, type TerminalStatus } from './jobs/finish.js';
 import type { ClaimedJob, JobDeps, TicketRead } from './jobs/types.js';
 import { parseModelConfig } from './model-config.js';
 import * as ticketContext from './ticket-context.js';
@@ -58,14 +58,7 @@ vi.mock('./openconnector.js', async () => {
     describeReadToolDirectory: vi.fn(),
   };
 });
-vi.mock('./jobs/finish.js', async () => {
-  const actual = await vi.importActual<typeof import('./jobs/finish.js')>('./jobs/finish.js');
-  return {
-    ...actual,
-    recordRun: vi.fn(),
-    endJob: vi.fn(),
-  };
-});
+vi.mock('./jobs/finish.js', () => ({ finish: vi.fn(), recordPublicDeliveryTrace: vi.fn() }));
 vi.mock('./ticket-context.js', async () => {
   const actual = await vi.importActual<typeof import('./ticket-context.js')>('./ticket-context.js');
   return {
@@ -156,7 +149,7 @@ function agentTrace(finalReply = '', totalDurationMs = 1): AgentTracePayload {
 }
 
 function endsWithStatus(status: TerminalStatus) {
-  return vi.mocked(endJob).mock.calls.filter(call => call[2] === status);
+  return vi.mocked(finish).mock.calls.filter(call => call[2].status === status);
 }
 
 it('webhook UUID jobs load instructions by event ID and bypass customer-only guards without logging the note', async () => {
@@ -188,8 +181,7 @@ it('records a context-read failure, marks the job failed, and clears its lease h
     sendAlert,
   });
   await runMentionJob(claimedJob({ job_id: 'test-job', ticket_id: 3726, event_id: 'mention:test', is_operator_mention: true }), new AbortController(), deps);
-  expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({ status: 'failed', reason: 'context unavailable' }));
-  expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'test-job' }), 'failed', 'context unavailable');
+  expect(finish).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'test-job' }), expect.objectContaining({ status: 'failed', reason: 'context unavailable' }));
   expect(sendAlert).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
 });
@@ -200,7 +192,7 @@ it('runs the customer flow for a mention-looking event id when is_operator_menti
   const job = claimedJob({ job_id: 'customer', ticket_id: 1, event_id: 'mention:1', expected_event_id: 'mention:1', is_operator_mention: false });
   await runCustomerJob(job, new AbortController(), deps);
   expect(query).not.toHaveBeenCalledWith(expect.stringContaining('FROM events'), expect.anything());
-  expect(endJob).toHaveBeenCalledWith(deps.pool, job, 'cancelled', expect.any(String));
+  expect(finish).toHaveBeenCalledWith(deps.pool, job, expect.objectContaining({ status: 'cancelled', reason: expect.any(String) }));
   expect(deps.runAgent).not.toHaveBeenCalled();
 });
 
@@ -229,6 +221,25 @@ it('clears the heartbeat when a duplicate-reply guard cancels before analysis', 
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it.each([
+  ['human_takeover', '模式 B 人工优先保护：该工单此前已转人工客服，AI 坚决不介入。'],
+  ['human_request', '客户请求人工支持，已停止自动回复。'],
+  ['customer_conversation_snapshot_unconfirmed', 'customer_conversation_snapshot_unconfirmed'],
+  ['customer_message_already_answered', 'customer_message_already_answered'],
+])('writes a run record when a customer job ends before analysis (%s)', async (scenario, reason) => {
+  vi.mocked(queue.isHumanCancelled).mockResolvedValue(scenario === 'human_takeover');
+  vi.mocked(recordWorkerHandoff).mockResolvedValue('recorded');
+  const job = claimedJob({ job_id: 'early', ticket_id: 42,
+    expected_event_id: scenario === 'customer_conversation_snapshot_unconfirmed' ? 'zendesk:unseen' : null,
+  });
+  const deps = testDeps({ readTicket: ticketReader(async () => ({
+    hasRequestedHuman: scenario === 'human_request', isAlreadyAnswered: scenario === 'customer_message_already_answered',
+  })) });
+  await runCustomerJob(job, new AbortController(), deps);
+  expect(deps.runAgent).not.toHaveBeenCalled();
+  expect(finish).toHaveBeenCalledExactlyOnceWith(deps.pool, job, expect.objectContaining({ status: 'cancelled', reason }));
+});
+
 it('does not look up earlier sends before running the customer guards', async () => {
   vi.mocked(queue.isHumanCancelled).mockResolvedValue(true);
   const deps = testDeps({ readTicket: ticketReader(async () => ({})) });
@@ -236,7 +247,7 @@ it('does not look up earlier sends before running the customer guards', async ()
   await runCustomerJob(job, new AbortController(), deps);
   expect(queue.completePreviouslySentPublicJob).not.toHaveBeenCalled();
   expect(queue.isHumanCancelled).toHaveBeenCalledExactlyOnceWith(deps.pool, job.ticket_id);
-  expect(queue.isHumanCancelled).toHaveBeenCalledBefore(endJob);
+  expect(queue.isHumanCancelled).toHaveBeenCalledBefore(finish);
   expect(deps.pool.query).not.toHaveBeenCalled();
   expect(queue.loadCustomerCoverage).not.toHaveBeenCalled();
 });
@@ -343,7 +354,7 @@ it('writes the English customer draft as an internal note for a mention, never a
     operatorAnswer: '该工作区在教育优惠期内，积分是一次性 200，不按月刷新。',
   }));
   expect(deliverInternalDraft.mock.calls[0]?.[0]).not.toHaveProperty('internalNote');
-  expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({
+  expect(finish).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({
     status: 'completed', delivery: { channel: 'zendesk-internal-note', status: 'sent' },
     internalDraft: expect.stringMatching(/^AI 调查结论（仅内部可见）\n\n该工作区在教育优惠期内.*\n---\n客户回复草稿（英文，未发送给客户）：\n\nWe are reviewing the current credits policy\.$/s),
   }));
@@ -404,8 +415,8 @@ function expectCancelledNotFailed(h: ReturnType<typeof interceptionHarness>) {
   expect(h.sendBrowserRelay).not.toHaveBeenCalled();
   expect(endsWithStatus('cancelled')).toHaveLength(1);
   expect(endsWithStatus('failed')).toHaveLength(0);
-  expect(recordRun).toHaveBeenCalledTimes(1);
-  expect(recordRun).toHaveBeenCalledWith(h.deps.pool, expect.anything(), expect.objectContaining({ status: 'cancelled' }));
+  expect(finish).toHaveBeenCalledTimes(1);
+  expect(finish).toHaveBeenCalledWith(h.deps.pool, expect.anything(), expect.objectContaining({ status: 'cancelled' }));
   expect(h.sendAlert).not.toHaveBeenCalledWith(expect.objectContaining({ title: expect.stringContaining('失败警告') }));
   expect(vi.getTimerCount()).toBe(0);
 }
@@ -432,10 +443,8 @@ it('fails the job with the standard failure alert when the successor cannot be q
   const job = claimedJob(ticket5352Job);
   vi.mocked(queue.ensureSuccessor).mockRejectedValue(new Error('connection terminated'));
   await runCustomerJob(job, new AbortController(), h.deps);
-  expect(recordRun).toHaveBeenCalledOnce();
-  expect(recordRun).toHaveBeenCalledWith(h.deps.pool, job, expect.objectContaining({ status: 'failed', reason: 'connection terminated' }));
-  expect(endJob).toHaveBeenCalledOnce();
-  expect(endJob).toHaveBeenCalledWith(h.deps.pool, job, 'failed', 'connection terminated');
+  expect(finish).toHaveBeenCalledOnce();
+  expect(finish).toHaveBeenCalledWith(h.deps.pool, job, expect.objectContaining({ status: 'failed', reason: 'connection terminated' }));
   expect(h.sendAlert).toHaveBeenCalledOnce();
   expect(h.sendAlert).toHaveBeenCalledWith(expect.objectContaining({ title: '🚨 Dify 工单投递/处理失败警告', reason: 'connection terminated' }));
   expect(h.sendBrowserRelay).not.toHaveBeenCalled();
@@ -458,8 +467,8 @@ it.each([
   await runCustomerJob(job, new AbortController(), h.deps);
   expect(queue.ensureSuccessor).toHaveBeenCalledOnce();
   expect(queue.ensureSuccessor).toHaveBeenCalledWith(h.deps.pool, job, expect.objectContaining({ reason, lease: { workerId: 'worker-test', attempt: 1 } }));
-  expect(endJob).toHaveBeenCalledWith(h.deps.pool, job, 'cancelled', reason);
-  expect(vi.mocked(queue.ensureSuccessor).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(endJob).mock.invocationCallOrder[0]);
+  expect(finish).toHaveBeenCalledWith(h.deps.pool, job, expect.objectContaining({ status: 'cancelled', reason }));
+  expect(queue.ensureSuccessor).toHaveBeenCalledBefore(finish);
 });
 
 it('ends an abort without a stop reason as processing_interrupted after queueing a successor, without rereading the ticket', async () => {
@@ -482,9 +491,8 @@ it('ends an abort without a stop reason as processing_interrupted after queueing
   expect(vi.mocked(queue.ensureSuccessor).mock.calls[0]).toStrictEqual([
     h.deps.pool, job, { reason, lease: { workerId: 'worker-test', attempt: 1 } },
   ]);
-  expect(recordRun).toHaveBeenCalledWith(h.deps.pool, job, expect.objectContaining({ status: 'cancelled', reason }));
-  expect(endJob).toHaveBeenCalledWith(h.deps.pool, job, 'cancelled', reason);
-  expect(vi.mocked(queue.ensureSuccessor).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(endJob).mock.invocationCallOrder[0]);
+  expect(finish).toHaveBeenCalledWith(h.deps.pool, job, expect.objectContaining({ status: 'cancelled', reason }));
+  expect(queue.ensureSuccessor).toHaveBeenCalledBefore(finish);
 });
 
 it.each([
@@ -530,8 +538,7 @@ it.each([
 
   expect(queue.deliverWithCustomerCoverage).toHaveBeenCalledTimes(timing === 'during delivery' ? 1 : 0);
   expect(deps.relay.send).not.toHaveBeenCalled();
-  expect(endJob).toHaveBeenCalledExactlyOnceWith(deps.pool, job, 'cancelled', reason);
-  expect(recordRun).toHaveBeenCalledExactlyOnceWith(deps.pool, job, expect.objectContaining({
+  expect(finish).toHaveBeenCalledExactlyOnceWith(deps.pool, job, expect.objectContaining({
     status: 'cancelled', reason, delivery: null,
     ...(stopReason === 'ticket_assigned_to_human' ? { internalDraft: customerReply } : {}),
   }));
@@ -556,7 +563,7 @@ it('handles an abort without a monitor stop even when the agent returns a revisi
   const job = claimedJob(ticket5352Job);
   await runCustomerJob(job, controller, h.deps);
   const reason = 'processing_interrupted';
-  expect(endJob).toHaveBeenCalledExactlyOnceWith(h.deps.pool, job, 'cancelled', reason);
+  expect(finish).toHaveBeenCalledExactlyOnceWith(h.deps.pool, job, expect.objectContaining({ status: 'cancelled', reason }));
   expect(queue.ensureSuccessor).toHaveBeenCalledExactlyOnceWith(h.deps.pool, job, {
     reason, lease: { workerId: job.lease_owner, attempt: job.attempts },
   });
@@ -575,7 +582,7 @@ it('hands a human request found by the worker to the handoff queue and cancels t
   expect(recordWorkerHandoff).toHaveBeenCalledWith(deps.pool, expect.objectContaining({
     jobId: 'job-h', customerMessage: details.message, acknowledge: true, reason: expect.stringContaining('人工'),
   }));
-  expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'job-h' }), 'cancelled', expect.stringContaining('人工'));
+  expect(finish).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'job-h' }), expect.objectContaining({ status: 'cancelled', reason: expect.stringContaining('人工') }));
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -589,12 +596,11 @@ it('waits when there is no identifiable unanswered customer input', async () => 
     runAgent,
   });
   await runCustomerJob(claimedJob({ job_id: 'form-job', ticket_id: 5691, attempts: 1 }), new AbortController(), deps);
-  expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'form-job' }), 'awaiting_customer');
-  expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({ status: 'awaiting_customer', delivery: null }));
+  expect(finish).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'form-job' }), expect.objectContaining({ status: 'awaiting_customer', delivery: null }));
   expect(runAgent).not.toHaveBeenCalled();
 });
 
-it('defers an unseen typed webhook even when stale history shows a previous answer', async () => {
+it('writes no run record when a job is only deferred for an unseen typed webhook despite a previous answer', async () => {
   const deferUnconfirmedConversation = vi.fn(async () => true);
   const runAgent = vi.fn();
   vi.mocked(queue.deferUnconfirmedConversation).mockImplementation(deferUnconfirmedConversation);
@@ -607,7 +613,7 @@ it('defers an unseen typed webhook even when stale history shows a previous answ
   const claimed = { job_id: 'stale-job', ticket_id: 5691, attempts: 1, lease_owner: 'worker-test', expected_event_id: 'messaging:new-message' };
   await runCustomerJob(claimedJob(claimed), new AbortController(), deps);
   expect(deferUnconfirmedConversation).toHaveBeenCalledWith(expect.anything(), claimedJob(claimed), 'worker-test', 1);
-  expect(endsWithStatus('cancelled')).toHaveLength(0);
+  expect(finish).not.toHaveBeenCalled();
   expect(runAgent).not.toHaveBeenCalled();
 });
 
@@ -696,9 +702,9 @@ it('preserves full trace, toolCalls, steps and active_question across onRoundTel
     await vi.advanceTimersByTimeAsync(5_000);
     await running;
 
-    expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'job-5868' }), 'cancelled', 'human_takeover');
-    expect(recordRun).toHaveBeenCalledOnce();
-    const recorded = vi.mocked(recordRun).mock.calls[0]![2];
+    expect(finish).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'job-5868' }), expect.objectContaining({ status: 'cancelled', reason: 'human_takeover' }));
+    expect(finish).toHaveBeenCalledOnce();
+    const recorded = vi.mocked(finish).mock.calls[0]![2];
     expect(recorded.status).toBe('cancelled');
     expect(recorded.trace).toMatchObject({
       ticketId: 5868,
@@ -742,7 +748,7 @@ it('retains active_question metadata when a run fails after onRoundTelemetry wit
 
     await runCustomerJob(claimedJob({ job_id: 'job-fail', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
     expect(endsWithStatus('failed')).toHaveLength(1);
-    expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({
+    expect(finish).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({
       status: 'failed',
       trace: expect.objectContaining({
         ticketId: 5868,
@@ -827,8 +833,7 @@ it('checks takeover, coverage and ticket state once every 5 seconds in that orde
   await running;
   expect(queue.loadCustomerCoverage).not.toHaveBeenCalled();
   expect(ticketContext.readTicketMetadata).not.toHaveBeenCalled();
-  expect(endJob).toHaveBeenCalledWith(deps.pool, job, 'cancelled', 'human_takeover');
-  expect(recordRun).toHaveBeenCalledWith(deps.pool, job, expect.objectContaining({ status: 'cancelled', reason: 'human_takeover' }));
+  expect(finish).toHaveBeenCalledWith(deps.pool, job, expect.objectContaining({ status: 'cancelled', reason: 'human_takeover' }));
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -878,7 +883,7 @@ it('aborts for a human assignment while a final-check ticket read is still pendi
   expect(controller.signal.aborted).toBe(true);
   releaseRead();
   await running;
-  expect(endJob).toHaveBeenCalledWith(deps.pool, job, 'cancelled', 'ticket_assigned_to_human');
+  expect(finish).toHaveBeenCalledWith(deps.pool, job, expect.objectContaining({ status: 'cancelled', reason: 'ticket_assigned_to_human' }));
   expect(queue.deliverWithCustomerCoverage).not.toHaveBeenCalled();
   expect(deps.relay.send).not.toHaveBeenCalled();
 });

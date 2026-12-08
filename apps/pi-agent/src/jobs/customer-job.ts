@@ -11,7 +11,7 @@ import { RelayPrewarm } from '../relay-prewarm.js';
 import { judgeBeforeRun } from './decisions.js';
 import { startRunMonitor } from './run-monitor.js';
 import { CustomerRunState } from './run-state.js';
-import { endJob, recordRun } from './finish.js';
+import { finish, recordPublicDeliveryTrace } from './finish.js';
 import type { ClaimedJob, JobDeps, TicketRead } from './types.js';
 import { JobExecution, prepareJobModel } from './job-execution.js';
 
@@ -39,7 +39,7 @@ async function notifyHumanTakeover(deps: JobDeps, ticketId: number, customerMess
 async function handOffToHuman(
   deps: JobDeps, job: ClaimedJob,
   details: TicketRead,
-  reason: string,
+  reason: string, startedAt: Date,
 ): Promise<'superseded' | void> {
   const { pool } = deps;
   try {
@@ -56,7 +56,7 @@ async function handOffToHuman(
     if (outcome === 'resume_changed') {
       // A staff resume won after the history read. A fresh claim re-evaluates the current messages.
       if (!await deferUnconfirmedConversation(pool, job, job.lease_owner, job.attempts, 'handoff_resume_changed')) {
-        await endJob(pool, job, 'cancelled', 'handoff_resume_changed');
+        await finish(pool, job, { status: 'cancelled', startedAt, reason: 'handoff_resume_changed' });
       }
       return 'superseded';
     }
@@ -93,7 +93,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
         const details = await deps.readTicket(job.ticket_id, { eligibility: true });
         await notifyHumanTakeover(deps, job.ticket_id, details.message, humanReason);
       }
-      await endJob(pool, job, 'cancelled', humanReason);
+      await finish(pool, job, { status: 'cancelled', startedAt, reason: humanReason });
       return;
     }
 
@@ -109,31 +109,22 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     const beforeRun = judgeBeforeRun({ details: initialDetails, coverage, afterRead, expected });
     if (beforeRun.action === 'handoff') {
       const humanReason = '客户请求人工支持，已停止自动回复。';
-      if (await handOffToHuman(deps, job, initialDetails, humanReason) === 'superseded') return;
-      await endJob(pool, job, 'cancelled', humanReason);
+      if (await handOffToHuman(deps, job, initialDetails, humanReason, startedAt) === 'superseded') return;
+      await finish(pool, job, { status: 'cancelled', startedAt, reason: humanReason });
       return;
     }
     if (beforeRun.action === 'defer') {
       if (beforeRun.reason === 'waiting_for_ticket_state') {
         await postponeUntilVerified(beforeRun.reason);
       } else if (!await deferUnconfirmedConversation(pool, job, job.lease_owner, job.attempts)) {
-        await endJob(pool, job, 'cancelled', 'customer_conversation_snapshot_unconfirmed');
+        await finish(pool, job, { status: 'cancelled', startedAt, reason: 'customer_conversation_snapshot_unconfirmed' });
       }
       return;
     }
     if (beforeRun.action === 'end') {
       const { status, reason } = beforeRun;
-      if (status === 'awaiting_customer') {
-        await recordRun(pool, job, { status, startedAt, trace: null, delivery: null });
-        await endJob(pool, job, status);
-      } else {
-        if (reason === 'customer_message_already_answered') {
-          await ensureSuccessor(pool, job, { reason, lease });
-        } else {
-          await recordRun(pool, job, { status, startedAt, trace: null, delivery: null, reason });
-        }
-        await endJob(pool, job, status, reason);
-      }
+      if (reason === 'customer_message_already_answered') await ensureSuccessor(pool, job, { reason, lease });
+      await finish(pool, job, { status, startedAt, trace: null, delivery: null, reason });
       return;
     }
 
@@ -144,7 +135,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
 
     async function postponeUntilVerified(reason: string): Promise<void> {
       if (!await deferUnconfirmedConversation(pool, job, job.lease_owner, job.attempts, reason)) {
-        await endJob(pool, job, 'cancelled', reason);
+        await finish(pool, job, { status: 'cancelled', startedAt, reason });
       }
     }
 
@@ -155,17 +146,16 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       }
       if (reason === 'human_request') {
         const humanReason = '模式 B 人工优先保护：处理中检测到客户转人工诉求，旧答复已拦截并移交人工。';
-        if (await handOffToHuman(deps, job, details ?? state.latestDetails, humanReason) === 'superseded') return;
+        if (await handOffToHuman(deps, job, details ?? state.latestDetails, humanReason, startedAt) === 'superseded') return;
         reason = humanReason;
       }
       if (reason === 'customer_message_already_answered') await ensureSuccessor(pool, job, { reason, lease });
-      await recordRun(pool, job, {
+      await finish(pool, job, {
         status: 'cancelled',
         startedAt, trace, delivery: null, reason,
         // The unsent draft stays in the run record for the person now handling the ticket.
         ...(draft && (reason === 'ticket_assigned_to_human' || reason === 'ticket_status_ineligible') ? { internalDraft: draft } : {}),
       });
-      await endJob(pool, job, 'cancelled', reason);
     }
 
     async function finishAborted(trace: typeof execution.trace, draft?: string): Promise<void> {
@@ -175,8 +165,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       }
       const reason = 'processing_interrupted';
       await ensureSuccessor(pool, job, { reason, lease });
-      await recordRun(pool, job, { status: 'cancelled', startedAt, trace, delivery: null, reason });
-      await endJob(pool, job, 'cancelled', reason);
+      await finish(pool, job, { status: 'cancelled', startedAt, trace, delivery: null, reason });
     }
 
     let agentResult: Awaited<ReturnType<typeof deps.runAgent>>;
@@ -256,12 +245,11 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       const revise = decision?.action === 'revise';
       const interceptReason = revise ? 'customer_conversation_changed_during_processing' : 'processing_interrupted';
       await ensureSuccessor(pool, job, { reason: interceptReason, lease, observed: revise ? state.latestDetails.readCustomerMessages : undefined });
-      await recordRun(pool, job, {
+      await finish(pool, job, {
         status: 'cancelled',
         startedAt, trace: agentResult.trace, delivery: null,
         reason: interceptReason,
       });
-      await endJob(pool, job, 'cancelled', interceptReason);
       return;
     }
 
@@ -282,7 +270,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       return;
     }
     if (delivered.outcome === 'uncertain') {
-      if (delivered.jobStatus) await recordRun(pool, job, {
+      if (delivered.jobStatus) await recordPublicDeliveryTrace(pool, job, {
         status: delivered.jobStatus, startedAt,
         trace: agentResult.trace, reason: delivered.reason,
         delivery: { channel: 'browser-relay', status: 'uncertain', delivery_id: delivered.deliveryId },
@@ -304,18 +292,17 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
         await ensureSuccessor(pool, job, { reason, lease, observed: state.latestDetails.readCustomerMessages });
       }
       if (delivered.outcome === 'unidentified_messages') reason = 'customer_message_identity_unconfirmed';
-      await recordRun(pool, job, {
+      await finish(pool, job, {
         status: 'cancelled', startedAt,
         trace: agentResult.trace, delivery: null, reason,
       });
-      await endJob(pool, job, 'cancelled', reason);
       return;
     }
 
     // Browser Relay closes the ticket tab on a confirmed /send.
     prewarm.markSent();
     console.log(`[Worker] Confirmed public delivery ${delivered.deliveryId} for ticket #${job.ticket_id}`);
-    await recordRun(pool, job, {
+    await recordPublicDeliveryTrace(pool, job, {
       status: delivered.jobStatus, startedAt,
       trace: agentResult.trace,
       delivery: { channel: 'browser-relay', status: 'sent', delivery_id: delivered.deliveryId, ...delivered.delivery },

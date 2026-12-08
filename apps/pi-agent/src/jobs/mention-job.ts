@@ -1,6 +1,6 @@
 import { describeReadToolDirectory } from '../openconnector.js';
 import { deliverInternalDraft, formatInternalDraft } from '../internal-draft-delivery.js';
-import { endJob, recordRun } from './finish.js';
+import { finish } from './finish.js';
 import { JobExecution, prepareJobModel } from './job-execution.js';
 import type { ClaimedJob, JobDeps } from './types.js';
 
@@ -38,8 +38,7 @@ export async function runMentionJob(job: ClaimedJob, abortController: AbortContr
     } catch (error: any) {
       if (!abortController.signal.aborted && error.name !== 'AbortError') throw error;
       const reason = 'processing_interrupted';
-      await recordRun(pool, job, { status: 'cancelled', startedAt, trace: execution.trace, delivery: null, reason });
-      await endJob(pool, job, 'cancelled', reason);
+      await finish(pool, job, { status: 'cancelled', startedAt, trace: execution.trace, delivery: null, reason });
       return;
     }
     if (!agentResult) return;
@@ -52,14 +51,13 @@ export async function runMentionJob(job: ClaimedJob, abortController: AbortContr
       ...config.zendesk,
     });
     console.log(`[Worker] Operator mention draft delivered as an internal Zendesk note for ticket #${job.ticket_id}; status=${delivery.status}.`);
-    await recordRun(pool, job, {
+    await finish(pool, job, {
       status: 'completed',
       startedAt,
       trace: agentResult.trace,
       delivery,
       internalDraft: formatInternalDraft(agentResult.customerReply, agentResult.operatorAnswer),
     });
-    await endJob(pool, job, 'completed');
   } catch (error: any) {
     await execution.fail(error.message);
   } finally {
