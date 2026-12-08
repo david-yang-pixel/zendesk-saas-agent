@@ -1,6 +1,6 @@
 import { describeReadToolDirectory } from '../openconnector.js';
 import { detectCustomerLanguage } from '../reply-policy.js';
-import { readTicketMetadata, type ReadCustomerMessage } from '../ticket-context.js';
+import { readTicketMetadata } from '../ticket-context.js';
 import { CustomerUpdateChannel, type FinalCheckDecision } from '../customer-updates.js';
 import type { InvestigationDigest } from '../investigation-digest.js';
 import {
@@ -10,6 +10,7 @@ import {
 } from '../job-queue.js';
 import { recordWorkerHandoff } from '../human-handoff.js';
 import { RelayPrewarm } from '../relay-prewarm.js';
+import { judgeBeforeRun, judgeFinalCheck, stopReasonFor, type DeliveryPlan } from './decisions.js';
 import { endJob, recordRun } from './finish.js';
 import type { ClaimedJob, JobDeps, TicketRead } from './types.js';
 import { JobExecution, prepareJobModel } from './job-execution.js';
@@ -141,56 +142,33 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     }
     const initialDetails = await deps.readTicket(job.ticket_id, { signal: abortController.signal, coverage, eligibility: true });
     if (initialDetails.staffAnsweredCursors?.length) await recordStaffCoverage(pool, job.ticket_id, initialDetails.staffAnsweredCursors);
-    if (initialDetails.hasRequestedHuman) {
+    const afterRead = initialDetails.hasRequestedHuman ? coverage : await loadCustomerCoverage(pool, job.ticket_id);
+    const beforeRun = judgeBeforeRun({ details: initialDetails, coverage, afterRead, expected });
+    if (beforeRun.action === 'handoff') {
       const humanReason = '客户请求人工支持，已停止自动回复。';
       if (await handOffToHuman(deps, job, initialDetails, humanReason) === 'superseded') return;
       await endJob(pool, job, 'cancelled', humanReason);
       return;
     }
-    const readCursors = new Set<string>(initialDetails.readCustomerMessages?.flatMap(message => message.cursors));
-    const afterRead = await loadCustomerCoverage(pool, job.ticket_id);
-    // A later message being visible proves nothing about an earlier one:
-    // every known unanswered message must be readable before it is answered.
-    const visible = initialDetails.visibleCustomerCursors;
-    const missing = visible ? [...coverage.pendingCursors].filter(cursor => !visible.has(cursor) && !readCursors.has(cursor)) : [];
-    const admissionAfterRead = afterRead.pending.some(({ seq, cursor }) =>
-      seq > coverage.latestSeq && (!cursor || !readCursors.has(cursor)));
-    const unknownPending = initialDetails.isAlreadyAnswered && (expected === null || !coverage.coveredCursors.has(expected)) &&
-      coverage.pending.some(({ cursor }) => !cursor);
-    if (missing.length || admissionAfterRead || unknownPending) {
-      if (!await deferUnconfirmedConversation(pool, job, job.lease_owner, job.attempts)) {
+    if (beforeRun.action === 'defer') {
+      if (beforeRun.reason === 'waiting_for_ticket_state') {
+        await postponeUntilVerified(beforeRun.reason);
+      } else if (!await deferUnconfirmedConversation(pool, job, job.lease_owner, job.attempts)) {
         await endJob(pool, job, 'cancelled', 'customer_conversation_snapshot_unconfirmed');
       }
       return;
     }
-
-    if (initialDetails.isAlreadyAnswered) {
-      await endJob(pool, job, 'cancelled', 'customer_message_already_answered');
-      return;
-    }
-
-    if (initialDetails.unrepliedCount === 0) {
-      await recordRun(pool, job, {
-        status: 'awaiting_customer', startedAt,
-        trace: null, delivery: null,
-      });
-      await endJob(pool, job, 'awaiting_customer');
-      return;
-    }
-
-    // A person may own the ticket (or it may be closed) since admission.
-    const eligibility = initialDetails.eligibility;
-    if (eligibility === 'unknown') {
-      await postponeUntilVerified('waiting_for_ticket_state');
-      return;
-    }
-    if (eligibility === 'assigned_to_human' || eligibility === 'status_ineligible') {
-      const reason = eligibility === 'assigned_to_human' ? 'ticket_assigned_to_human' : 'ticket_status_ineligible';
-      await recordRun(pool, job, {
-        status: 'cancelled',
-        startedAt, trace: null, delivery: null, reason,
-      });
-      await endJob(pool, job, 'cancelled', reason);
+    if (beforeRun.action === 'end') {
+      const { status, reason } = beforeRun;
+      if (status === 'awaiting_customer') {
+        await recordRun(pool, job, { status, startedAt, trace: null, delivery: null });
+        await endJob(pool, job, status);
+      } else {
+        if (reason !== 'customer_message_already_answered') {
+          await recordRun(pool, job, { status, startedAt, trace: null, delivery: null, reason });
+        }
+        await endJob(pool, job, status, reason);
+      }
       return;
     }
 
@@ -198,15 +176,14 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     // the same Pi session instead of discarding the investigation. Ingress
     // persisted them first; the in-memory channel is only the notification.
     const updates = new CustomerUpdateChannel();
+    const readCursors = new Set<string>(initialDetails.readCustomerMessages?.flatMap(message => message.cursors));
     const contextCursors = new Set(readCursors);
     const steeredCursors = new Set<string>();
     let lastReadSeq = coverage.latestSeq;
     let stopReason: string | undefined;
     let stopDetails: TicketRead | undefined;
     let latestDetails: TicketRead = initialDetails;
-    let deliveryPlan: {
-      consumedKey: string; messages: ReadCustomerMessage[]; startingSeq: bigint;
-    } | undefined;
+    let deliveryPlan: (DeliveryPlan & { consumedKey: string }) | undefined;
     const consumedKey = (cursors: readonly string[]) => [...new Set(cursors)].sort().join('\n');
     const stopRun = (reason: string, details?: TicketRead, abort = false) => {
       stopReason ??= reason;
@@ -232,12 +209,6 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       latestDetails = details;
       return { latest, details };
     }
-    const stopFor = (details: TicketRead): string | undefined => {
-      if (details.hasRequestedHuman) return 'human_request';
-      if (details.eligibility === 'assigned_to_human') return 'ticket_assigned_to_human';
-      if (details.eligibility === 'status_ineligible') return 'ticket_status_ineligible';
-      return undefined;
-    };
     const steerNewMessages = (details: TicketRead) => {
       const fresh = (details.unrepliedMessages ?? []).filter(message => message.cursors.length > 0 &&
         !message.cursors.some(cursor => contextCursors.has(cursor) || steeredCursors.has(cursor)));
@@ -253,48 +224,22 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     /** Fresh history, handoff and assignment check before a draft may leave the session. */
     const finalCheck = (consumedCursors: readonly string[]): Promise<FinalCheckDecision> => serially(async () => {
       const consumed = new Set([...contextCursors, ...consumedCursors]);
-      if (await isHumanCancelled(pool, job.ticket_id)) {
-        stopRun('human_takeover');
-        return { action: 'stop', reason: 'human_takeover' };
+      const humanCancelled = await isHumanCancelled(pool, job.ticket_id);
+      const { latest, details } = humanCancelled ? { latest: coverage, details: latestDetails } : await readLatest();
+      const verdict = judgeFinalCheck({
+        humanCancelled, details, latest, consumed,
+        draftedCursors: [...(initialDetails.readCustomerMessages ?? []).map(message => message.cursors), consumedCursors],
+      });
+      if (verdict.action === 'stop') {
+        stopRun(verdict.reason, humanCancelled ? undefined : details);
+        return verdict;
       }
-      const { latest, details } = await readLatest();
-      const reason = stopFor(details);
-      if (reason) {
-        stopRun(reason, details);
-        return { action: 'stop', reason };
-      }
-      if (details.eligibility === 'unknown') {
-        stopRun('waiting_for_ticket_state', details);
-        return { action: 'stop', reason: 'waiting_for_ticket_state' };
-      }
-      const unreplied = details.unrepliedMessages ?? [];
-      if (unreplied.some(message => !message.cursors.length)) {
-        stopRun('customer_message_identity_unconfirmed', details);
-        return { action: 'stop', reason: 'customer_message_identity_unconfirmed' };
-      }
-      // A drafted message that is no longer unreplied was answered by someone else meanwhile.
-      const drafted = [...(initialDetails.readCustomerMessages ?? []).map(message => message.cursors), [...consumedCursors]]
-        .filter(cursors => cursors.length);
-      if (drafted.some(cursors => !unreplied.some(message => message.cursors.some(cursor => cursors.includes(cursor))))) {
-        stopRun('customer_message_already_answered', details);
-        return { action: 'stop', reason: 'customer_message_already_answered' };
-      }
-      if (unreplied.some(message => !message.cursors.some(cursor => consumed.has(cursor)))) {
+      if (verdict.action === 'revise') {
         steerNewMessages(details);
-        return { action: 'revise' };
+        return verdict;
       }
-      // Only a draft covering all known messages can be dispatched. Free the lease
-      // while waiting for history so a later retry can resume the investigation.
-      if (latest.pending.some(({ cursor }) => cursor && !consumed.has(cursor))) {
-        stopRun('waiting_for_conversation_snapshot', details);
-        return { action: 'stop', reason: 'waiting_for_conversation_snapshot' };
-      }
-      lastReadSeq = latest.latestSeq;
-      deliveryPlan = {
-        consumedKey: consumedKey(consumedCursors),
-        messages: unreplied.map(({ cursors, occurredAt }) => ({ cursors, occurredAt })),
-        startingSeq: latest.latestSeq,
-      };
+      lastReadSeq = verdict.plan.startingSeq;
+      deliveryPlan = { ...verdict.plan, consumedKey: consumedKey(consumedCursors) };
       return { action: 'deliver' };
     });
 
@@ -343,7 +288,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
         await serially(async () => {
           if (abortController.signal.aborted) return;
           const { latest, details } = await readLatest();
-          const reason = stopFor(details);
+          const reason = stopReasonFor(details);
           if (reason) {
             console.warn(`[Worker] In-flight abort for ticket #${job.ticket_id}: ${reason}`);
             stopRun(reason, details, true);
