@@ -6,7 +6,8 @@ import * as cooldown from './endpoint-cooldown.js';
 import { recordWorkerHandoff } from './human-handoff.js';
 import * as internalDraft from './internal-draft-delivery.js';
 import * as queue from './job-queue.js';
-import { processJob } from './jobs/process-job.js';
+import { runCustomerJob } from './jobs/customer-job.js';
+import { runMentionJob } from './jobs/mention-job.js';
 import { endJob, recordRun, type TerminalStatus } from './jobs/finish.js';
 import type { ClaimedJob, JobDeps, TicketRead } from './jobs/types.js';
 import { parseModelConfig } from './model-config.js';
@@ -160,7 +161,7 @@ it('webhook UUID jobs load instructions by event ID and bypass customer-only gua
     runAgent,
   });
   try {
-    await processJob(claimedJob({ job_id: 'test', ticket_id: 99999, event_id: 'uuid-webhook', expected_event_id: 'mention:1234' }), new AbortController(), deps);
+    await runMentionJob(claimedJob({ job_id: 'test', ticket_id: 99999, event_id: 'uuid-webhook', expected_event_id: 'mention:1234', is_operator_mention: true }), new AbortController(), deps);
     expect(query).toHaveBeenCalledWith('SELECT payload FROM events WHERE event_id = $1 LIMIT 1', ['uuid-webhook']);
     expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ customerMessage: expect.stringContaining('@agent private-test-note') }));
     expect(endsWithStatus('cancelled')).toHaveLength(0);
@@ -172,22 +173,47 @@ it('records a context-read failure, marks the job failed, and clears its lease h
   vi.useFakeTimers();
   const sendAlert = vi.fn();
   const deps = testDeps({
-    pool: testPool({ query: vi.fn() }),
+    pool: testPool({ query: vi.fn(async () => ({ rows: [{ payload: { body: 'Investigate' } }] })) }),
     readTicket: ticketReader(vi.fn(async () => { throw new Error('context unavailable'); })),
     sendAlert,
   });
-  await processJob(claimedJob({ job_id: 'test-job', ticket_id: 3726, event_id: 'mention:test' }), new AbortController(), deps);
+  await runMentionJob(claimedJob({ job_id: 'test-job', ticket_id: 3726, event_id: 'mention:test', is_operator_mention: true }), new AbortController(), deps);
   expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({ status: 'failed', reason: 'context unavailable' }));
   expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'test-job' }), 'failed', 'context unavailable');
   expect(sendAlert).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
 });
+it('runs the customer flow for a mention-looking event id when is_operator_mention is false', async () => {
+  const query = vi.fn(async () => ({ rows: [] }));
+  const deps = testDeps({ pool: testPool({ query }), readTicket: ticketReader(async () => ({})) });
+  vi.mocked(queue.isHumanCancelled).mockResolvedValue(true);
+  const job = claimedJob({ job_id: 'customer', ticket_id: 1, event_id: 'mention:1', expected_event_id: 'mention:1', is_operator_mention: false });
+  await runCustomerJob(job, new AbortController(), deps);
+  expect(query).not.toHaveBeenCalledWith(expect.stringContaining('FROM events'), expect.anything());
+  expect(endJob).toHaveBeenCalledWith(deps.pool, job, 'cancelled', expect.any(String));
+  expect(deps.runAgent).not.toHaveBeenCalled();
+});
+
+it('does not read ticket eligibility for an operator mention', async () => {
+  const deps = testDeps({
+    pool: testPool({ query: vi.fn(async () => ({ rows: [{ payload: { body: 'Investigate' } }] })) }),
+    readTicket: vi.fn(ticketReader(async () => ({ staffAnsweredCursors: ['zendesk:1'] }))),
+    readEligibility: vi.fn(),
+  });
+  vi.mocked(cooldown.prepareModelEndpoint).mockResolvedValue({ outcome: 'lease_lost', retryAt: null, shouldAlert: false });
+  const controller = new AbortController();
+  await runMentionJob(claimedJob({ job_id: 'mention', ticket_id: 1, is_operator_mention: true }), controller, deps);
+  expect(deps.readTicket).toHaveBeenCalledWith(1, { signal: controller.signal, eligibility: false });
+  expect(deps.readEligibility).not.toHaveBeenCalled();
+  expect(queue.recordStaffCoverage).not.toHaveBeenCalled();
+});
+
 it('clears the heartbeat when a duplicate-reply guard cancels before analysis', async () => {
   vi.useFakeTimers();
   const deps = testDeps({
     readTicket: ticketReader(async () => ({ isAlreadyAnswered: true })),
   });
-  await processJob(claimedJob({ job_id: 'test-job', ticket_id: 3726 }), new AbortController(), deps);
+  await runCustomerJob(claimedJob({ job_id: 'test-job', ticket_id: 3726 }), new AbortController(), deps);
   expect(endsWithStatus('cancelled')).toHaveLength(1);
   expect(endsWithStatus('failed')).toHaveLength(0);
   expect(vi.getTimerCount()).toBe(0);
@@ -219,7 +245,7 @@ it('uses two context reads before delivering a customer-origin public reply', as
     relay: testRelay({ send: sendBrowserRelay }),
   });
   try {
-    await processJob(claimedJob({
+    await runCustomerJob(claimedJob({
       job_id: 'test-job', ticket_id: 3726, generation: 1,
       event_id: 'webhook-uuid', expected_event_id: 'customer:1234',
     }), new AbortController(), deps);
@@ -252,7 +278,7 @@ it('writes the English customer draft as an internal note for a mention, never a
     runAgent,
     relay: testRelay({ send: sendBrowserRelay }),
   });
-  await processJob(claimedJob({ job_id: 'test-job', ticket_id: 3726, generation: 1, event_id: 'mention:test' }), new AbortController(), deps);
+  await runMentionJob(claimedJob({ job_id: 'test-job', ticket_id: 3726, generation: 1, event_id: 'mention:test', is_operator_mention: true }), new AbortController(), deps);
   expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ publicReplyAllowed: false }));
   expect(sendBrowserRelay).not.toHaveBeenCalled();
   expect(deliverInternalDraft).toHaveBeenCalledWith(expect.objectContaining({
@@ -284,7 +310,7 @@ it('does not treat an explicit public-reply request inside an operator mention a
     runAgent,
     relay: testRelay({ send: sendBrowserRelay }),
   });
-  await processJob(claimedJob({ job_id: 'test-job', ticket_id: 3726, event_id: 'mention:1234' }), new AbortController(), deps);
+  await runMentionJob(claimedJob({ job_id: 'test-job', ticket_id: 3726, event_id: 'mention:1234', is_operator_mention: true }), new AbortController(), deps);
   expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ publicReplyAllowed: false }));
   expect(deliverInternalDraft).toHaveBeenCalledOnce();
   expect(sendBrowserRelay).not.toHaveBeenCalled();
@@ -370,7 +396,7 @@ it('ticket #5352: pre-delivery interception requeues against a recorded event an
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
     const h = interceptionHarness();
-    await processJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
+    await runCustomerJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
     expectCancelledNotFailed(h);
     expect(h.sendAlert).not.toHaveBeenCalled();
     const successor = h.db.jobs.find(job => job.status === 'queued');
@@ -400,7 +426,7 @@ it('keeps an intercepted job cancelled and sends only a low-priority requeue ale
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
     const h = failingRequeueHarness();
-    await processJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
+    await runCustomerJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
     expectCancelledNotFailed(h);
     expect(endsWithStatus('cancelled')[0]?.[3]).toContain('connection terminated');
     expect(h.sendAlert).toHaveBeenCalledOnce();
@@ -424,7 +450,7 @@ it('still cancels the intercepted job when the requeue alert itself throws', asy
   try {
     const h = failingRequeueHarness();
     h.sendAlert.mockRejectedValue(new Error('feishu down'));
-    await processJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
+    await runCustomerJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
     expectCancelledNotFailed(h);
     expect(h.sendAlert).toHaveBeenCalledOnce();
   } finally { warn.mockRestore(); error.mockRestore(); log.mockRestore(); }
@@ -442,7 +468,7 @@ it('in-flight abort for a new customer message requeues against a recorded event
         const err = new Error('aborted'); err.name = 'AbortError'; throw err;
       },
     });
-    await processJob(claimedJob(ticket5352Job), abortController, h.deps);
+    await runCustomerJob(claimedJob(ticket5352Job), abortController, h.deps);
     expectCancelledNotFailed(h);
     expect(h.sendAlert).not.toHaveBeenCalled();
     const successor = h.db.jobs.find(job => job.status === 'queued');
@@ -459,7 +485,7 @@ it('hands a human request found by the worker to the handoff queue and cancels t
     readTicket: ticketReader(vi.fn(async () => details)),
     runAgent: vi.fn(),
   });
-  await processJob(claimedJob({ job_id: 'job-h', ticket_id: 5500, event_id: 'evt-1', expected_event_id: 'evt-1' }), new AbortController(), deps);
+  await runCustomerJob(claimedJob({ job_id: 'job-h', ticket_id: 5500, event_id: 'evt-1', expected_event_id: 'evt-1' }), new AbortController(), deps);
   expect(recordWorkerHandoff).toHaveBeenCalledWith(deps.pool, expect.objectContaining({
     jobId: 'job-h', customerMessage: details.message, acknowledge: true, reason: expect.stringContaining('人工'),
   }));
@@ -476,7 +502,7 @@ it('waits when there is no identifiable unanswered customer input', async () => 
     })),
     runAgent,
   });
-  await processJob(claimedJob({ job_id: 'form-job', ticket_id: 5691, attempts: 1 }), new AbortController(), deps);
+  await runCustomerJob(claimedJob({ job_id: 'form-job', ticket_id: 5691, attempts: 1 }), new AbortController(), deps);
   expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'form-job' }), 'awaiting_customer');
   expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({ status: 'awaiting_customer', delivery: null }));
   expect(runAgent).not.toHaveBeenCalled();
@@ -493,7 +519,7 @@ it('defers an unseen typed webhook even when stale history shows a previous answ
     runAgent,
   });
   const claimed = { job_id: 'stale-job', ticket_id: 5691, attempts: 1, lease_owner: 'worker-test', expected_event_id: 'messaging:new-message' };
-  await processJob(claimedJob(claimed), new AbortController(), deps);
+  await runCustomerJob(claimedJob(claimed), new AbortController(), deps);
   expect(deferUnconfirmedConversation).toHaveBeenCalledWith(expect.anything(), claimedJob(claimed), 'worker-test', 1);
   expect(endsWithStatus('cancelled')).toHaveLength(0);
   expect(runAgent).not.toHaveBeenCalled();
@@ -517,9 +543,9 @@ it('postpones a model 402 once and checks staff coverage before retrying the sam
     runAgent,
     sendAlert,
   });
-  await processJob(claimedJob(job), new AbortController(), deps);
+  await runCustomerJob(claimedJob(job), new AbortController(), deps);
   expect(postpone).toHaveBeenCalledWith(deps.pool, 'test-endpoint', { jobId: 'quota-job', ticketId: 5608, leaseOwner: 'lease-a' }, null);
-  await processJob(claimedJob({ ...job, lease_owner: 'lease-b' }), new AbortController(), deps);
+  await runCustomerJob(claimedJob({ ...job, lease_owner: 'lease-b' }), new AbortController(), deps);
   expect(runAgent).toHaveBeenCalledOnce();
   expect(sendAlert).toHaveBeenCalledOnce();
   expect(recordStaffCoverage).toHaveBeenCalledWith(pool, 5608, ['messaging:m1']);
@@ -580,7 +606,7 @@ it('preserves full trace, toolCalls, steps and active_question across onRoundTel
       runAgent,
     });
 
-    const running = processJob(claimedJob({ job_id: 'job-5868', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
+    const running = runCustomerJob(claimedJob({ job_id: 'job-5868', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
     await vi.advanceTimersByTimeAsync(1000);
     await running;
 
@@ -628,7 +654,7 @@ it('retains active_question metadata when a run fails after onRoundTelemetry wit
       },
     });
 
-    await processJob(claimedJob({ job_id: 'job-fail', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
+    await runCustomerJob(claimedJob({ job_id: 'job-fail', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
     expect(endsWithStatus('failed')).toHaveLength(1);
     expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({
       status: 'failed',
@@ -678,7 +704,7 @@ it('ignores empty investigation checkpoints on restore and skips persisting empt
       relay: testRelay({ send: vi.fn() }),
     });
 
-    await processJob(claimedJob({ job_id: 'job-empty-cp', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
+    await runCustomerJob(claimedJob({ job_id: 'job-empty-cp', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
     expect(runAgent).toHaveBeenCalledOnce();
     expect(runAgent.mock.calls[0]![0]).not.toHaveProperty('restoredInvestigation');
     expect(JSON.stringify(log.mock.calls)).not.toContain('Restored investigation');
@@ -723,7 +749,7 @@ it('detects local human takeover every 1s without adding Zendesk metadata load o
       runAgent,
     });
 
-    const running = processJob(claimedJob({ job_id: 'job-fast-takeover', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), abortController, deps);
+    const running = runCustomerJob(claimedJob({ job_id: 'job-fast-takeover', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), abortController, deps);
 
     // 4 ticks (4s): fast DB check runs 4 times (plus 1 pre-run check), Zendesk metadata not called yet.
     await vi.advanceTimersByTimeAsync(4000);
@@ -791,7 +817,7 @@ it('prewarms relay in parallel with public investigation without blocking agent 
       relay: testRelay({ send: vi.fn(async () => ({ ok: true, status: 'sent', ticket_id: 5868 })), prepare: prepareBrowserRelay, release: releaseBrowserRelayPrepare }),
     });
 
-    await processJob(claimedJob({ job_id: 'job-prewarm-ok', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
+    await runCustomerJob(claimedJob({ job_id: 'job-prewarm-ok', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
     expect(prepareBrowserRelay).toHaveBeenCalledOnce();
     expect(releaseBrowserRelayPrepare).not.toHaveBeenCalled();
     expect(prewarmSignal?.aborted).toBe(true);
@@ -816,7 +842,7 @@ it('skips relay prewarm for operator mentions, disabled prewarm flag, or model c
       config: relayConfig('https://relay.test', 'relay-key'),
       relay: testRelay({ prepare: prepareBrowserRelay, release: releaseBrowserRelayPrepare }),
     });
-    await processJob(claimedJob({ job_id: 'job-mention', ticket_id: 5868, event_id: 'mention:1', is_operator_mention: true }), new AbortController(), mentionDeps);
+    await runMentionJob(claimedJob({ job_id: 'job-mention', ticket_id: 5868, event_id: 'mention:1', is_operator_mention: true }), new AbortController(), mentionDeps);
 
     vi.mocked(queue.deliverWithCustomerCoverage).mockResolvedValue({
       outcome: 'delivered', deliveryId: 'd1', delivery: { source: 'browser-relay' }, jobStatus: 'completed',
@@ -832,7 +858,7 @@ it('skips relay prewarm for operator mentions, disabled prewarm flag, or model c
       config: relayConfig('https://relay.test', 'relay-key', false),
       relay: testRelay({ prepare: prepareBrowserRelay, release: releaseBrowserRelayPrepare }),
     });
-    await processJob(claimedJob({ job_id: 'job-disabled', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), disabledDeps);
+    await runCustomerJob(claimedJob({ job_id: 'job-disabled', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), disabledDeps);
 
     vi.mocked(cooldown.prepareModelEndpoint).mockImplementation(async () => ({ outcome: 'requeued', retryAt: new Date(), shouldAlert: false }));
     const cooldownDeps = testDeps({
@@ -844,7 +870,7 @@ it('skips relay prewarm for operator mentions, disabled prewarm flag, or model c
       config: relayConfig('https://relay.test', 'relay-key'),
       relay: testRelay({ prepare: prepareBrowserRelay, release: releaseBrowserRelayPrepare }),
     });
-    await processJob(claimedJob({ job_id: 'job-cooldown', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), cooldownDeps);
+    await runCustomerJob(claimedJob({ job_id: 'job-cooldown', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), cooldownDeps);
 
     expect(prepareBrowserRelay).not.toHaveBeenCalled();
     expect(releaseBrowserRelayPrepare).not.toHaveBeenCalled();
@@ -886,7 +912,7 @@ it('releases prewarmed tab exactly once on human takeover and aborts in-flight p
       relay: testRelay({ prepare: prepareBrowserRelay, release: releaseBrowserRelayPrepare }),
     });
 
-    const running = processJob(claimedJob({ job_id: 'job-takeover-release', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), abortController, deps);
+    const running = runCustomerJob(claimedJob({ job_id: 'job-takeover-release', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), abortController, deps);
     await vi.advanceTimersByTimeAsync(1000);
     expect(prepareBrowserRelay).toHaveBeenCalledOnce();
     expect(releaseBrowserRelayPrepare).not.toHaveBeenCalled();
@@ -928,7 +954,7 @@ it('releases prewarm on agent error, skips release when relay reported unsupport
       config: relayConfig('https://relay.test', 'relay-key'),
       relay: testRelay({ prepare: vi.fn(async () => { throw new Error('relay unreachable'); }), release: releaseOnOk }),
     });
-    await processJob(claimedJob({ job_id: 'job-prewarm-neterr', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), okDeps);
+    await runCustomerJob(claimedJob({ job_id: 'job-prewarm-neterr', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), okDeps);
     expect(deliverOnOk).toHaveBeenCalledOnce();
     expect(endsWithStatus('failed')).toHaveLength(0);
     expect(releaseOnOk).not.toHaveBeenCalled();
@@ -941,7 +967,7 @@ it('releases prewarm on agent error, skips release when relay reported unsupport
       config: relayConfig('https://relay.test', 'relay-key'),
       relay: testRelay({ prepare: vi.fn(async () => ({ ok: true, ticket_id: 5868, status: 'prepared' })), release: releaseOnFail }),
     });
-    await processJob(claimedJob({ job_id: 'job-agent-fail', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), failDeps);
+    await runCustomerJob(claimedJob({ job_id: 'job-agent-fail', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), failDeps);
     expect(releaseOnFail).toHaveBeenCalledExactlyOnceWith('https://relay.test', 'relay-key', 5868);
 
     // 3) Older relay returned unsupported -> no unnecessary DELETE on failure.
@@ -955,7 +981,7 @@ it('releases prewarm on agent error, skips release when relay reported unsupport
       config: relayConfig('https://relay.test', 'relay-key'),
       relay: testRelay({ prepare: vi.fn(async () => ({ ok: false, ticket_id: 5868, status: 'unsupported' })), release: releaseOnUnsupported }),
     });
-    await processJob(claimedJob({ job_id: 'job-unsupported', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), unsupportedDeps);
+    await runCustomerJob(claimedJob({ job_id: 'job-unsupported', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), unsupportedDeps);
     expect(releaseOnUnsupported).not.toHaveBeenCalled();
 
     // 4) Successor job for the same ticket already active -> finishing job does NOT release successor's tab.
@@ -968,7 +994,7 @@ it('releases prewarm on agent error, skips release when relay reported unsupport
       config: relayConfig('https://relay.test', 'relay-key'),
       relay: testRelay({ prepare: vi.fn(async () => ({ ok: true, ticket_id: 5868, status: 'prepared' })), release: releaseWithSuccessor }),
     });
-    await processJob(claimedJob({ job_id: 'job-old', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), supersededDeps);
+    await runCustomerJob(claimedJob({ job_id: 'job-old', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), supersededDeps);
     expect(releaseWithSuccessor).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   } finally {

@@ -13,7 +13,8 @@ import { sendFeishuAlert, HumanAlertTracker } from './alerts.js';
 import { getTicketDetails, readZendeskTicketState, ticketEligibility } from './ticket-context.js';
 import { ticketContextSettings } from './ticket-context-settings.js';
 import { claimNextJob, claimPublicDeliveryCheck, confirmPublicDelivery, finishPublicDeliveryCheck, markPublicDeliveryUncertain } from './job-queue.js';
-import { processJob } from './jobs/process-job.js';
+import { runCustomerJob } from './jobs/customer-job.js';
+import { runMentionJob } from './jobs/mention-job.js';
 import type { JobDeps } from './jobs/types.js';
 import {
   addZendeskTicketTags, HANDOFF_ALERT_TIMEOUT_MS, HANDOFF_CONVERSATION_TIMEOUT_MS,
@@ -209,7 +210,8 @@ async function main() {
       activeJobs.set(job.lease_owner, jobContext);
 
       // Launch job asynchronously in concurrency pool
-      jobContext.completion = processJob(job, abortController, deps)
+      const runJob = job.is_operator_mention ? runMentionJob : runCustomerJob;
+      jobContext.completion = runJob(job, abortController, deps)
         .catch(err => {
           console.error(`[Worker] Unhandled error processing job ${job.job_id}:`, err);
         })

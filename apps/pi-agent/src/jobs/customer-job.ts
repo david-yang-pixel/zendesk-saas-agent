@@ -1,10 +1,4 @@
-import { isModelQuotaError, modelEndpointKey, postponeJobForModelQuota, prepareModelEndpoint, recordModelRecovery } from '../endpoint-cooldown.js';
-import { oldestWaitingTicket } from '../queue-alerts.js';
 import { describeReadToolDirectory } from '../openconnector.js';
-import { ModelTurnTimeout } from '../model-turn-watchdog.js';
-import { parseModelConfig } from '../model-config.js';
-import { sumRoundTokens } from '../round-telemetry.js';
-import { deliverInternalDraft, formatInternalDraft } from '../internal-draft-delivery.js';
 import { detectCustomerLanguage } from '../reply-policy.js';
 import { readTicketMetadata, type ReadCustomerMessage } from '../ticket-context.js';
 import { CustomerUpdateChannel, type FinalCheckDecision } from '../customer-updates.js';
@@ -18,6 +12,7 @@ import { recordWorkerHandoff } from '../human-handoff.js';
 import { RelayPrewarm } from '../relay-prewarm.js';
 import { endJob, recordRun } from './finish.js';
 import type { ClaimedJob, JobDeps, TicketRead } from './types.js';
+import { JobExecution, prepareJobModel } from './job-execution.js';
 
 async function notifyHumanTakeover(deps: JobDeps, ticketId: number, customerMessage: string, reason: string): Promise<void> {
   if (!deps.humanAlertTracker.shouldAlert(ticketId)) {
@@ -71,19 +66,10 @@ async function handOffToHuman(
   }
 }
 
-export async function processJob(job: ClaimedJob, abortController: AbortController, deps: JobDeps): Promise<void> {
+export async function runCustomerJob(job: ClaimedJob, abortController: AbortController, deps: JobDeps): Promise<void> {
   const { pool, config, activeJobs, humanAlertTracker } = deps;
-  const startedAt = deps.now();
-  console.log(`[Worker] 🚀 Processing job ${job.job_id} for ticket #${job.ticket_id} (active concurrency: ${activeJobs.size}/${config.workerConcurrency})`);
-
-  const isMentionJob = Boolean(
-    job.is_operator_mention ||
-    job.event_id?.startsWith('mention:') ||
-    job.expected_event_id?.startsWith('mention:')
-  );
-  const publicReplyAllowed = !isMentionJob;
-
-  let activeTrace: any = null;
+  const execution = new JobExecution(job, deps);
+  const { startedAt } = execution;
   let monitorTimer: ReturnType<typeof setInterval> | undefined;
   const prewarm = new RelayPrewarm({
     ticketId: job.ticket_id, settings: config.browserRelay, relay: deps.relay,
@@ -131,21 +117,12 @@ export async function processJob(job: ClaimedJob, abortController: AbortControll
       return `${interceptReason}（重新排队失败：${requeueErr.message}）`;
     }
   }
-  // Context loading is also leased work, and its failures must reach the same
-  // terminal-state handler as model and delivery failures.
-  const leaseTimer = setInterval(() => {
-    pool.query(`UPDATE case_jobs SET lease_expires_at = NOW() + interval '180 seconds',
-        heartbeat_at = NOW(), updated_at = NOW() WHERE job_id = $1 AND status = 'running'
-        AND lease_owner = $2 AND attempts = $3`, [job.job_id, job.lease_owner, job.attempts])
-      .catch((error: Error) => console.warn('[Worker] Lease heartbeat failed:', error.message));
-  }, 60_000);
   try {
-    if (!isMentionJob && await completePreviouslySentPublicJob(pool, job, job.lease_owner, job.attempts)) return;
+    if (await completePreviouslySentPublicJob(pool, job, job.lease_owner, job.attempts)) return;
 
     // Guard 1: Has this ticket already been transferred to human in database?
-    // NOTE: Mention jobs BYPASS this guard because an operator explicitly tagged @David Yang!
     const isHumanInDb = await isHumanCancelled(pool, job.ticket_id);
-    if (isHumanInDb && !isMentionJob) {
+    if (isHumanInDb) {
       const humanReason = `模式 B 人工优先保护：该工单此前已转人工客服，AI 坚决不介入。`;
       console.warn(`[Worker] 🛡️ HUMAN TAKEOVER: ${humanReason}`);
       if (humanAlertTracker.shouldAlert(job.ticket_id)) {
@@ -156,45 +133,43 @@ export async function processJob(job: ClaimedJob, abortController: AbortControll
       return;
     }
 
-    const coverage = isMentionJob ? null : await loadCustomerCoverage(pool, job.ticket_id);
+    const coverage = await loadCustomerCoverage(pool, job.ticket_id);
     // An opaque delivery ID is distinct from a typed Zendesk message cursor.
     const expected = job.expected_event_id;
-    if (coverage && expected && /^(?:messaging|zendesk):[^:]+$/.test(expected) && !coverage.coveredCursors.has(expected)) {
+    if (expected && /^(?:messaging|zendesk):[^:]+$/.test(expected) && !coverage.coveredCursors.has(expected)) {
       coverage.pendingCursors.add(expected);
     }
-    const initialDetails = await deps.readTicket(job.ticket_id, { signal: abortController.signal, coverage: coverage ?? undefined, eligibility: true });
+    const initialDetails = await deps.readTicket(job.ticket_id, { signal: abortController.signal, coverage, eligibility: true });
     if (initialDetails.staffAnsweredCursors?.length) await recordStaffCoverage(pool, job.ticket_id, initialDetails.staffAnsweredCursors);
-    if (initialDetails.hasRequestedHuman && !isMentionJob) {
+    if (initialDetails.hasRequestedHuman) {
       const humanReason = '客户请求人工支持，已停止自动回复。';
       if (await handOffToHuman(deps, job, initialDetails, humanReason) === 'superseded') return;
       await endJob(pool, job, 'cancelled', humanReason);
       return;
     }
     const readCursors = new Set<string>(initialDetails.readCustomerMessages?.flatMap(message => message.cursors));
-    if (coverage) {
-      const afterRead = await loadCustomerCoverage(pool, job.ticket_id);
-      // A later message being visible proves nothing about an earlier one:
-      // every known unanswered message must be readable before it is answered.
-      const visible = initialDetails.visibleCustomerCursors;
-      const missing = visible ? [...coverage.pendingCursors].filter(cursor => !visible.has(cursor) && !readCursors.has(cursor)) : [];
-      const admissionAfterRead = afterRead.pending.some(({ seq, cursor }) =>
-        seq > coverage.latestSeq && (!cursor || !readCursors.has(cursor)));
-      const unknownPending = initialDetails.isAlreadyAnswered && (expected === null || !coverage.coveredCursors.has(expected)) &&
-        coverage.pending.some(({ cursor }) => !cursor);
-      if (missing.length || admissionAfterRead || unknownPending) {
-        if (!await deferUnconfirmedConversation(pool, job, job.lease_owner, job.attempts)) {
-          await endJob(pool, job, 'cancelled', 'customer_conversation_snapshot_unconfirmed');
-        }
-        return;
+    const afterRead = await loadCustomerCoverage(pool, job.ticket_id);
+    // A later message being visible proves nothing about an earlier one:
+    // every known unanswered message must be readable before it is answered.
+    const visible = initialDetails.visibleCustomerCursors;
+    const missing = visible ? [...coverage.pendingCursors].filter(cursor => !visible.has(cursor) && !readCursors.has(cursor)) : [];
+    const admissionAfterRead = afterRead.pending.some(({ seq, cursor }) =>
+      seq > coverage.latestSeq && (!cursor || !readCursors.has(cursor)));
+    const unknownPending = initialDetails.isAlreadyAnswered && (expected === null || !coverage.coveredCursors.has(expected)) &&
+      coverage.pending.some(({ cursor }) => !cursor);
+    if (missing.length || admissionAfterRead || unknownPending) {
+      if (!await deferUnconfirmedConversation(pool, job, job.lease_owner, job.attempts)) {
+        await endJob(pool, job, 'cancelled', 'customer_conversation_snapshot_unconfirmed');
       }
+      return;
     }
 
-    if (initialDetails.isAlreadyAnswered && !isMentionJob) {
+    if (initialDetails.isAlreadyAnswered) {
       await endJob(pool, job, 'cancelled', 'customer_message_already_answered');
       return;
     }
 
-    if (!isMentionJob && initialDetails.unrepliedCount === 0) {
+    if (initialDetails.unrepliedCount === 0) {
       await recordRun(pool, job, {
         status: 'awaiting_customer', startedAt,
         trace: null, delivery: null,
@@ -203,53 +178,29 @@ export async function processJob(job: ClaimedJob, abortController: AbortControll
       return;
     }
 
-    if (!isMentionJob) {
-      // A person may own the ticket (or it may be closed) since admission.
-      const eligibility = initialDetails.eligibility;
-      if (eligibility === 'unknown') {
-        await postponeUntilVerified('waiting_for_ticket_state');
-        return;
-      }
-      if (eligibility === 'assigned_to_human' || eligibility === 'status_ineligible') {
-        const reason = eligibility === 'assigned_to_human' ? 'ticket_assigned_to_human' : 'ticket_status_ineligible';
-        await recordRun(pool, job, {
-          status: 'cancelled',
-          startedAt, trace: null, delivery: null, reason,
-        });
-        await endJob(pool, job, 'cancelled', reason);
-        return;
-      }
+    // A person may own the ticket (or it may be closed) since admission.
+    const eligibility = initialDetails.eligibility;
+    if (eligibility === 'unknown') {
+      await postponeUntilVerified('waiting_for_ticket_state');
+      return;
     }
-
-    // If this is a mention job, extract the operator's note instructions
-    let effectiveCustomerMessage = initialDetails.message;
-    if (isMentionJob) {
-      try {
-        const evRes = await pool.query(
-          'SELECT payload FROM events WHERE event_id = $1 LIMIT 1',
-          [job.event_id]
-        );
-        const operatorInstruction = evRes.rows[0]?.payload?.body;
-        if (typeof operatorInstruction !== 'string' || !operatorInstruction.trim()) {
-          throw new Error('Missing operator instruction');
-        }
-        if (operatorInstruction) {
-          effectiveCustomerMessage = `[来自人工座席内部备注 @David Yang 的直接指令]:\n"${operatorInstruction}"\n\n[工单客户最新消息]:\n"${initialDetails.message}"`;
-          console.log(`[Worker] Injected operator instruction for ticket #${job.ticket_id}`);
-        }
-      } catch (e: any) {
-        // Fail closed: do not answer a customer without the operator instruction.
-        throw new Error('Could not load operator mention instruction');
-      }
+    if (eligibility === 'assigned_to_human' || eligibility === 'status_ineligible') {
+      const reason = eligibility === 'assigned_to_human' ? 'ticket_assigned_to_human' : 'ticket_status_ineligible';
+      await recordRun(pool, job, {
+        status: 'cancelled',
+        startedAt, trace: null, delivery: null, reason,
+      });
+      await endJob(pool, job, 'cancelled', reason);
+      return;
     }
 
     // Customer messages that become readable during the run are steered into
     // the same Pi session instead of discarding the investigation. Ingress
     // persisted them first; the in-memory channel is only the notification.
-    const updates = isMentionJob ? undefined : new CustomerUpdateChannel();
+    const updates = new CustomerUpdateChannel();
     const contextCursors = new Set(readCursors);
     const steeredCursors = new Set<string>();
-    let lastReadSeq = coverage?.latestSeq ?? 0n;
+    let lastReadSeq = coverage.latestSeq;
     let stopReason: string | undefined;
     let stopDetails: TicketRead | undefined;
     let latestDetails: TicketRead = initialDetails;
@@ -290,7 +241,7 @@ export async function processJob(job: ClaimedJob, abortController: AbortControll
     const steerNewMessages = (details: TicketRead) => {
       const fresh = (details.unrepliedMessages ?? []).filter(message => message.cursors.length > 0 &&
         !message.cursors.some(cursor => contextCursors.has(cursor) || steeredCursors.has(cursor)));
-      if (!fresh.length || !updates) return;
+      if (!fresh.length) return;
       fresh.forEach(message => message.cursors.forEach(cursor => steeredCursors.add(cursor)));
       updates.push(fresh.map(message => ({
         cursors: message.cursors, occurredAt: message.occurredAt, text: message.text, attachments: message.attachments,
@@ -353,7 +304,7 @@ export async function processJob(job: ClaimedJob, abortController: AbortControll
     let monitorBusy = false;
     let monitorTicks = 0;
     const runTakeoverCheck = async (): Promise<boolean> => {
-      if (isMentionJob || abortController.signal.aborted || takeoverCheckBusy) return false;
+      if (abortController.signal.aborted || takeoverCheckBusy) return false;
       takeoverCheckBusy = true;
       try {
         if (await isHumanCancelled(pool, job.ticket_id)) {
@@ -370,7 +321,7 @@ export async function processJob(job: ClaimedJob, abortController: AbortControll
       }
     };
     const runRemoteMonitor = async () => {
-      if (isMentionJob || abortController.signal.aborted || monitorBusy) return;
+      if (abortController.signal.aborted || monitorBusy) return;
       monitorBusy = true;
       try {
         const latestCoverage = await loadCustomerCoverage(pool, job.ticket_id);
@@ -411,19 +362,17 @@ export async function processJob(job: ClaimedJob, abortController: AbortControll
         monitorBusy = false;
       }
     };
-    if (!isMentionJob) {
-      monitorTimer = setInterval(() => {
-        if (abortController.signal.aborted) return;
-        monitorTicks++;
-        const shouldRunRemote = monitorTicks % 5 === 0;
-        const takeoverPromise = runTakeoverCheck();
-        if (shouldRunRemote) {
-          void takeoverPromise.then(aborted => {
-            if (!aborted) return runRemoteMonitor();
-          });
-        }
-      }, 1000);
-    }
+    monitorTimer = setInterval(() => {
+      if (abortController.signal.aborted) return;
+      monitorTicks++;
+      const shouldRunRemote = monitorTicks % 5 === 0;
+      const takeoverPromise = runTakeoverCheck();
+      if (shouldRunRemote) {
+        void takeoverPromise.then(aborted => {
+          if (!aborted) return runRemoteMonitor();
+        });
+      }
+    }, 1000);
 
     async function keepSuccessor(reason: string) {
       await requeuePendingCustomerMessages(pool, job, reason)
@@ -460,25 +409,19 @@ export async function processJob(job: ClaimedJob, abortController: AbortControll
     let agentResult: Awaited<ReturnType<typeof deps.runAgent>>;
     let checkpointWrites: Promise<unknown> = Promise.resolve();
     {
-      const modelSettings = await pool.query("SELECT value FROM system_settings WHERE key = 'model_config'");
-      const modelConfig = parseModelConfig(modelSettings.rows[0]?.value);
-      const endpointKey = modelEndpointKey(modelConfig.baseUrl);
-      const lease = { jobId: job.job_id, ticketId: job.ticket_id, leaseOwner: job.lease_owner };
-      const preparation = await prepareModelEndpoint(pool, endpointKey, lease);
-      if (preparation.outcome !== 'ready') return;
+      const model = await prepareJobModel(job, deps);
+      if (!model) return;
       // Prewarm the Zendesk ticket tab in parallel with investigation so /send
       // can reuse the hydrated composer. Strictly read-only and best-effort.
-      if (publicReplyAllowed) prewarm.start();
-      console.log(`[Worker] Running Pi Agent for ticket #${job.ticket_id} (Model: ${modelConfig.model}${isMentionJob ? ', Trigger: operator mention' : ''})`);
+      prewarm.start();
+      console.log(`[Worker] Running Pi Agent for ticket #${job.ticket_id} (Model: ${model.modelConfig.model})`);
       const toolDirectory = await describeReadToolDirectory(deps.openConnector);
       // Public jobs continue the latest complete investigation of this ticket
-      // generation (a crashed attempt or an earlier job). Mentions never share it.
-      const loadedCheckpoint = publicReplyAllowed
-        ? await loadInvestigationCheckpoint(pool, job.ticket_id).catch(error => {
-          console.warn(`[Worker] Could not load the investigation checkpoint for ticket #${job.ticket_id}:`, error.message);
-          return null;
-        })
-        : null;
+      // generation (a crashed attempt or an earlier job).
+      const loadedCheckpoint = await loadInvestigationCheckpoint(pool, job.ticket_id).catch(error => {
+        console.warn(`[Worker] Could not load the investigation checkpoint for ticket #${job.ticket_id}:`, error.message);
+        return null;
+      });
       const restoredInvestigation = loadedCheckpoint && (loadedCheckpoint.checks.length > 0 || loadedCheckpoint.observations.length > 0)
         ? loadedCheckpoint
         : null;
@@ -488,92 +431,50 @@ export async function processJob(job: ClaimedJob, abortController: AbortControll
         console.log(`[Worker] Restored investigation for ticket #${job.ticket_id} from ${restoredInvestigation.capturedAt} (${restoredSamePlan ? 'same messages' : 'new messages'}).`);
       }
       let checkpointSequence = 0;
-      const onCheckpoint = publicReplyAllowed ? (digest: InvestigationDigest) => {
+      const onCheckpoint = (digest: InvestigationDigest) => {
         if (digest.checks.length === 0 && digest.observations.length === 0) return;
         const sequence = ++checkpointSequence;
         checkpointWrites = checkpointWrites.then(() => saveInvestigationCheckpoint(pool, {
           job, workerId: job.lease_owner, attempt: job.attempts, sequence, digest,
         })).catch(error => console.warn(`[Worker] Could not store the investigation checkpoint for ticket #${job.ticket_id}:`, error.message));
-      } : undefined;
-      const traceContext = {
-        ticketId: job.ticket_id,
-        customerMessage: effectiveCustomerMessage,
-        requesterEmail: initialDetails.email,
-        model: modelConfig.model,
       };
-      activeTrace = { ...traceContext };
-
       try {
-        agentResult = await deps.runAgent({
-          ticketId: job.ticket_id,
-          customerMessage: effectiveCustomerMessage,
+        const result = await execution.runModel(model, {
+          customerMessage: initialDetails.message,
           conversationContext: initialDetails.conversationContext,
           contextPrepared: true,
-          publicReplyAllowed,
-          replyLanguage: publicReplyAllowed
-            ? detectCustomerLanguage(initialDetails.message, initialDetails.conversationContext)
-            : 'en',
+          publicReplyAllowed: true,
+          replyLanguage: detectCustomerLanguage(initialDetails.message, initialDetails.conversationContext),
           requesterEmail: initialDetails.email,
-          tools: deps.tools,
           toolDirectory,
-          apiKey: modelConfig.apiKey,
-          modelBaseUrl: modelConfig.baseUrl,
-          modelName: modelConfig.model,
-          reasoning: modelConfig.reasoning,
           abortSignal: abortController.signal,
           attachments: initialDetails.attachments,
           customerUpdates: updates,
           initialCustomerCursors: [...contextCursors],
-          finalCheck: publicReplyAllowed ? finalCheck : undefined,
+          finalCheck,
           ...(restoredInvestigation ? { restoredInvestigation, restoredSamePlan } : {}),
           onCheckpoint,
-          onRoundTelemetry: (rounds) => {
-            // Keep metrics if the run aborts or fails before a final trace exists,
-            // without wiping extracted steps/toolCalls or question metadata.
-            const roundList = [...rounds];
-            activeTrace = {
-              ...traceContext,
-              ...(activeTrace ?? {}),
-              model: activeTrace?.model || modelConfig.model,
-              rounds: roundList,
-              tokens: sumRoundTokens(roundList),
-            };
-          },
-          onTrace: (trace) => {
-            activeTrace = {
-              ...traceContext,
-              ...trace,
-              ticketId: trace.ticketId ?? traceContext.ticketId,
-              customerMessage: trace.customerMessage ?? traceContext.customerMessage,
-              requesterEmail: trace.requesterEmail ?? traceContext.requesterEmail,
-              model: trace.model ?? traceContext.model,
-            };
-          },
-        });
-        activeTrace = agentResult.trace;
-        if (preparation.observedWindowId && agentResult.trace?.rounds?.length) {
-          await recordModelRecovery(pool, endpointKey, preparation.observedWindowId)
-            .catch(error => console.warn('[Worker] Could not reset model cooldown count:', error.message));
-        }
-        console.log(`[Worker] Pi Agent completed reasoning for ticket #${job.ticket_id} in ${deps.now().getTime() - startedAt.getTime()}ms (${agentResult.trace.toolCalls.length} tool calls).`);
+        }, () => checkpointWrites);
+        if (!result) return;
+        agentResult = result;
       } catch (agentErr: any) {
         if (abortController.signal.aborted || agentErr.name === 'AbortError') {
           console.warn(`[Worker] 🚨 Job ${job.job_id} for ticket #${job.ticket_id} was aborted in-flight.`);
           // An explicit handoff, takeover or assignment needs no re-read.
-          if (stopReason && !isMentionJob) {
-            await finishStopped(stopReason, activeTrace);
+          if (stopReason) {
+            await finishStopped(stopReason, execution.trace);
             return;
           }
-          const freshCoverage = isMentionJob ? null : await loadCustomerCoverage(pool, job.ticket_id);
-          const freshDetails = await deps.readTicket(job.ticket_id, { coverage: freshCoverage ?? undefined, eligibility: true });
+          const freshCoverage = await loadCustomerCoverage(pool, job.ticket_id);
+          const freshDetails = await deps.readTicket(job.ticket_id, { coverage: freshCoverage, eligibility: true });
           if (freshDetails.staffAnsweredCursors?.length) await recordStaffCoverage(pool, job.ticket_id, freshDetails.staffAnsweredCursors);
-          if (freshDetails.hasRequestedHuman && !isMentionJob) {
+          if (freshDetails.hasRequestedHuman) {
             const humanReason = `模式 B 人工优先保护：推理中途检测到客户转人工诉求，旧答复已即时打断并移交人工。`;
             if (await handOffToHuman(deps, job, freshDetails, humanReason) === 'superseded') return;
             await recordRun(pool, job, {
               status: 'cancelled',
               startedAt,
-              trace: activeTrace,
+              trace: execution.trace,
               delivery: null,
               reason: humanReason,
             });
@@ -581,74 +482,26 @@ export async function processJob(job: ClaimedJob, abortController: AbortControll
             return;
           } else {
             const changed = freshDetails.lastEventId !== initialDetails.lastEventId ||
-              freshDetails.message !== initialDetails.message || freshCoverage?.pending.some(({ seq, cursor }) =>
-                seq > coverage!.latestSeq && (!cursor || !readCursors.has(cursor)));
-            const reason = changed && !isMentionJob
+              freshDetails.message !== initialDetails.message || freshCoverage.pending.some(({ seq, cursor }) =>
+                seq > coverage.latestSeq && (!cursor || !readCursors.has(cursor)));
+            const reason = changed
               ? await requeueAfterInterception(freshDetails, 'customer_conversation_changed_during_processing')
               : 'processing_interrupted';
             await recordRun(pool, job, {
               status: 'cancelled',
               startedAt,
-              trace: activeTrace,
+              trace: execution.trace,
               delivery: null,
               reason,
             });
             await endJob(pool, job, 'cancelled', reason);
             // A shutdown must not strand admitted messages without a queued job.
-            if (reason === 'processing_interrupted' && !isMentionJob) await keepSuccessor(reason);
+            if (reason === 'processing_interrupted') await keepSuccessor(reason);
             return;
           }
         }
-        if (agentErr instanceof ModelTurnTimeout && job.attempts === 1) {
-          // Reclaim the same job. Its successor may already occupy the queued slot.
-          // A fresh claim rechecks takeover, reloads messages and resumes the checkpoint.
-          clearInterval(leaseTimer);
-          await checkpointWrites;
-          await pool.query(`UPDATE case_jobs SET lease_expires_at = NOW(), updated_at = NOW(), dead_letter_reason = $4
-              WHERE job_id = $1 AND lease_owner = $2 AND attempts = $3 AND status = 'running'`,
-            [job.job_id, job.lease_owner, job.attempts, agentErr.message]);
-          console.warn(`[Worker] Retrying ticket #${job.ticket_id}: ${agentErr.message}`);
-          return;
-        }
-        if (isModelQuotaError(agentErr)) {
-          try {
-            const pause = await postponeJobForModelQuota(pool, endpointKey, lease, preparation.observedWindowId);
-            if (pause.shouldAlert) {
-              const oldest = await oldestWaitingTicket(pool).catch(() => undefined);
-              await deps.sendAlert({
-                ticketId: job.ticket_id, title: '模型端点额度不足', status: '端点暂缓处理',
-                note: [`HTTP 402，连续暂停 ${pause.consecutiveWindows ?? 1} 次。下次尝试时间 ${pause.retryAt?.toISOString()}。`,
-                  oldest ? `最久待答工单 #${oldest.ticket_id} 已等待 ${oldest.minutes} 分钟。` : ''].filter(Boolean).join('\n'),
-              });
-            }
-          } catch (error) {
-            console.error('[Worker] Could not persist model cooldown or send alert:', error);
-          }
-          return;
-        }
         throw agentErr;
       }
-    }
-
-    if (!publicReplyAllowed) {
-      const delivery = await deliverInternalDraft({
-        pool,
-        jobId: job.job_id,
-        ticketId: job.ticket_id,
-        customerReply: agentResult.customerReply,
-        operatorAnswer: agentResult.operatorAnswer,
-        ...config.zendesk,
-      });
-      console.log(`[Worker] Operator mention draft delivered as an internal Zendesk note for ticket #${job.ticket_id}; status=${delivery.status}.`);
-      await recordRun(pool, job, {
-        status: 'completed',
-        startedAt,
-        trace: agentResult.trace,
-        delivery,
-        internalDraft: formatInternalDraft(agentResult.customerReply, agentResult.operatorAnswer),
-      });
-      await endJob(pool, job, 'completed');
-      return;
     }
 
     await checkpointWrites;
@@ -737,27 +590,10 @@ export async function processJob(job: ClaimedJob, abortController: AbortControll
     });
 
   } catch (runErr: any) {
-    console.error(`[Worker] Job ${job.job_id} failed:`, runErr.message);
-    await recordRun(pool, job, {
-      status: 'failed',
-      startedAt,
-      trace: activeTrace,
-      delivery: null,
-      reason: runErr.message,
-    });
-    await endJob(pool, job, 'failed', runErr.message);
-
-    // 🚨 Dispatch Feishu failure alert with draft reply (if generated)
-    await deps.sendAlert({
-      title: '🚨 Dify 工单投递/处理失败警告',
-      ticketId: job.ticket_id,
-      status: '处理/投递失败',
-      reason: runErr.message,
-      draftReply: activeTrace?.finalReply || undefined,
-    });
+    await execution.fail(runErr.message);
   } finally {
     clearInterval(monitorTimer);
-    clearInterval(leaseTimer);
+    clearInterval(execution.leaseTimer);
     await prewarm.release('job_exit');
   }
 }

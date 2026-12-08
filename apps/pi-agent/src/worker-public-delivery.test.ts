@@ -58,18 +58,18 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
     };
   }
 
-  async function enqueue(cursor: string, sequence: number) {
+  async function enqueue(cursor: string, sequence: number, eventId: string = randomUUID(), expectedEventId = cursor) {
     const jobId = randomUUID();
     await db.query(`
       INSERT INTO events (event_id, ticket_id, occurred_at, source, customer_origin, event_type, message_id, customer_seq, payload)
       VALUES ($1, $2, NOW(), 'test', 'customer', 'ticket.updated', $3, $4, '{}')
-    `, [jobId, ticketId, cursor, sequence]);
+    `, [eventId, ticketId, cursor, sequence]);
     await db.query('UPDATE ticket_states SET latest_customer_seq = $2 WHERE ticket_id = $1', [ticketId, sequence]);
     await db.query(`
       INSERT INTO case_jobs (job_id, session_id, event_id, expected_event_id, ticket_id, generation, status,
         config_revision, root_model_config_id, child_model_config_ids, model_digest, skill_digest, tool_digest)
-      VALUES ($1, $1, $1, $2, $3, 1, 'queued', 'test', 'test', '[]', 'test', 'test', 'test')
-    `, [jobId, cursor, ticketId]);
+      VALUES ($1, $1, $4, $2, $3, 1, 'queued', 'test', 'test', '[]', 'test', 'test', 'test')
+    `, [jobId, expectedEventId, ticketId, eventId]);
     return jobId;
   }
 
@@ -145,7 +145,8 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
     expect(external.runAgent).toHaveBeenCalledWith(expect.objectContaining({ customerMessage: submittedForm }));
     expect(outbound[0].body.startsWith('Answer to ' + submittedForm)).toBe(true);
     expect(publicDeliveryIdsInBody(outbound[0].body)).toEqual([firstPermit.delivery_id]);
-    const followUp = await enqueue('messaging:follow-up', 2);
+    // The worker must route this customer follow-up by its persisted flag even with mention-looking IDs.
+    const followUp = await enqueue('messaging:follow-up', 2, 'mention:1', 'mention:1');
     await stopWorker();
     stopWorker = undefined;
 
