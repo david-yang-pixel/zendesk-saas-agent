@@ -16,8 +16,14 @@ it('writes the run record before ending the leased job', async () => {
     ['job', 'worker', 2, 'cancelled', 'customer_message_already_answered']);
 });
 
-it('keeps the job open if writing its run record fails', async () => {
-  const query = vi.fn().mockRejectedValueOnce(new Error('write failed'));
-  await expect(finish({ query }, job, { status: 'completed', startedAt: new Date() })).rejects.toThrow('write failed');
-  expect(query).toHaveBeenCalledTimes(1);
+it('still ends the job with its own outcome when writing its run record fails', async () => {
+  const query = vi.fn().mockRejectedValueOnce(new Error('write failed')).mockResolvedValue({ rows: [] });
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await finish({ query }, job, { status: 'cancelled', startedAt: new Date(), reason: 'ticket_assigned_to_human' });
+    expect(error).toHaveBeenCalledWith('[Worker] Error recording outcome in run_records:', 'write failed');
+  } finally { error.mockRestore(); }
+  expect(query).toHaveBeenCalledTimes(2);
+  expect(query).toHaveBeenNthCalledWith(2, expect.stringContaining('UPDATE case_jobs'),
+    ['job', 'worker', 2, 'cancelled', 'ticket_assigned_to_human']);
 });

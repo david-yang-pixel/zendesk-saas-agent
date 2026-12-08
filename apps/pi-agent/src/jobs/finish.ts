@@ -18,7 +18,7 @@ type PersistedDeliveryOutcome = Omit<RunOutcome, 'status' | 'delivery'> & {
   delivery: { channel: 'browser-relay'; status: 'sent' | 'uncertain'; delivery_id: string };
 };
 
-export async function recordRun(pool: Pick<pg.Pool, 'query'>, job: ClaimedJob, outcome: RunOutcome | PersistedDeliveryOutcome): Promise<void> {
+async function recordRun(pool: Pick<pg.Pool, 'query'>, job: ClaimedJob, outcome: RunOutcome | PersistedDeliveryOutcome): Promise<void> {
   const finishedAt = new Date();
   const sessionId = `pi-session-${job.job_id}`;
   const toolCallsCount = outcome.trace?.toolCalls?.length ?? 0;
@@ -40,51 +40,52 @@ export async function recordRun(pool: Pick<pg.Pool, 'query'>, job: ClaimedJob, o
     tokens: outcome.trace?.tokens ?? null,
   };
 
-  await pool.query(
-    `
-    INSERT INTO run_records (
-      session_id, job_id, ticket_id, generation, status,
-      tool_calls, tool_call_records, active_question, outcome,
-      created_at, started_at, finished_at, updated_at
-    )
-    VALUES (CASE WHEN length($2::text) <= 244 THEN $1 ELSE (SELECT session_id FROM case_jobs WHERE job_id = $2) END,
-      $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
-    ON CONFLICT (job_id) DO UPDATE SET
-      status = EXCLUDED.status,
-      tool_calls = EXCLUDED.tool_calls,
-      tool_call_records = EXCLUDED.tool_call_records,
-      active_question = EXCLUDED.active_question,
-      outcome = EXCLUDED.outcome,
-      finished_at = EXCLUDED.finished_at,
-      updated_at = NOW()
-    WHERE run_records.outcome->'delivery'->>'status' IS DISTINCT FROM 'sent'
-      OR EXCLUDED.outcome->'delivery'->>'status' = 'sent'
-  `,
-    [
-      sessionId,
-      job.job_id,
-      job.ticket_id,
-      job.generation || 1,
-      outcome.status,
-      toolCallsCount,
-      JSON.stringify(toolCallRecords),
-      JSON.stringify(activeQuestion),
-      JSON.stringify(storedOutcome),
-      outcome.startedAt,
-      outcome.startedAt,
-      finishedAt,
-    ]
-  );
-  console.log(`[Worker] Persisted trace and outcome to run_records for job ${job.job_id} (status=${outcome.status})`);
+  // Best-effort, as before the refactor: a failed write is logged and never changes how the job ends.
+  try {
+    await pool.query(
+      `
+      INSERT INTO run_records (
+        session_id, job_id, ticket_id, generation, status,
+        tool_calls, tool_call_records, active_question, outcome,
+        created_at, started_at, finished_at, updated_at
+      )
+      VALUES (CASE WHEN length($2::text) <= 244 THEN $1 ELSE (SELECT session_id FROM case_jobs WHERE job_id = $2) END,
+        $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+      ON CONFLICT (job_id) DO UPDATE SET
+        status = EXCLUDED.status,
+        tool_calls = EXCLUDED.tool_calls,
+        tool_call_records = EXCLUDED.tool_call_records,
+        active_question = EXCLUDED.active_question,
+        outcome = EXCLUDED.outcome,
+        finished_at = EXCLUDED.finished_at,
+        updated_at = NOW()
+      WHERE run_records.outcome->'delivery'->>'status' IS DISTINCT FROM 'sent'
+        OR EXCLUDED.outcome->'delivery'->>'status' = 'sent'
+    `,
+      [
+        sessionId,
+        job.job_id,
+        job.ticket_id,
+        job.generation || 1,
+        outcome.status,
+        toolCallsCount,
+        JSON.stringify(toolCallRecords),
+        JSON.stringify(activeQuestion),
+        JSON.stringify(storedOutcome),
+        outcome.startedAt,
+        outcome.startedAt,
+        finishedAt,
+      ]
+    );
+    console.log(`[Worker] Persisted trace and outcome to run_records for job ${job.job_id} (status=${outcome.status})`);
+  } catch (err: any) {
+    console.error(`[Worker] Error recording outcome in run_records:`, err.message);
+  }
 }
 
 // The delivery transaction already ended the job and persisted its receipt.
 export async function recordPublicDeliveryTrace(pool: Pick<pg.Pool, 'query'>, job: ClaimedJob, outcome: PersistedDeliveryOutcome): Promise<void> {
-  try {
-    await recordRun(pool, job, outcome);
-  } catch (err: any) {
-    console.error(`[Worker] Error recording outcome in run_records:`, err.message);
-  }
+  await recordRun(pool, job, outcome);
 }
 
 export async function finish(pool: Pick<pg.Pool, 'query'>, job: ClaimedJob, outcome: RunOutcome): Promise<void> {
