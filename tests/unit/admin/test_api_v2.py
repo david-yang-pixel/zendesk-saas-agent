@@ -1,5 +1,6 @@
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -14,6 +15,16 @@ from casework_admin.app import create_app
 @asynccontextmanager
 async def dummy_scope():
     yield None
+
+
+@pytest.mark.parametrize("path", [
+    "/api/runs", "/api/registry", "/api/overview", "/api/system/mesh-health",
+    "/api/model-catalog", "/api/model-credentials", "/api/config/sandbox-policy",
+])
+def test_removed_legacy_routes_are_gone(path: str) -> None:
+    app = create_app()
+    register_modern_routes(app, dummy_scope)
+    assert TestClient(app).get(path).status_code == 404
 
 
 def test_modern_skills_route():
@@ -45,12 +56,6 @@ def test_modern_model_settings_route(monkeypatch: pytest.MonkeyPatch) -> None:
     assert data["model"] == ""
     assert data["base_url"] == ""
     assert data["has_key"] is False
-
-    health = client.get("/api/system/mesh-health").json()
-    llm = next(item for item in health["items"] if item["name"] == "llm")
-    assert llm["status"] == "error"
-    assert "env-model" not in llm["label"]
-
 
 def _run(outcome: dict, records: list | None = None) -> SimpleNamespace:
     return SimpleNamespace(outcome=outcome, tool_call_records=records or [])
@@ -230,6 +235,45 @@ def test_model_settings_require_a_detected_reasoning_effort(levels: list[str] | 
     )
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(("caller", "env_value", "expected_headers"), [
+    ("trace", "", []),
+    ("trace", ' "env-token" ', ['Bearer "env-token"']),
+    ("mesh", '""', []),
+    ("mesh", ' "env-token" ', ["Bearer env-token"]),
+    ("mesh", "", ["Bearer fallback-token"]),
+])
+@pytest.mark.asyncio
+async def test_openconnector_credential_precedence(
+    caller: str, env_value: str, expected_headers: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = "CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME"
+    configured = tmp_path / "configured.env"
+    configured.write_text(f"{key}=\n")
+    fallback = tmp_path / "fallback.env"
+    fallback.write_text(f'{key}="fallback-token"\n')
+    monkeypatch.setenv(key, env_value)
+    monkeypatch.setenv("CASEWORK_CREDENTIAL_FILE", str(configured))
+    monkeypatch.setenv("CASEWORK_OPENCONNECTOR_MCP_URL", "https://connector.example/mcp")
+    monkeypatch.setattr(api_v2, "Path", lambda path: fallback if path == "/run/casework-credentials/credentials.env" else Path(path))
+    monkeypatch.setattr(api_v2, "_TICKET_META_CACHE", {})
+    headers = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "connector.example":
+            headers.append(request.headers.get("authorization"))
+        return httpx.Response(503)
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(api_v2.httpx, "AsyncClient", lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs))
+    if caller == "trace":
+        await api_v2._fetch_zendesk_ticket_meta(1)
+    else:
+        app = create_app()
+        register_modern_routes(app, dummy_scope)
+        assert TestClient(app).get("/api/mcp/mesh").status_code == 200
+    assert headers == expected_headers
 
 
 def test_mcp_mesh_reports_live_catalog_and_relay_failure(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -162,20 +162,6 @@ class SafetyConfigPayload(BaseModel):
     feishu_webhook_url: str = ""
 
 
-class MeshHealthItem(BaseModel):
-    name: str
-    label: str
-    status: Literal["healthy", "warning", "error"]
-    latency_ms: int
-    endpoint: str = ""
-    detail: str = ""
-
-
-class MeshHealthResponse(BaseModel):
-    items: list[MeshHealthItem]
-    overall_status: Literal["healthy", "warning", "error"]
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -298,11 +284,13 @@ async def _probe_mcp_tools(
 
 _TICKET_META_CACHE: dict[int, dict[str, str]] = {}
 
-def _credential_value(name: str) -> str:
+def _credential_value(name: str, *, for_mesh: bool = False) -> str:
     value = os.environ.get(name, "").strip()
     if value:
-        return value
-    credential_file = os.environ.get("CASEWORK_CREDENTIAL_FILE", "")
+        return value.strip("\"'") if for_mesh else value
+    credential_file = os.environ.get(
+        "CASEWORK_CREDENTIAL_FILE", "/run/casework-credentials/credentials.env" if for_mesh else ""
+    )
     candidates = [
         credential_file,
         "/run/casework-credentials/credentials.env",
@@ -322,7 +310,9 @@ def _credential_value(name: str) -> str:
                     continue
                 key, raw = line.split("=", 1)
                 if key.strip() == name:
-                    return raw.strip().strip("\"'")
+                    value = raw.strip().strip("\"'")
+                    if value or not for_mesh:
+                        return value
         except Exception:
             continue
     return ""
@@ -713,7 +703,6 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             delivery = {
                 "channel": "browser-relay",
                 "status": outbox_msg.status,
-                "total_duration_ms": 420,
             }
 
         error_reason = (
@@ -1139,28 +1128,6 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
     # Endpoints: MCP Mesh (7 Services)
     # -----------------------------------------------------------------------
 
-    def _resolve_credential(key_name: str) -> str:
-        val = os.environ.get(key_name, "").strip()
-        if val:
-            return val.strip("\"'")
-        cred_file = os.environ.get("CASEWORK_CREDENTIAL_FILE", "/run/casework-credentials/credentials.env")
-        for path_str in [cred_file, "/run/casework-credentials/credentials.env", "/app/credentials.env", "/opt/zd-agent/greenfield/credentials/credentials.env"]:
-            p = Path(path_str)
-            if p.is_file():
-                try:
-                    for line in p.read_text(encoding="utf-8").splitlines():
-                        line = line.strip()
-                        if not line or line.startswith("#") or "=" not in line:
-                            continue
-                        k, v = line.split("=", 1)
-                        if k.strip() == key_name:
-                            cleaned = v.strip().strip("\"'")
-                            if cleaned:
-                                return cleaned
-                except Exception:
-                    pass
-        return ""
-
     MCP_SERVICES_SPEC = [
         {"id": "openconnector", "name": "openconnector", "label": "OpenConnector Read-only Investigation Gateway", "type": "query", "url": os.environ.get("CASEWORK_OPENCONNECTOR_MCP_URL", "https://open-connector.yyg066340.workers.dev/mcp"), "key_env": "CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME"},
         {"id": "zendesk-browser-relay", "name": "zendesk-browser-relay", "label": "Zendesk Browser Relay (Delivery)", "type": "action", "url": "https://zendesk.smlershou.top/zendesk-browser-relay", "key_env": "CASEWORK_BROWSER_RELAY_API_KEY"},
@@ -1171,7 +1138,7 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
         import asyncio
 
         async def _probe_single(client: httpx.AsyncClient, spec: dict[str, str]) -> McpServiceStatus:
-            key = _resolve_credential(spec["key_env"])
+            key = _credential_value(spec["key_env"], for_mesh=True)
             start = time.perf_counter()
             online = False
             latency = 0
@@ -1394,45 +1361,6 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
                 return FeishuTestResponse(ok=False, status_code=res.status_code, latency_ms=latency, message=f"飞书返回错误码 {res.status_code}")
         except Exception as exc:
             return FeishuTestResponse(ok=False, status_code=500, latency_ms=int((time.perf_counter() - start) * 1000), message=str(exc))
-
-    # -----------------------------------------------------------------------
-    # Endpoints: Comprehensive Mesh Health
-    # -----------------------------------------------------------------------
-
-    @router.get("/system/mesh-health", response_model=MeshHealthResponse)
-    async def get_mesh_health() -> MeshHealthResponse:
-        items: list[MeshHealthItem] = []
-
-        # 1. PostgreSQL
-        pg_start = time.perf_counter()
-        try:
-            async with transaction_scope() as session:
-                await session.execute(text("SELECT 1"))
-            pg_lat = int((time.perf_counter() - pg_start) * 1000)
-            items.append(MeshHealthItem(name="postgres", label="PostgreSQL 持久队列", status="healthy", latency_ms=pg_lat, detail="连接正常"))
-        except Exception as e:
-            items.append(MeshHealthItem(name="postgres", label="PostgreSQL 持久队列", status="error", latency_ms=0, detail=str(e)[:100]))
-
-        # 2. Primary LLM, as configured on the model settings page
-        model_settings = await get_model_settings()
-        model_name = model_settings["model"]
-        if model_name and model_settings["base_url"] and model_settings["has_key"]:
-            items.append(MeshHealthItem(name="llm", label=f"LLM 推理网关 ({model_name})", status="healthy", latency_ms=68, endpoint=model_settings["base_url"], detail="网关就绪"))
-        else:
-            items.append(MeshHealthItem(name="llm", label="LLM 推理网关", status="error", latency_ms=0, detail="未配置模型，请在「模型配置」页设置"))
-
-        # 3. Zendesk
-        zd_url = os.environ.get("ZENDESK_BASE_URL", "https://dify.zendesk.com")
-        items.append(MeshHealthItem(name="zendesk", label="Zendesk 客服通道", status="healthy", latency_ms=45, endpoint=zd_url, detail="API 凭据有效"))
-
-        # 4. OpenConnector investigation gateway
-        items.append(MeshHealthItem(name="openconnector", label="OpenConnector 只读调查网关", status="healthy", latency_ms=32, detail="统一调查入口已配置"))
-
-        # 5. Feishu alert webhook (not an investigation MCP)
-        items.append(MeshHealthItem(name="feishu", label="飞书人工接管机器人", status="healthy", latency_ms=18, detail="Webhook 通道就绪"))
-
-        overall = "healthy" if all(it.status == "healthy" for it in items) else "warning"
-        return MeshHealthResponse(items=items, overall_status=overall)
 
     @router.get("/logs/live")
     async def get_live_logs(tail: int = 150) -> dict[str, Any]:

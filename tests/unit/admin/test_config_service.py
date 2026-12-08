@@ -78,16 +78,6 @@ async def test_stale_expected_revision_is_rejected() -> None:
         )
 
 
-def test_fixed_sandbox_resources_are_read_only_projection() -> None:
-    projection = AdminConfigService.fixed_sandbox_policy()
-
-    assert projection == {
-        "attempt_1": {"cpu": 0.5, "memory_mib": 1024, "timeout_seconds": 1800},
-        "attempt_2": {"cpu": 1.0, "memory_mib": 1024, "timeout_seconds": 1800},
-        "retry_condition": "resource_exhausted_only",
-    }
-
-
 def test_subagent_requires_an_independent_model_configuration() -> None:
     with pytest.raises(ValueError, match="credential_ref"):
         SubagentSlotConfig(

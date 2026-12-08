@@ -60,15 +60,6 @@ function apiFixture(): AdminApiClient {
     changePassword: async () => undefined,
     getConfig: async () => { throw new Error('not used') },
     saveConfig: async () => { throw new Error('not used') },
-    getSandboxPolicy: async () => { throw new Error('not used') },
-    getOverview: async () => { throw new Error('not used') },
-    getRuns: async () => ({ items: [], total: 0 }),
-    getRun: async () => { throw new Error('not used') },
-    getRegistry: async () => ({ skills: [], tools: [] }),
-    testTool: async () => ({ toolId: 'unknown', status: 'untested', latencyMs: null, errorCode: 'unknown_tool' as const, detail: 'Tool is not registered' }),
-    getModelCredentials: async () => [],
-    replaceModelCredential: async () => { throw new Error('not used') },
-    discoverModels: async () => { throw new Error('not used') },
     getTraces: async () => ({ items: [mockTraceItem], total: 1 }),
     getTrace: async () => mockTraceDetail,
     retryJob: async () => ({ ok: true, message: 'requeued' }),
@@ -93,7 +84,6 @@ function apiFixture(): AdminApiClient {
     }),
     saveSafetySettings: async () => ({ ok: true, message: 'saved' }),
     testFeishuWebhook: async () => ({ ok: true, status_code: 200, latency_ms: 15, message: 'ok' }),
-    getMeshHealth: async () => ({ items: [], overall_status: 'healthy' as const }),
     getLiveLogs: async () => ({ lines: ['[Worker] Mock system live log 1'], total: 1 }),
   }
 }

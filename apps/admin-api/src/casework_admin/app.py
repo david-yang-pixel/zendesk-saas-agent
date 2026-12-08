@@ -32,26 +32,7 @@ from casework_admin.config import (
     ModelConfig,
     ProcessingRulesConfig,
 )
-from casework_admin.model_credentials import (
-    ModelCatalogRequest,
-    ModelCatalogResponse,
-    ModelCredentialList,
-    ModelCredentialNotConfigured,
-    ModelCredentialReplaceRequest,
-    ModelCredentialReplaceResponse,
-    ModelCredentialService,
-    ModelCredentialValidationError,
-)
-from casework_admin.read_models import (
-    AdminReadRepository,
-    ConnectionProbeResponse,
-    InMemoryAdminReadRepository,
-    OverviewResponse,
-    RegistryResponse,
-    RunListResponse,
-    RunRecord,
-    RunStatus,
-)
+from casework_admin.postgres_reads import TransactionScope
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -121,9 +102,8 @@ def default_config() -> AdminConfig:
 
 def create_app(
     repository: ConfigRepository | None = None,
-    read_repository: AdminReadRepository | None = None,
+    transaction_scope: TransactionScope | None = None,
     readiness: ReadinessPort | None = None,
-    model_credentials: ModelCredentialService | None = None,
     auth_store: AdminAuthStore | None = None,
     internal_token: str | None = None,
     public_origin: str = "https://zendesk.smlershou.top",
@@ -132,7 +112,6 @@ def create_app(
     lifespan: Lifespan[FastAPI] | None = None,
 ) -> FastAPI:
     configs = repository or InMemoryConfigRepository(initial=default_config())
-    reads = read_repository or InMemoryAdminReadRepository()
     service = AdminConfigService(repository=configs)
     app = FastAPI(title="casework-admin", lifespan=lifespan)
     session_cookie = "casework_admin_session"
@@ -238,34 +217,6 @@ def create_app(
     async def current_config() -> ConfigSnapshot:
         return await service.current()
 
-    async def sandbox_policy() -> dict[str, object]:
-        return service.fixed_sandbox_policy()
-
-    async def overview() -> OverviewResponse:
-        current = await service.current()
-        return await reads.overview(
-            desired_state=current.config.desired_state,
-            config_revision=current.revision,
-        )
-
-    async def runs(
-        query: str | None = None,
-        status: RunStatus | None = None,
-    ) -> RunListResponse:
-        return await reads.runs(query=query, status=status)
-
-    async def run_detail(session_id: str) -> RunRecord:
-        result = await reads.run(session_id=session_id)
-        if result is None:
-            raise HTTPException(status_code=404, detail="run not found")
-        return result
-
-    async def registry() -> RegistryResponse:
-        return await reads.registry()
-
-    async def probe_tool(tool_id: str) -> ConnectionProbeResponse:
-        return await reads.probe_tool(tool_id=tool_id)
-
     async def update_config(
         request: ConfigUpdateRequest, raw: Request
     ) -> ConfigSnapshot:
@@ -283,67 +234,6 @@ def create_app(
             )
         except ConfigConflict as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
-
-    async def list_model_credentials() -> ModelCredentialList:
-        if model_credentials is None:
-            raise HTTPException(
-                status_code=503, detail="model credential store unavailable"
-            )
-        current = await service.current()
-        try:
-            return await model_credentials.list(current.config)
-        except ValueError as error:
-            raise HTTPException(
-                status_code=409, detail="model credential references are invalid"
-            ) from error
-
-    async def replace_model_credential(
-        request: ModelCredentialReplaceRequest,
-    ) -> ModelCredentialReplaceResponse:
-        if model_credentials is None:
-            raise HTTPException(
-                status_code=503, detail="model credential store unavailable"
-            )
-        current = await service.current()
-        try:
-            return await model_credentials.replace(
-                config=current.config,
-                credential_ref=request.credential_ref,
-                secret=request.secret,
-            )
-        except ModelCredentialNotConfigured as error:
-            raise HTTPException(status_code=404, detail=str(error)) from error
-        except ModelCredentialValidationError as error:
-            code = error.result.error_code or "unavailable"
-            raise HTTPException(
-                status_code=422,
-                detail=f"model credential validation failed: {code}",
-            ) from error
-        except ValueError as error:
-            raise HTTPException(
-                status_code=422, detail="invalid model credential"
-            ) from error
-
-    async def discover_models(request: ModelCatalogRequest) -> ModelCatalogResponse:
-        if model_credentials is None:
-            raise HTTPException(
-                status_code=503, detail="model credential store unavailable"
-            )
-        try:
-            return await model_credentials.discover(
-                provider=request.provider,
-                base_url=request.base_url,
-                secret=request.secret,
-            )
-        except ModelCredentialValidationError as error:
-            code = error.result.error_code or "unavailable"
-            raise HTTPException(
-                status_code=422, detail=f"model discovery failed: {code}"
-            ) from error
-        except ValueError as error:
-            raise HTTPException(
-                status_code=422, detail="invalid model endpoint"
-            ) from error
 
     async def login(
         request: LoginRequest, raw: Request, response: Response
@@ -416,51 +306,13 @@ def create_app(
     app.add_api_route(
         "/api/config", current_config, methods=["GET"], response_model=ConfigSnapshot
     )
-    app.add_api_route("/api/config/sandbox-policy", sandbox_policy, methods=["GET"])
-    app.add_api_route(
-        "/api/overview", overview, methods=["GET"], response_model=OverviewResponse
-    )
-    app.add_api_route(
-        "/api/runs", runs, methods=["GET"], response_model=RunListResponse
-    )
-    app.add_api_route(
-        "/api/runs/{session_id}", run_detail, methods=["GET"], response_model=RunRecord
-    )
-    app.add_api_route(
-        "/api/registry", registry, methods=["GET"], response_model=RegistryResponse
-    )
-    app.add_api_route(
-        "/api/registry/tools/{tool_id}/test",
-        probe_tool,
-        methods=["POST"],
-        response_model=ConnectionProbeResponse,
-    )
     app.add_api_route(
         "/api/config", update_config, methods=["PUT"], response_model=ConfigSnapshot
     )
-    app.add_api_route(
-        "/api/model-credentials",
-        list_model_credentials,
-        methods=["GET"],
-        response_model=ModelCredentialList,
-    )
-    app.add_api_route(
-        "/api/model-credentials",
-        replace_model_credential,
-        methods=["PUT"],
-        response_model=ModelCredentialReplaceResponse,
-    )
-    app.add_api_route(
-        "/api/model-catalog",
-        discover_models,
-        methods=["POST"],
-        response_model=ModelCatalogResponse,
-    )
-    tx_scope = getattr(reads, "_transaction_scope", None)
-    if tx_scope is not None:
+    if transaction_scope is not None:
         try:
             from .api_v2 import register_modern_routes
-            register_modern_routes(app, transaction_scope=tx_scope)
+            register_modern_routes(app, transaction_scope=transaction_scope)
         except Exception as exc:
             import logging
             logging.getLogger("uvicorn.error").warning("Could not register modern routes: %s", exc)

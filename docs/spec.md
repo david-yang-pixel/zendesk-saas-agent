@@ -207,10 +207,10 @@ The retired `run_events` and `outbox_messages` tables are scheduled for removal 
 ## Admin console
 
 `admin-api` serves the built `admin-web` from its own image together with
-`/api/v2`: run traces (retry, skip, escalate), model settings and connection
-test, operating mode, safety and Feishu test, the MCP mesh and tool probes,
-Skills, and live logs. Authentication uses the mounted admin auth file and an
-internal token used by deployment scripts.
+the `/api` routes for run traces (retry, skip, escalate), model settings and
+connection tests, operating mode, safety settings and Feishu tests, the live
+MCP tool catalog, Skills, and live logs. Authentication uses the mounted admin
+auth file and an internal token used by deployment scripts.
 `GET /api/deliveries/{delivery_id}` returns the current public delivery status.
 For an uncertain send, open its Zendesk conversation and handle the customer
 messages there. In the run detail, record the public message ID under **Record

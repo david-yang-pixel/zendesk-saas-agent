@@ -1,19 +1,9 @@
 import type {
   AdminConfig,
   AdminConfigSnapshot,
-  ConnectionProbe,
-  ModelCatalog,
-  ModelCredentialReplaceResult,
-  ModelCredentialStatus,
-  OverviewData,
-  RegistryData,
-  RunListData,
-  SandboxPolicy,
   ControlMode,
   SafetySettings,
-  MeshHealthResponse,
 } from '../types'
-import type { FailureItem, MetricCard, QueueHealth, RecentRun, RunRecord, SkillRecord, ToolRecord } from '../types'
 import type { InjectionKey } from 'vue'
 import { adminApiBasePath, adminBasePath } from '../base-path'
 
@@ -111,139 +101,6 @@ interface ApiConfigSnapshot {
   actor: string
 }
 
-interface ApiMetric {
-  label: string
-  value: string
-  detail: string
-  trend: string | null
-  trend_tone: MetricCard['trendTone'] | null
-  icon: MetricCard['icon']
-  accent: MetricCard['accent']
-}
-
-interface ApiQueueHealth {
-  label: string
-  count: number
-  description: string
-  tone: QueueHealth['tone']
-}
-
-interface ApiFailureItem {
-  id: string
-  title: string
-  detail: string
-  time: string
-  tone: FailureItem['tone']
-}
-
-interface ApiRecentRun {
-  ticket_id: number
-  subject: string
-  status: RecentRun['status']
-  status_label: string
-  started_at: string
-  duration: string
-  steps: number | null
-}
-
-interface ApiRunRecord extends ApiRecentRun {
-  session_id: string
-  event_id: string | null
-  expected_event_id: string | null
-  attempts: number
-  config_revision: string | null
-  question: string | null
-  todo_completed: number | null
-  todo_total: number | null
-  tool_calls: number | null
-  subagents: number | null
-  evidence: number | null
-  checkpoint: string | null
-  sandbox: RunRecord['sandbox']
-  outcome: string
-  failure_reason: string | null
-  retry_classification: string | null
-  snapshot_cursor: string | null
-}
-
-interface ApiOverview {
-  desired_state: 'running' | 'paused'
-  config_revision: string
-  heartbeat: string | null
-  metrics: ApiMetric[]
-  queue_health: ApiQueueHealth[]
-  failures: ApiFailureItem[]
-  recent_runs: ApiRecentRun[]
-}
-
-interface ApiRunList {
-  items: ApiRunRecord[]
-  total: number
-}
-
-interface ApiSkillRecord {
-  id: string
-  name: string
-  description: string
-  version: string
-  assigned_todos: string
-  status: SkillRecord['status']
-  updated_at: string
-}
-
-interface ApiToolRecord {
-  id: string
-  name: string
-  description: string
-  scope: ToolRecord['scope']
-  contract: string
-  connection: ToolRecord['connection']
-  latency: string
-}
-
-interface ApiRegistry {
-  skills: ApiSkillRecord[]
-  tools: ApiToolRecord[]
-}
-
-interface ApiSandboxPolicy {
-  attempt_1: { cpu: number; memory_mib: number; timeout_seconds: number }
-  attempt_2: { cpu: number; memory_mib: number; timeout_seconds: number }
-  retry_condition: string
-}
-
-interface ApiConnectionProbe {
-  tool_id: string
-  status: 'connected' | 'degraded' | 'untested'
-  latency_ms: number | null
-  error_code: ConnectionProbe['errorCode']
-  detail: string | null
-}
-
-interface ApiModelCredentialBinding {
-  provider: string
-  base_url: string
-  model: string
-  credential_ref: string
-}
-
-interface ApiModelCredentialStatus {
-  credential_ref: string
-  configured: boolean
-  masked_value: string | null
-  updated_at: string | null
-  bindings: ApiModelCredentialBinding[]
-}
-
-interface ApiModelCredentialList {
-  items: ApiModelCredentialStatus[]
-}
-
-interface ApiModelCredentialReplaceResult {
-  credential: ApiModelCredentialStatus
-  probe: { status: 'connected' | 'degraded'; latency_ms: number | null; error_code: string | null }
-}
-
 export interface AdminSession {
   username: string
   csrfToken: string
@@ -262,72 +119,6 @@ function toAdminSession(value: ApiAdminSession): AdminSession {
     csrfToken: value.csrf_token,
     forcePasswordChange: value.force_password_change,
   }
-}
-
-function toModelCredential(value: ApiModelCredentialStatus): ModelCredentialStatus {
-  return {
-    credentialRef: value.credential_ref,
-    configured: value.configured,
-    maskedValue: value.masked_value,
-    updatedAt: value.updated_at,
-    bindings: value.bindings.map((binding) => ({
-      provider: binding.provider,
-      baseUrl: binding.base_url,
-      model: binding.model,
-      credentialRef: binding.credential_ref,
-    })),
-  }
-}
-
-function toRecentRun(value: ApiRecentRun): RecentRun {
-  return {
-    ticketId: value.ticket_id,
-    subject: value.subject,
-    status: value.status,
-    statusLabel: value.status_label,
-    startedAt: value.started_at,
-    duration: value.duration,
-    steps: value.steps,
-  }
-}
-
-function toRun(value: ApiRunRecord): RunRecord {
-  return {
-    ...toRecentRun(value),
-    sessionId: value.session_id,
-    eventId: value.event_id,
-    expectedEventId: value.expected_event_id,
-    attempts: value.attempts,
-    configRevision: value.config_revision,
-    question: value.question,
-    todoCompleted: value.todo_completed,
-    todoTotal: value.todo_total,
-    toolCalls: value.tool_calls,
-    subagents: value.subagents,
-    evidence: value.evidence,
-    checkpoint: value.checkpoint,
-    sandbox: value.sandbox,
-    outcome: value.outcome,
-    failureReason: value.failure_reason,
-    retryClassification: value.retry_classification,
-    snapshotCursor: value.snapshot_cursor,
-  }
-}
-
-function toSkill(value: ApiSkillRecord): SkillRecord {
-  return {
-    id: value.id,
-    name: value.name,
-    description: value.description,
-    version: value.version,
-    assignedTodos: value.assigned_todos,
-    status: value.status,
-    updatedAt: value.updated_at,
-  }
-}
-
-function toTool(value: ApiToolRecord): ToolRecord {
-  return { ...value }
 }
 
 function toConfig(value: ApiAdminConfig): AdminConfig {
@@ -422,15 +213,6 @@ export interface AdminApiClient {
   changePassword(input: { currentPassword: string; newPassword: string }): Promise<void>
   getConfig(): Promise<AdminConfigSnapshot>
   saveConfig(input: { expectedRevision: string; config: AdminConfig }): Promise<AdminConfigSnapshot>
-  getSandboxPolicy(): Promise<SandboxPolicy>
-  getOverview(): Promise<OverviewData>
-  getRuns(input?: { query?: string; status?: string }): Promise<RunListData>
-  getRun(sessionId: string): Promise<RunRecord>
-  getRegistry(): Promise<RegistryData>
-  testTool(toolId: string): Promise<ConnectionProbe>
-  getModelCredentials(): Promise<ModelCredentialStatus[]>
-  replaceModelCredential(input: { credentialRef: string; secret: string }): Promise<ModelCredentialReplaceResult>
-  discoverModels(input: { provider: string; baseUrl: string; secret: string }): Promise<ModelCatalog>
   getTraces(input?: { query?: string; status?: string }): Promise<{ items: any[]; total: number }>
   getTrace(ticketId: number, jobId?: string): Promise<any>
   resolveDeliveryByStaff?(id: string, messageId: string): Promise<{ status: string }>
@@ -442,7 +224,6 @@ export interface AdminApiClient {
   getSafetySettings(): Promise<SafetySettings>
   saveSafetySettings(data: SafetySettings): Promise<{ ok: boolean; message: string }>
   testFeishuWebhook(data?: { webhook_url?: string }): Promise<{ ok: boolean; status_code: number; latency_ms: number; message: string }>
-  getMeshHealth(): Promise<MeshHealthResponse>
   getModelSettings(): Promise<any>
   saveModelSettings(data: any): Promise<{ ok: boolean; message: string }>
   testModelConnection(data: any): Promise<{ ok: boolean; status_code: number; latency_ms: number; message: string; sample_text: string }>
@@ -492,91 +273,6 @@ export function createAdminApiClient(transport: AdminApiTransport = new FetchAdm
           body: JSON.stringify({ expected_revision: expectedRevision, config: toApiConfig(config) }),
         }),
       )
-    },
-    async getSandboxPolicy() {
-      const value = await transport.request<ApiSandboxPolicy>('/api/config/sandbox-policy')
-      return {
-        attempt1: { cpu: value.attempt_1.cpu, memoryMib: value.attempt_1.memory_mib, timeoutSeconds: value.attempt_1.timeout_seconds },
-        attempt2: { cpu: value.attempt_2.cpu, memoryMib: value.attempt_2.memory_mib, timeoutSeconds: value.attempt_2.timeout_seconds },
-        retryCondition: value.retry_condition,
-      }
-    },
-    async getOverview() {
-      const value = await transport.request<ApiOverview>('/api/overview')
-      return {
-        desiredState: value.desired_state,
-        configRevision: value.config_revision,
-        heartbeat: value.heartbeat,
-        metrics: value.metrics.map((item) => ({
-          label: item.label,
-          value: item.value,
-          detail: item.detail,
-          trend: item.trend ?? undefined,
-          trendTone: item.trend_tone ?? undefined,
-          icon: item.icon,
-          accent: item.accent,
-        })),
-        queueHealth: value.queue_health.map((item) => ({ ...item })),
-        failures: value.failures.map((item) => ({ ...item })),
-        recentRuns: value.recent_runs.map(toRecentRun),
-      }
-    },
-    async getRuns(input = {}) {
-      const params = new URLSearchParams()
-      if (input.query?.trim()) params.set('query', input.query.trim())
-      if (input.status && input.status !== 'all') params.set('status', input.status)
-      const suffix = params.toString() ? `?${params.toString()}` : ''
-      const value = await transport.request<ApiRunList>(`/api/runs${suffix}`)
-      return { items: value.items.map(toRun), total: value.total }
-    },
-    async getRun(sessionId) {
-      return toRun(await transport.request<ApiRunRecord>(`/api/runs/${encodeURIComponent(sessionId)}`))
-    },
-    async getRegistry() {
-      const value = await transport.request<ApiRegistry>('/api/registry')
-      return { skills: value.skills.map(toSkill), tools: value.tools.map(toTool) }
-    },
-    async testTool(toolId) {
-      const value = await transport.request<ApiConnectionProbe>(`/api/registry/tools/${encodeURIComponent(toolId)}/test`, { method: 'POST' })
-      return {
-        toolId: value.tool_id,
-        status: value.status,
-        latencyMs: value.latency_ms,
-        errorCode: value.error_code,
-        detail: value.detail,
-      }
-    },
-    async getModelCredentials() {
-      const value = await transport.request<ApiModelCredentialList>('/api/model-credentials')
-      return value.items.map(toModelCredential)
-    },
-    async replaceModelCredential({ credentialRef, secret }) {
-      const value = await transport.request<ApiModelCredentialReplaceResult>('/api/model-credentials', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ credential_ref: credentialRef, secret }),
-      })
-      return {
-        credential: toModelCredential(value.credential),
-        probe: {
-          status: value.probe.status,
-          latencyMs: value.probe.latency_ms,
-          errorCode: value.probe.error_code,
-        },
-      }
-    },
-    async discoverModels({ provider, baseUrl, secret }) {
-      const value = await transport.request<{ provider: string; base_url: string; models: string[]; latency_ms: number }>('/api/model-catalog', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider, base_url: baseUrl, secret }),
-      })
-      return {
-        provider: value.provider,
-        baseUrl: value.base_url,
-        models: value.models,
-        latencyMs: value.latency_ms,
-      }
     },
     async getTraces(input = {}) {
       const params = new URLSearchParams()
@@ -629,9 +325,6 @@ export function createAdminApiClient(transport: AdminApiTransport = new FetchAdm
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data),
       })
-    },
-    async getMeshHealth() {
-      return transport.request('/api/system/mesh-health')
     },
     async getModelSettings() {
       return transport.request('/api/settings/model')

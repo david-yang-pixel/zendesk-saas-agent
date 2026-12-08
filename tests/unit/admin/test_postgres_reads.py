@@ -14,10 +14,8 @@ from sqlalchemy.orm import Session
 
 from casework_admin import api_v2
 from casework_admin.app import create_app
-from casework_admin.postgres_reads import PostgresAdminReadRepository
 from casework_persistence.models import Base, CaseJobRow, OutboxMessage, PublicDelivery, TicketState
 from casework_persistence.repositories import (
-    ConfigRevisionRepository,
     ConfigSnapshot,
     EventRepository,
     JobRepository,
@@ -61,114 +59,31 @@ class _Sessions:
 
 
 @pytest.mark.asyncio
-async def test_postgres_admin_reads_truthful_job_and_registry_projections(
-    tmp_path: Path,
+async def test_outbox_fallback_shows_status_without_an_invented_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sessions = _Sessions(tmp_path / "admin-read.sqlite")
+    sessions = _Sessions(tmp_path / "outbox-trace.sqlite")
+    monkeypatch.setattr(api_v2, "_credential_value", lambda _name: "")
     async with sessions.transaction() as gateway:
-        await ConfigRevisionRepository(gateway).bootstrap(
-            revision="cfg-1",
-            actor="bootstrap",
-            config={
-                "desired_state": "running",
-                "root_model": {
-                    "provider": "openai",
-                    "model": "root",
-                    "credential_ref": "secret/root",
-                },
-                "rules": {"saas_tag": "saas", "saas_assignee": "saas-support"},
-                "enabled_skills": ["core-casework"],
-                "enabled_tools": ["zendesk_ticket"],
-            },
-        )
-        events = EventRepository(gateway)
-        jobs = JobRepository(gateway)
-        for event_id, ticket_id in (("evt-1", 3726), ("evt-2", 3727)):
-            await events.record(
-                event_id=event_id,
-                ticket_id=ticket_id,
-                occurred_at=NOW,
-                source="zendesk",
-                customer_origin="customer",
-            )
-            await jobs.enqueue(
-                ticket_id=ticket_id,
-                event_id=event_id,
-                config=FROZEN,
-                job_id=f"job-{ticket_id}",
-                session_id=f"session-{ticket_id}",
-                available_at=NOW,
-            )
-        await gateway.execute(
-            update(CaseJobRow).where(CaseJobRow.job_id == "job-3726").values(status="completed")
-        )
-
-    reads = PostgresAdminReadRepository(transaction_scope=sessions.transaction)
-    overview = await reads.overview(
-        desired_state="running", config_revision="cfg-1"
-    )
-    runs = await reads.runs()
-    registry = await reads.registry()
-
-    assert runs.total == 2
-    assert {run.ticket_id for run in runs.items} == {3726, 3727}
-    assert all(run.config_revision == "cfg-1" for run in runs.items)
-    assert all(run.question is None for run in runs.items)
-    assert all(run.todo_completed is None for run in runs.items)
-    assert all(run.todo_total is None for run in runs.items)
-    assert all(run.tool_calls is None for run in runs.items)
-    assert all(run.evidence is None for run in runs.items)
-    assert all(run.checkpoint is None for run in runs.items)
-    assert sum(item.count for item in overview.queue_health) == 2
-    assert [item.id for item in registry.skills] == ["core-casework"]
-    assert [item.id for item in registry.tools] == ["zendesk_ticket"]
-
-
-@pytest.mark.asyncio
-async def test_postgres_admin_run_filters_use_ticket_session_and_status(
-    tmp_path: Path,
-) -> None:
-    sessions = _Sessions(tmp_path / "admin-filter.sqlite")
-    async with sessions.transaction() as gateway:
-        await ConfigRevisionRepository(gateway).bootstrap(
-            revision="cfg-1",
-            actor="bootstrap",
-            config={
-                "desired_state": "running",
-                "root_model": {
-                    "provider": "openai",
-                    "model": "root",
-                    "credential_ref": "secret/root",
-                },
-                "rules": {"saas_tag": "saas", "saas_assignee": "saas-support"},
-            },
-        )
         await EventRepository(gateway).record(
-            event_id="evt-1",
-            ticket_id=3726,
-            occurred_at=NOW,
-            source="zendesk",
-            customer_origin="customer",
+            event_id="event-1", ticket_id=3726, occurred_at=NOW,
+            source="zendesk", customer_origin="customer",
         )
         await JobRepository(gateway).enqueue(
-            ticket_id=3726,
-            event_id="evt-1",
-            expected_event_id="messaging:evt-1",
-            config=FROZEN,
-            job_id="job-3726",
-            session_id="session-3726",
-            available_at=NOW,
+            ticket_id=3726, event_id="event-1", config=FROZEN, job_id="job-1",
         )
-    reads = PostgresAdminReadRepository(transaction_scope=sessions.transaction)
-
-    assert (await reads.runs(query="3726")).total == 1
-    assert (await reads.runs(query="missing")).total == 0
-    assert (await reads.runs(status="running")).total == 1
-    run = await reads.run(session_id="session-3726")
-    assert run is not None
-    assert run.event_id == "evt-1"
-    assert run.expected_event_id == "messaging:evt-1"
-    assert run.attempts == 0
+        await gateway.execute(insert(OutboxMessage).values(
+            outbox_id="outbox-1", job_id="job-1", ticket_id=3726, generation=1,
+            snapshot_cursor="event-1", locale="en", body="Historical reply",
+            idempotency_key="job-1", status="sent",
+        ))
+    transport = ASGITransport(app=create_app(transaction_scope=sessions.transaction))
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        trace = await client.get("/api/traces/3726", params={"job_id": "job-1"})
+    assert trace.status_code == 200
+    delivery = trace.json()["delivery"]
+    assert delivery["status"] == "sent"
+    assert "total_duration_ms" not in delivery
 
 
 @pytest.mark.asyncio
@@ -229,8 +144,7 @@ async def test_admin_routes_show_current_ticket_coverage_without_run_telemetry(
             )
         )
 
-    reads = PostgresAdminReadRepository(transaction_scope=sessions.transaction)
-    transport = ASGITransport(app=create_app(read_repository=reads))
+    transport = ASGITransport(app=create_app(transaction_scope=sessions.transaction))
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         traces = await client.get("/api/traces")
         assert traces.status_code == 200
@@ -259,20 +173,11 @@ async def test_admin_routes_show_current_ticket_coverage_without_run_telemetry(
         assert old_trace.status_code == 200
         assert old_trace.json()["delivery"]["status"] == "sent"
 
-        runs = await client.get("/api/runs", params={"query": "3726"})
-        assert runs.status_code == 200
-        assert runs.json()["total"] == 2
-        queued_run = await client.get("/api/runs/session-job-queued")
-        assert queued_run.status_code == 200
-        assert queued_run.json()["tool_calls"] is None
-
-        for response in (traces, old_trace, runs, queued_run):
+        for response in (traces, old_trace):
             assert private_message not in response.text
 
     for coverage in (
         by_job["job-old"]["ticket_coverage"], old_trace.json()["ticket_coverage"],
-        queued_run.json()["ticket_coverage"],
-        *(item["ticket_coverage"] for item in runs.json()["items"]),
     ):
         assert coverage["status"] == "pending"
         assert coverage["latest_customer_seq"] == 8
