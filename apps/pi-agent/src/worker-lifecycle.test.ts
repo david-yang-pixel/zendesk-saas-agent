@@ -1127,9 +1127,11 @@ it('releases prewarm on agent error, skips release when relay reported unsupport
 // Feishu notes are read by people and keep their original Chinese wording; only persisted reasons became codes.
 it('keeps the original Feishu note for a ticket already handed to a person', async () => {
   vi.mocked(queue.isHumanCancelled).mockResolvedValue(true);
-  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const deps = testDeps({ readTicket: ticketReader(async () => ({ message: 'Hello' })) });
-  await runCustomerJob(claimedJob({ job_id: 'takeover-note', ticket_id: 4207 }), new AbortController(), deps);
+  try {
+    await runCustomerJob(claimedJob({ job_id: 'takeover-note', ticket_id: 4207 }), new AbortController(), deps);
+  } finally { warn.mockRestore(); }
   expect(deps.sendAlert).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     note: '模式 B 人工优先保护：该工单此前已转人工客服，AI 坚决不介入。',
   }));
@@ -1138,7 +1140,7 @@ it('keeps the original Feishu note for a ticket already handed to a person', asy
 
 it('keeps the original Feishu note when an in-flight handoff cannot be recorded', async () => {
   vi.useFakeTimers();
-  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const read = vi.fn(async (): Promise<Partial<TicketRead>> => beforeReasoning);
   vi.mocked(recordWorkerHandoff).mockRejectedValue(new Error('handoff table unavailable'));
   const deps = testDeps({
@@ -1152,7 +1154,9 @@ it('keeps the original Feishu note when an in-flight handoff cannot be recorded'
       return { finalCheck, reply: 'Public reply', customerReply: 'Draft', trace: agentTrace() };
     },
   });
-  await runCustomerJob(claimedJob(ticket5352Job), new AbortController(), deps);
+  try {
+    await runCustomerJob(claimedJob(ticket5352Job), new AbortController(), deps);
+  } finally { warn.mockRestore(); }
   expect(deps.relay.send).not.toHaveBeenCalled();
   expect(deps.sendAlert).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     note: '模式 B 人工优先保护：处理中检测到客户转人工诉求，旧答复已拦截并移交人工。',
