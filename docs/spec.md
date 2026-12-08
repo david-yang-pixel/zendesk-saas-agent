@@ -154,9 +154,13 @@ Per job:
    stays in run telemetry and is never written to Zendesk.
 6. **Footer**: the worker adds the customer footer in English, Spanish,
    Japanese or Chinese and uses the same language for a handoff acknowledgement.
-7. **In-flight monitor** (every 5 seconds): a human takeover, a request for a
-   human or a person being assigned aborts the run at once, without waiting for
-   running tools. A new readable customer message is steered into the same Pi
+7. **In-flight monitor**. Every 5 seconds a customer job checks for human
+   takeover, then loads message coverage. With no unseen messages, it checks
+   ticket metadata for assignment, eligibility and changes since the last read.
+   Unseen messages or a changed ticket timestamp trigger a full conversation
+   read. Takeover, a human request, assignment to a person or an ineligible
+   status aborts the run. If a check is still running, the next tick is skipped.
+   A new readable customer message is steered into the same Pi
    session (`session.steer`), keeping the investigation; it reaches the model
    after the current tool calls. A message counts as read only when it entered
    the model context, and a draft records exactly the messages it saw. Reply

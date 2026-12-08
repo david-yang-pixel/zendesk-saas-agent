@@ -4,33 +4,23 @@ import { stopReasonFor } from './decisions.js';
 import type { CustomerRunState } from './run-state.js';
 import type { JobDeps } from './types.js';
 
-/** Check local takeover every second, independently of the remote reads every five seconds. */
 export function startRunMonitor(state: CustomerRunState, deps: JobDeps, signal: AbortSignal): () => void {
   const { ticket_id: ticketId, job_id: jobId } = state.job;
-  let takeoverCheckBusy = false;
   let monitorBusy = false;
-  let monitorTicks = 0;
-  const runTakeoverCheck = async (): Promise<boolean> => {
-    if (signal.aborted || takeoverCheckBusy) return false;
-    takeoverCheckBusy = true;
-    try {
-      if (await isHumanCancelled(deps.pool, ticketId)) {
-        console.warn(`[Worker] In-flight abort: human takeover for ticket #${ticketId}`);
-        state.stopRun('human_takeover', undefined, true);
-        return true;
-      }
-      return false;
-    } catch (e: any) {
-      if (!signal.aborted) console.warn(`[Worker] Error checking human takeover for job ${jobId}:`, e.message);
-      return false;
-    } finally {
-      takeoverCheckBusy = false;
-    }
-  };
-  const runRemoteMonitor = async () => {
+  const runCheck = async () => {
     if (signal.aborted || monitorBusy) return;
     monitorBusy = true;
     try {
+      const humanCancelled = await isHumanCancelled(deps.pool, ticketId).catch((e: Error) => {
+        if (!signal.aborted) console.warn(`[Worker] Error checking human takeover for job ${jobId}:`, e.message);
+        return false;
+      });
+      if (signal.aborted) return;
+      if (humanCancelled) {
+        console.warn(`[Worker] In-flight abort: human takeover for ticket #${ticketId}`);
+        state.stopRun('human_takeover', undefined, true);
+        return;
+      }
       const latestCoverage = await loadCustomerCoverage(deps.pool, ticketId);
       if (signal.aborted) return;
       const unseen = latestCoverage.pending.some(({ seq, cursor }) => cursor
@@ -69,16 +59,6 @@ export function startRunMonitor(state: CustomerRunState, deps: JobDeps, signal: 
       monitorBusy = false;
     }
   };
-  const timer = setInterval(() => {
-    if (signal.aborted) return;
-    monitorTicks++;
-    const shouldRunRemote = monitorTicks % 5 === 0;
-    const takeoverPromise = runTakeoverCheck();
-    if (shouldRunRemote) {
-      void takeoverPromise.then(aborted => {
-        if (!aborted) return runRemoteMonitor();
-      });
-    }
-  }, 1000);
+  const timer = setInterval(runCheck, 5_000);
   return () => clearInterval(timer);
 }

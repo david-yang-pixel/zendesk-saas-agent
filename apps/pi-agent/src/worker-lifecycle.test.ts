@@ -21,6 +21,7 @@ vi.mock('./job-queue.js', async () => {
     deferUnconfirmedConversation: vi.fn(),
     deliverWithCustomerCoverage: vi.fn(),
     isHumanCancelled: vi.fn(),
+    loadCustomerCoverage: vi.fn(actual.loadCustomerCoverage),
     loadInvestigationCheckpoint: vi.fn(),
     recordStaffCoverage: vi.fn(),
     requeueLatestConversation: vi.fn(actual.requeueLatestConversation),
@@ -638,7 +639,7 @@ it('preserves full trace, toolCalls, steps and active_question across onRoundTel
     });
 
     const running = runCustomerJob(claimedJob({ job_id: 'job-5868', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), new AbortController(), deps);
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(5_000);
     await running;
 
     expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'job-5868' }), 'cancelled', 'human_takeover');
@@ -746,69 +747,86 @@ it('ignores empty investigation checkpoints on restore and skips persisting empt
   }
 });
 
-it('detects local human takeover every 1s without adding Zendesk metadata load or blocking on slow remote reads', async () => {
+async function waitForMonitorAbort(opts: AgentRunOptions): Promise<never> {
+  await new Promise<void>(resolve => opts.abortSignal!.addEventListener('abort', () => resolve(), { once: true }));
+  throw new DOMException('Aborted', 'AbortError');
+}
+
+it('checks takeover, coverage and ticket state once every 5 seconds in that order', async () => {
   vi.useFakeTimers();
-  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-  try {
-    let humanCancelled = false;
-    const isTicketHumanCancelled = vi.fn(async () => humanCancelled);
-    let resolveSlowMetadata: ((value: { ticketState: null; updatedAt: string }) => void) | undefined;
-    const readTicketMetadata = vi.fn(
-      (_ticketId: number, _service: unknown, signal?: AbortSignal) => new Promise<{ ticketState: null; updatedAt: string }>(resolve => {
-        resolveSlowMetadata = resolve;
-        signal?.addEventListener('abort', () => resolve({ ticketState: null, updatedAt: 't1' }), { once: true });
-      }),
-    );
-    const resolveEligibility = vi.fn<JobDeps['readEligibility']>().mockResolvedValue('eligible');
-    const abortController = new AbortController();
-    const runAgent = vi.fn(async (opts: any) => {
-      await new Promise<void>(resolve => opts.abortSignal.addEventListener('abort', () => resolve(), { once: true }));
-      const err = new Error('aborted');
-      err.name = 'AbortError';
-      throw err;
-    });
-    vi.mocked(queue.isHumanCancelled).mockImplementation(isTicketHumanCancelled);
-    vi.mocked(ticketContext.readTicketMetadata).mockImplementation(readTicketMetadata);
-    const deps = testDeps({
-      readEligibility: resolveEligibility,
-      readTicket: ticketReader(async () => ({
-        isAlreadyAnswered: false, hasRequestedHuman: false, message: 'Please check my logs',
-        email: 'alice@example.test', ticketUpdatedAt: 't1',
-        readCustomerMessages: [{ cursors: ['messaging:m1'] }], visibleCustomerCursors: new Set(['messaging:m1']),
-      })),
-      runAgent,
-    });
+  const runAgent = vi.fn(waitForMonitorAbort);
+  const deps = testDeps({ readTicket: ticketReader(async () => beforeReasoning), runAgent });
+  const job = claimedJob({ job_id: 'takeover', ticket_id: 5868 });
+  const running = runCustomerJob(job, new AbortController(), deps);
+  await vi.advanceTimersByTimeAsync(0);
+  const signal = runAgent.mock.calls[0]![0].abortSignal!;
+  const takeover = vi.mocked(queue.isHumanCancelled).mockClear();
+  vi.mocked(queue.loadCustomerCoverage).mockClear();
+  await vi.advanceTimersByTimeAsync(1_000);
+  takeover.mockResolvedValue(true);
+  await vi.advanceTimersByTimeAsync(3_999);
+  expect(takeover).not.toHaveBeenCalled();
+  expect(signal.aborted).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(takeover).toHaveBeenCalledOnce();
+  expect(signal.aborted).toBe(true);
+  await running;
+  expect(queue.loadCustomerCoverage).not.toHaveBeenCalled();
+  expect(ticketContext.readTicketMetadata).not.toHaveBeenCalled();
+  expect(endJob).toHaveBeenCalledWith(deps.pool, job, 'cancelled', 'human_takeover');
+  expect(recordRun).toHaveBeenCalledWith(deps.pool, job, expect.objectContaining({ status: 'cancelled', reason: 'human_takeover' }));
+  expect(vi.getTimerCount()).toBe(0);
+});
 
-    const running = runCustomerJob(claimedJob({ job_id: 'job-fast-takeover', ticket_id: 5868, generation: 1, attempts: 1, lease_owner: 'w1' }), abortController, deps);
+it('skips a check while the previous one is still running', async () => {
+  vi.useFakeTimers();
+  let releaseMetadata!: (value: { ticketState: null; updatedAt: string }) => void;
+  const metadata = vi.mocked(ticketContext.readTicketMetadata).mockImplementation(() => new Promise(resolve => { releaseMetadata = resolve; }));
+  const deps = testDeps({
+    readTicket: ticketReader(async () => beforeReasoning), runAgent: waitForMonitorAbort,
+    readEligibility: vi.fn<JobDeps['readEligibility']>().mockResolvedValue('assigned_to_human'),
+  });
+  const running = runCustomerJob(claimedJob({ job_id: 'slow-metadata', ticket_id: 5868 }), new AbortController(), deps);
+  await vi.advanceTimersByTimeAsync(0);
+  const takeover = vi.mocked(queue.isHumanCancelled).mockClear();
+  const coverage = vi.mocked(queue.loadCustomerCoverage).mockClear();
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(takeover).toHaveBeenCalledOnce();
+  expect(coverage).toHaveBeenCalledOnce();
+  expect(metadata).toHaveBeenCalledOnce();
+  expect(takeover).toHaveBeenCalledBefore(coverage);
+  expect(coverage).toHaveBeenCalledBefore(metadata);
+  expect(deps.readEligibility).not.toHaveBeenCalled();
+  releaseMetadata({ ticketState: null, updatedAt: 't1' });
+  await running;
+  expect(deps.readEligibility).toHaveBeenCalledOnce();
+});
 
-    // 4 ticks (4s): fast DB check runs 4 times (plus 1 pre-run check), Zendesk metadata not called yet.
-    await vi.advanceTimersByTimeAsync(4000);
-    expect(isTicketHumanCancelled).toHaveBeenCalledTimes(5);
-    expect(readTicketMetadata).not.toHaveBeenCalled();
-    expect(abortController.signal.aborted).toBe(false);
-
-    // 5th tick (5s): remote Zendesk metadata check starts once and hangs in-flight.
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(isTicketHumanCancelled).toHaveBeenCalledTimes(6);
-    expect(readTicketMetadata).toHaveBeenCalledTimes(1);
-    expect(abortController.signal.aborted).toBe(false);
-
-    // Customer sends `human` while remote Zendesk call is still pending; next 1s tick aborts immediately.
-    humanCancelled = true;
-    await vi.advanceTimersByTimeAsync(1000);
-    await running;
-
-    expect(abortController.signal.aborted).toBe(true);
-    expect(readTicketMetadata).toHaveBeenCalledTimes(1);
-    expect(endJob).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'job-fast-takeover' }), 'cancelled', 'human_takeover');
-    expect(recordRun).toHaveBeenCalledWith(deps.pool, expect.anything(), expect.objectContaining({ status: 'cancelled', reason: 'human_takeover' }));
-    expect(vi.getTimerCount()).toBe(0);
-    expect(resolveSlowMetadata).toBeDefined();
-  } finally {
-    warn.mockRestore();
-    log.mockRestore();
-  }
+it('aborts for a human assignment while a final-check ticket read is still pending', async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  let releaseRead!: () => void;
+  const read = vi.fn(async () => beforeReasoning).mockResolvedValueOnce(beforeReasoning).mockImplementationOnce(async () => {
+    await new Promise<void>(resolve => { releaseRead = resolve; });
+    controller.signal.throwIfAborted();
+    return beforeReasoning;
+  });
+  vi.mocked(ticketContext.readTicketMetadata).mockResolvedValue({ ticketState: null, updatedAt: 't1' });
+  const deps = testDeps({
+    readTicket: ticketReader(read), readEligibility: vi.fn<JobDeps['readEligibility']>().mockResolvedValue('assigned_to_human'),
+    runAgent: async opts => ({ finalCheck: await opts.finalCheck!([]), reply: 'draft', customerReply: 'draft', trace: agentTrace() }),
+  });
+  const job = claimedJob({ job_id: 'pending-final-check', ticket_id: 5868 });
+  const running = runCustomerJob(job, controller, deps);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(read).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(controller.signal.aborted).toBe(true);
+  releaseRead();
+  await running;
+  expect(endJob).toHaveBeenCalledWith(deps.pool, job, 'cancelled', 'ticket_assigned_to_human');
+  expect(queue.deliverWithCustomerCoverage).not.toHaveBeenCalled();
+  expect(deps.relay.send).not.toHaveBeenCalled();
 });
 
 it('prewarms relay in parallel with public investigation without blocking agent start or releasing after confirmed send', async () => {
@@ -949,7 +967,7 @@ it('releases prewarmed tab exactly once on human takeover and aborts in-flight p
     expect(releaseBrowserRelayPrepare).not.toHaveBeenCalled();
 
     humanCancelled = true;
-    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(4_000);
     await running;
 
     expect(prewarmSignal?.aborted).toBe(true);
