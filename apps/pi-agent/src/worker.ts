@@ -2,9 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { activeModelClaimDelay, isModelQuotaError, modelEndpointKey, postponeJobForModelQuota, prepareModelEndpoint, recordModelRecovery } from './endpoint-cooldown.js';
 import { oldestWaitingTicket, startQueueAlerts } from './queue-alerts.js';
 import http from 'node:http';
-import fs from 'node:fs';
+import { loadWorkerEnvironment, readWorkerConfig } from './config.js';
 import pg from 'pg';
-import dotenv from 'dotenv';
 import { CustomTool } from './mcp.js';
 import {
   createOpenConnectorServiceConfig,
@@ -26,7 +25,7 @@ import {
 } from './ticket-context.js';
 import { CustomerUpdateChannel, type FinalCheckDecision } from './customer-updates.js';
 import type { InvestigationDigest } from './investigation-digest.js';
-import { automationAuthorIds, ticketContextSettings } from './ticket-context-settings.js';
+import { ticketContextSettings } from './ticket-context-settings.js';
 import {
   claimNextJob, claimPublicDeliveryCheck, completePreviouslySentPublicJob, confirmPublicDelivery,
   deferUnconfirmedConversation, deliverWithCustomerCoverage, finishPublicDeliveryCheck, loadCustomerCoverage,
@@ -34,81 +33,22 @@ import {
   requeueLatestConversation, requeuePendingCustomerMessages, saveInvestigationCheckpoint,
 } from './job-queue.js';
 import {
-  addZendeskTicketTags, DEFAULT_HANDOFF_TAG, HANDOFF_ALERT_TIMEOUT_MS, HANDOFF_CONVERSATION_TIMEOUT_MS,
+  addZendeskTicketTags, HANDOFF_ALERT_TIMEOUT_MS, HANDOFF_CONVERSATION_TIMEOUT_MS,
   HANDOFF_REPLY_TIMEOUT_MS, processHandoff, recordWorkerHandoff, runHandoffLoop,
 } from './human-handoff.js';
 
-dotenv.config();
-
-function loadCredentialFile(filePath: string) {
-  if (!fs.existsSync(filePath)) return false;
-  try {
-    const content = fs.readFileSync(filePath, 'utf8');
-    let loadedCount = 0;
-    for (const line of content.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const eqIdx = trimmed.indexOf('=');
-      if (eqIdx <= 0) continue;
-      const key = trimmed.slice(0, eqIdx).trim();
-      let val = trimmed.slice(eqIdx + 1).trim();
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
-      }
-      if (key) {
-        process.env[key] = val;
-        loadedCount++;
-      }
-    }
-    console.log(`[Worker] Loaded ${loadedCount} credentials from ${filePath}`);
-    return true;
-  } catch (err: any) {
-    console.warn(`[Worker] Failed to read ${filePath}:`, err.message);
-    return false;
-  }
-}
-
-for (const credPath of ['/app/credentials.env', './credentials.env', '../credentials.env', '../../credentials.env']) {
-  if (loadCredentialFile(credPath)) {
-    break;
-  }
-}
-
-function cleanEnv(val?: string): string {
-  if (!val) return '';
-  let s = val.trim();
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-    s = s.slice(1, -1);
-  }
-  return s.trim();
-}
+loadWorkerEnvironment();
+const config = readWorkerConfig();
 
 const WORKER_ID = `pi-agent-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
-const PORT = parseInt(cleanEnv(process.env.SERVICE_PORT) || '8102', 10);
-const rawDbUrl = cleanEnv(process.env.DATABASE_URL);
-const DATABASE_URL = rawDbUrl.replace(/^postgresql\+[a-zA-Z0-9_]+:\/\//, 'postgresql://');
-const BROWSER_RELAY_URL = cleanEnv(process.env.CASEWORK_BROWSER_RELAY_URL) || 'https://zendesk.smlershou.top/zendesk-browser-relay';
-const BROWSER_RELAY_KEY = cleanEnv(process.env.CASEWORK_BROWSER_RELAY_API_KEY);
-const BROWSER_RELAY_PREWARM_ENABLED = !/^(?:0|false|no|off)$/i.test(
-  cleanEnv(process.env.CASEWORK_BROWSER_RELAY_PREWARM_ENABLED) || 'true',
-);
-const ZENDESK_BASE_URL = cleanEnv(process.env.ZENDESK_BASE_URL);
-const ZENDESK_EMAIL = cleanEnv(process.env.ZENDESK_EMAIL);
-const ZENDESK_API_TOKEN = cleanEnv(process.env.ZENDESK_API_TOKEN);
-const OPENCONNECTOR_MCP_URL = cleanEnv(process.env.CASEWORK_OPENCONNECTOR_MCP_URL) || 'https://open-connector.yyg066340.workers.dev/mcp';
-const OPENCONNECTOR_RUNTIME_TOKEN = cleanEnv(process.env.CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME)
-  || cleanEnv(process.env.OPENCONNECTOR_RUNTIME_TOKEN)
-  || cleanEnv(process.env.OOMOL_CONNECT_RUNTIME_TOKEN);
-const FEISHU_WEBHOOK_URL = cleanEnv(process.env.FEISHU_WEBHOOK_URL);
 const humanAlertTracker = new HumanAlertTracker(30 * 60 * 1000);
-const HUMAN_HANDOFF_TAG = cleanEnv(process.env.CASEWORK_HUMAN_HANDOFF_TAG) || DEFAULT_HANDOFF_TAG;
 async function notifyHumanTakeover(ticketId: number, customerMessage: string, reason: string): Promise<void> {
   if (!humanAlertTracker.shouldAlert(ticketId)) {
     console.log(`[Worker] Human takeover alert for ticket #${ticketId} suppressed (cooldown active).`);
     return;
   }
   humanAlertTracker.recordAlert(ticketId);
-  await sendFeishuAlert(FEISHU_WEBHOOK_URL, {
+  await sendFeishuAlert(config.feishuWebhookUrl, {
     title: `🙋 工单 #${ticketId} 需要人工处理`,
     color: 'red',
     ticketId,
@@ -118,17 +58,17 @@ async function notifyHumanTakeover(ticketId: number, customerMessage: string, re
   });
 }
 
-if (!DATABASE_URL) {
+if (!config.databaseUrl) {
   console.error('[Worker] Fatal: DATABASE_URL is required');
   process.exit(1);
 }
 
-const pool = new pg.Pool({ connectionString: DATABASE_URL });
+const pool = new pg.Pool({ connectionString: config.databaseUrl });
 
 
 async function getTicketDetails(ticketId: number, service: Parameters<typeof readTicketDetails>[1],
   signal?: AbortSignal, coverage?: Parameters<typeof readTicketDetails>[3]) {
-  const settings = await ticketContextSettings(pool, ticketId);
+  const settings = await ticketContextSettings(pool, ticketId, config.automationAuthorIds);
   const details = await readTicketDetails(ticketId, service, signal, coverage, settings);
   // Assignment and status come from the same Zendesk API ingress admission uses
   // when the connector's ticket metadata does not carry them.
@@ -138,9 +78,9 @@ async function getTicketDetails(ticketId: number, service: Parameters<typeof rea
 
 async function resolveEligibility(ticketId: number, state: TicketState | null, signal?: AbortSignal) {
   const ticketState = state ?? await readZendeskTicketState({
-    baseUrl: ZENDESK_BASE_URL, email: ZENDESK_EMAIL, apiToken: ZENDESK_API_TOKEN, ticketId, signal,
+    ...config.zendesk, ticketId, signal,
   });
-  return ticketEligibility(ticketState, automationAuthorIds());
+  return ticketEligibility(ticketState, config.automationAuthorIds);
 }
 
 async function getActiveModelConfig(): Promise<ModelConfig> {
@@ -294,7 +234,7 @@ async function handOffToHuman(
 }
 
 async function main() {
-  console.log(`[Worker] Starting Pi Agent Worker (${WORKER_ID}) on port ${PORT}...`);
+  console.log(`[Worker] Starting Pi Agent Worker (${WORKER_ID}) on port ${config.servicePort}...`);
 
   // Start HTTP healthcheck server
   const server = http.createServer((req, res) => {
@@ -306,19 +246,19 @@ async function main() {
     res.writeHead(404);
     res.end();
   });
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Worker] Healthcheck listening on http://0.0.0.0:${PORT}/readyz`);
+  server.listen(config.servicePort, '0.0.0.0', () => {
+    console.log(`[Worker] Healthcheck listening on http://0.0.0.0:${config.servicePort}/readyz`);
   });
 
-  if (!OPENCONNECTOR_RUNTIME_TOKEN) {
+  if (!config.openConnector.runtimeToken) {
     throw new Error('CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME is required');
   }
-  if (!FEISHU_WEBHOOK_URL) {
+  if (!config.feishuWebhookUrl) {
     console.warn('[Worker] FEISHU_WEBHOOK_URL is not configured; human takeover and failure alerts are disabled.');
   }
   const openConnectorService = createOpenConnectorServiceConfig(
-    OPENCONNECTOR_MCP_URL,
-    OPENCONNECTOR_RUNTIME_TOKEN,
+    config.openConnector.mcpUrl,
+    config.openConnector.runtimeToken,
   );
   const allTools: CustomTool[] = await discoverOpenConnectorTools(openConnectorService);
   if (allTools.length === 0) {
@@ -328,8 +268,7 @@ async function main() {
   // Keep the connected read-only directory warm so each run gets it in its prompt.
   const stopDirectoryRefresh = startReadToolDirectoryRefresh(openConnectorService);
 
-  const MAX_CONCURRENT_JOBS = parseInt(cleanEnv(process.env.CASEWORK_WORKER_CONCURRENCY) || '2', 10);
-  console.log(`[Worker] Concurrency limit initialized to ${MAX_CONCURRENT_JOBS} parallel jobs`);
+  console.log(`[Worker] Concurrency limit initialized to ${config.workerConcurrency} parallel jobs`);
 
   interface ActiveJobContext {
     jobId: string;
@@ -354,27 +293,27 @@ async function main() {
   process.on('SIGTERM', shutdown);
 
   // Customer "human" commands recorded by ingress: tag, alert, acknowledge.
-  const stopQueueAlerts = startQueueAlerts(pool, FEISHU_WEBHOOK_URL);
+  const stopQueueAlerts = startQueueAlerts(pool, config.feishuWebhookUrl);
   const handoffLoop = runHandoffLoop({
     pool,
     isRunning: () => running,
     process: row => processHandoff(row, {
       pool,
-      tag: HUMAN_HANDOFF_TAG,
+      tag: config.humanHandoffTag,
       now: () => new Date(),
       alertTracker: humanAlertTracker,
       // With no webhook configured, alerts are disabled, not undelivered.
-      sendAlert: async params => !FEISHU_WEBHOOK_URL || sendFeishuAlert(FEISHU_WEBHOOK_URL, params,
+      sendAlert: async params => !config.feishuWebhookUrl || sendFeishuAlert(config.feishuWebhookUrl, params,
         (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(HANDOFF_ALERT_TIMEOUT_MS) })),
       addTags: (ticketId, tags) => addZendeskTicketTags({
-        baseUrl: ZENDESK_BASE_URL, email: ZENDESK_EMAIL, apiToken: ZENDESK_API_TOKEN, ticketId, tags,
+        ...config.zendesk, ticketId, tags,
       }),
       loadConversation: ticketId => getTicketDetails(
         ticketId, openConnectorService, AbortSignal.timeout(HANDOFF_CONVERSATION_TIMEOUT_MS),
       ),
       sendReply: async (ticketId, body) => {
         // The relay's "reply human" footer would ask a customer who just did so to do it again.
-        await sendBrowserRelay(BROWSER_RELAY_URL, BROWSER_RELAY_KEY, ticketId, body, {
+        await sendBrowserRelay(config.browserRelay.url, config.browserRelay.apiKey, ticketId, body, {
           signal: AbortSignal.timeout(HANDOFF_REPLY_TIMEOUT_MS),
           appendFooter: false,
         });
@@ -404,8 +343,8 @@ async function main() {
     const unresolved = await markPublicDeliveryUncertain(pool, delivery, reason);
     if (unresolved?.status !== 'uncertain') return;
     let alerted = false;
-    if (!delivery.alert_sent_at && FEISHU_WEBHOOK_URL) {
-      alerted = await sendFeishuAlert(FEISHU_WEBHOOK_URL, {
+    if (!delivery.alert_sent_at && config.feishuWebhookUrl) {
+      alerted = await sendFeishuAlert(config.feishuWebhookUrl, {
         title: '🚨 Zendesk 公开回复投递待核实', color: 'orange',
         ticketId: delivery.ticket_id, status: '可能已发送，自动公开回复已暂停',
         note: `投递编号 ${delivery.delivery_id}。请先在 Zendesk 核实对话和发送记录，再决定是否回复。`,
@@ -419,7 +358,7 @@ async function main() {
     abortController: AbortController,
   ): Promise<void> {
     const startTime = Date.now();
-    console.log(`[Worker] 🚀 Processing job ${job.job_id} for ticket #${job.ticket_id} (active concurrency: ${activeJobs.size}/${MAX_CONCURRENT_JOBS})`);
+    console.log(`[Worker] 🚀 Processing job ${job.job_id} for ticket #${job.ticket_id} (active concurrency: ${activeJobs.size}/${config.workerConcurrency})`);
 
     const isMentionJob = Boolean(
       job.is_operator_mention ||
@@ -447,7 +386,7 @@ async function main() {
       if (!prewarmNeedsRelease) return Promise.resolve();
       prewarmNeedsRelease = false;
       if (hasOtherActiveJobForTicket()) return Promise.resolve();
-      prewarmReleasePromise = releaseBrowserRelayPrepare(BROWSER_RELAY_URL, BROWSER_RELAY_KEY, job.ticket_id)
+      prewarmReleasePromise = releaseBrowserRelayPrepare(config.browserRelay.url, config.browserRelay.apiKey, job.ticket_id)
         .then(result => {
           if (result.released) {
             console.log(`[Worker] Released prewarmed relay tab for ticket #${job.ticket_id} (${reason}).`);
@@ -460,10 +399,10 @@ async function main() {
     };
 
     const startPrewarm = () => {
-      if (!publicReplyAllowed || !BROWSER_RELAY_PREWARM_ENABLED || !BROWSER_RELAY_URL || !BROWSER_RELAY_KEY) return;
+      if (!publicReplyAllowed || !config.browserRelay.prewarmEnabled || !config.browserRelay.url || !config.browserRelay.apiKey) return;
       prewarmAbort = new AbortController();
       prewarmNeedsRelease = true;
-      void prepareBrowserRelay(BROWSER_RELAY_URL, BROWSER_RELAY_KEY, job.ticket_id, {
+      void prepareBrowserRelay(config.browserRelay.url, config.browserRelay.apiKey, job.ticket_id, {
         signal: prewarmAbort.signal,
       })
         .then(result => {
@@ -505,7 +444,7 @@ async function main() {
       } catch (requeueErr: any) {
         console.error(`[Worker] Failed to requeue ticket #${job.ticket_id} after intercepting job ${job.job_id}:`, requeueErr.message);
         try {
-          await sendFeishuAlert(FEISHU_WEBHOOK_URL, {
+          await sendFeishuAlert(config.feishuWebhookUrl, {
             title: 'ℹ️ Dify 工单重新排队失败提醒（低优先级）',
             ticketId: job.ticket_id,
             status: '旧答复已取消（未发送），自动重新排队失败',
@@ -1012,7 +951,7 @@ async function main() {
               const pause = await postponeJobForModelQuota(pool, endpointKey, lease, preparation.observedWindowId);
               if (pause.shouldAlert) {
                 const oldest = await oldestWaitingTicket(pool).catch(() => undefined);
-                await sendFeishuAlert(FEISHU_WEBHOOK_URL, {
+                await sendFeishuAlert(config.feishuWebhookUrl, {
                   ticketId: job.ticket_id, title: '模型端点额度不足', status: '端点暂缓处理',
                   note: [`HTTP 402，连续暂停 ${pause.consecutiveWindows ?? 1} 次。下次尝试时间 ${pause.retryAt?.toISOString()}。`,
                     oldest ? `最久待答工单 #${oldest.ticket_id} 已等待 ${oldest.minutes} 分钟。` : ''].filter(Boolean).join('\n'),
@@ -1034,9 +973,7 @@ async function main() {
           ticketId: job.ticket_id,
           customerReply: agentResult.customerReply,
           operatorAnswer: agentResult.operatorAnswer,
-          baseUrl: ZENDESK_BASE_URL,
-          email: ZENDESK_EMAIL,
-          apiToken: ZENDESK_API_TOKEN,
+          ...config.zendesk,
         });
         console.log(`[Worker] Operator mention draft delivered as an internal Zendesk note for ticket #${job.ticket_id}; status=${delivery.status}.`);
         await recordJobOutcome({
@@ -1097,7 +1034,7 @@ async function main() {
       const delivered = await deliverWithCustomerCoverage(pool, {
         job, workerId: job.lease_owner, attempt: job.attempts, startingSeq: plan.startingSeq,
         messages: plan.messages, reply: agentResult.reply, signal: abortController.signal,
-      }, (deliveryId, reply) => sendBrowserRelay(BROWSER_RELAY_URL, BROWSER_RELAY_KEY, job.ticket_id, reply, {
+      }, (deliveryId, reply) => sendBrowserRelay(config.browserRelay.url, config.browserRelay.apiKey, job.ticket_id, reply, {
         deliveryId, signal: AbortSignal.timeout(90_000),
       }));
       if (delivered.outcome === 'uncertain') {
@@ -1158,7 +1095,7 @@ async function main() {
       await markJobFailed(job, runErr.message);
 
       // 🚨 Dispatch Feishu failure alert with draft reply (if generated)
-      await sendFeishuAlert(FEISHU_WEBHOOK_URL, {
+      await sendFeishuAlert(config.feishuWebhookUrl, {
         title: '🚨 Dify 工单投递/处理失败警告',
         ticketId: job.ticket_id,
         status: '处理/投递失败',
@@ -1182,7 +1119,7 @@ async function main() {
           .catch(error => console.error('[Worker] Public delivery recovery failed:', error))
           .finally(() => { deliveryCheck = undefined; });
       }
-      if (activeJobs.size >= MAX_CONCURRENT_JOBS) {
+      if (activeJobs.size >= config.workerConcurrency) {
         await new Promise(r => setTimeout(r, 500));
         continue;
       }

@@ -27,9 +27,20 @@ function workerJob(overrides: Record<string, unknown>) {
     deferUnconfirmedConversation: vi.fn(async () => false), WORKER_ID: 'worker-test',
     completePreviouslySentPublicJob: async () => false,
     describeReadToolDirectory: async () => undefined,
-    BROWSER_RELAY_URL: '',
-    BROWSER_RELAY_KEY: '',
-    BROWSER_RELAY_PREWARM_ENABLED: true,
+    config: {
+      workerConcurrency: overrides.MAX_CONCURRENT_JOBS,
+      browserRelay: {
+        url: overrides.BROWSER_RELAY_URL ?? '',
+        apiKey: overrides.BROWSER_RELAY_KEY ?? '',
+        prewarmEnabled: overrides.BROWSER_RELAY_PREWARM_ENABLED ?? true,
+      },
+      zendesk: {
+        baseUrl: overrides.ZENDESK_BASE_URL,
+        email: overrides.ZENDESK_EMAIL,
+        apiToken: overrides.ZENDESK_API_TOKEN,
+      },
+      feishuWebhookUrl: overrides.FEISHU_WEBHOOK_URL,
+    },
     prepareBrowserRelay: vi.fn(async (_url: string, _key: string, ticketId: number) => ({
       ok: true, ticket_id: ticketId, status: 'prepared',
     })),
