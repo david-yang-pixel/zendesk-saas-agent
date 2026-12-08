@@ -30,11 +30,11 @@ console.error = () => {};
 const report = value => write(`${JSON.stringify(value)}\n`);
 const credentials = process.env.CASEWORK_CREDENTIALS_FILE || '/app/credentials.env';
 if (fs.existsSync(credentials)) dotenv.config({ path: credentials });
-const token = process.env.CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME || process.env.OPENCONNECTOR_RUNTIME_TOKEN;
+const mcpUrl = process.env.CASEWORK_OPENCONNECTOR_MCP_URL;
+if (!mcpUrl) throw new Error('CASEWORK_OPENCONNECTOR_MCP_URL is required');
+const token = process.env.CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME;
 if (!token) throw new Error('OpenConnector runtime credential is missing');
-const connector = createOpenConnectorServiceConfig(
-  process.env.CASEWORK_OPENCONNECTOR_MCP_URL || 'https://open-connector.yyg066340.workers.dev/mcp', token,
-);
+const connector = createOpenConnectorServiceConfig(mcpUrl, token);
 const signal = AbortSignal.timeout(360_000);
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required to read the Admin model settings');
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL.replace(/^postgresql\+\w+:\/\//, 'postgresql://') });

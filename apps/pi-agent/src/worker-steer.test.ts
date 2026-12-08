@@ -163,6 +163,7 @@ describe.skipIf(!testDatabase)('worker conversation timing with a live Pi sessio
       INSERT INTO ticket_states (ticket_id) VALUES (${TICKET});`);
     vi.stubEnv('DATABASE_URL', url.toString());
     vi.stubEnv('SERVICE_PORT', '0');
+    vi.stubEnv('CASEWORK_OPENCONNECTOR_MCP_URL', 'https://connector.example/mcp');
     vi.stubEnv('CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME', 'test');
     vi.stubEnv('CASEWORK_BROWSER_RELAY_URL', 'https://relay.example');
     vi.stubEnv('CASEWORK_BROWSER_RELAY_API_KEY', 'test-relay-key');

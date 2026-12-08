@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import dotenv from 'dotenv';
 import { DEFAULT_HANDOFF_TAG } from './human-handoff.js';
 
@@ -14,40 +13,25 @@ export interface WorkerConfig {
   automationAuthorIds: ReadonlySet<string>;
 }
 
-function loadCredentialFile(filePath: string) {
-  if (!fs.existsSync(filePath)) return false;
-  try {
-    const content = fs.readFileSync(filePath, 'utf8');
-    let loadedCount = 0;
-    for (const line of content.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const eqIdx = trimmed.indexOf('=');
-      if (eqIdx <= 0) continue;
-      const key = trimmed.slice(0, eqIdx).trim();
-      let val = trimmed.slice(eqIdx + 1).trim();
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
-      }
-      if (key) {
-        process.env[key] = val;
-        loadedCount++;
-      }
-    }
-    console.log(`[Worker] Loaded ${loadedCount} credentials from ${filePath}`);
-    return true;
-  } catch (err: any) {
-    console.warn(`[Worker] Failed to read ${filePath}:`, err.message);
-    return false;
+export const REQUIRED_SETTINGS = [
+  'DATABASE_URL', 'CASEWORK_OPENCONNECTOR_MCP_URL', 'CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME',
+  'CASEWORK_BROWSER_RELAY_URL', 'CASEWORK_BROWSER_RELAY_API_KEY',
+  'ZENDESK_BASE_URL', 'ZENDESK_EMAIL', 'ZENDESK_API_TOKEN',
+] as const;
+
+export class MissingSettingsError extends Error {
+  constructor(readonly missing: string[]) {
+    super(`missing required settings: ${missing.join(', ')}`);
+    this.name = 'MissingSettingsError';
   }
 }
 
-export function loadWorkerEnvironment(): void {
+export function loadWorkerEnvironment(credentialFile = '/app/credentials.env'): void {
   dotenv.config();
-  for (const credPath of ['/app/credentials.env', './credentials.env', '../credentials.env', '../../credentials.env']) {
-    if (loadCredentialFile(credPath)) {
-      break;
-    }
+  // The credential file is optional; any other read failure must be visible.
+  const { error } = dotenv.config({ path: credentialFile, override: true });
+  if (error && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    console.warn(`[Worker] Failed to read ${credentialFile}: ${error.message}`);
   }
 }
 
@@ -61,17 +45,18 @@ function cleanEnv(val?: string): string {
 }
 
 export function readWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerConfig {
+  const missing = REQUIRED_SETTINGS.filter(key => !cleanEnv(env[key]));
+  if (missing.length) throw new MissingSettingsError(missing);
+
   return {
     servicePort: parseInt(cleanEnv(env.SERVICE_PORT) || '8102', 10),
     databaseUrl: cleanEnv(env.DATABASE_URL).replace(/^postgresql\+[a-zA-Z0-9_]+:\/\//, 'postgresql://'),
     openConnector: {
-      mcpUrl: cleanEnv(env.CASEWORK_OPENCONNECTOR_MCP_URL) || 'https://open-connector.yyg066340.workers.dev/mcp',
-      runtimeToken: cleanEnv(env.CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME)
-        || cleanEnv(env.OPENCONNECTOR_RUNTIME_TOKEN)
-        || cleanEnv(env.OOMOL_CONNECT_RUNTIME_TOKEN),
+      mcpUrl: cleanEnv(env.CASEWORK_OPENCONNECTOR_MCP_URL),
+      runtimeToken: cleanEnv(env.CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME),
     },
     browserRelay: {
-      url: cleanEnv(env.CASEWORK_BROWSER_RELAY_URL) || 'https://zendesk.smlershou.top/zendesk-browser-relay',
+      url: cleanEnv(env.CASEWORK_BROWSER_RELAY_URL),
       apiKey: cleanEnv(env.CASEWORK_BROWSER_RELAY_API_KEY),
       prewarmEnabled: !/^(?:0|false|no|off)$/i.test(cleanEnv(env.CASEWORK_BROWSER_RELAY_PREWARM_ENABLED) || 'true'),
     },

@@ -107,7 +107,17 @@ function testPool(pool: { query: unknown; connect?: unknown }): JobDeps['pool'] 
 }
 
 function relayConfig(url = '', apiKey = '', prewarmEnabled = true) {
-  return { ...readWorkerConfig({}), browserRelay: { url, apiKey, prewarmEnabled } };
+  const config = readWorkerConfig({
+    DATABASE_URL: 'postgresql://example.test/casework',
+    CASEWORK_OPENCONNECTOR_MCP_URL: 'https://connector.example/mcp',
+    CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME: 'test-token',
+    CASEWORK_BROWSER_RELAY_URL: 'https://relay.example',
+    CASEWORK_BROWSER_RELAY_API_KEY: 'test-key',
+    ZENDESK_BASE_URL: 'https://example.zendesk.com',
+    ZENDESK_EMAIL: 'agent@example.test',
+    ZENDESK_API_TOKEN: 'test-token',
+  });
+  return { ...config, browserRelay: { url, apiKey, prewarmEnabled } };
 }
 
 function testRelay(overrides: Partial<JobDeps['relay']> = {}): JobDeps['relay'] {

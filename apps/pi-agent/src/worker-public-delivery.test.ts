@@ -93,6 +93,10 @@ it.skipIf(!testDatabase)('worker entry recovers a cold pending write and keeps #
       INSERT INTO ticket_states (ticket_id) VALUES (5691);`);
     vi.stubEnv('DATABASE_URL', dbUrl.toString());
     vi.stubEnv('SERVICE_PORT', '0');
+    vi.stubEnv('CASEWORK_OPENCONNECTOR_MCP_URL', 'https://connector.example/mcp');
+    vi.stubEnv('ZENDESK_BASE_URL', 'https://example.zendesk.com');
+    vi.stubEnv('ZENDESK_EMAIL', 'agent@example.test');
+    vi.stubEnv('ZENDESK_API_TOKEN', 'test-token');
     vi.stubEnv('CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME', 'test');
     vi.stubEnv('CASEWORK_BROWSER_RELAY_URL', 'https://relay.example');
     vi.stubEnv('CASEWORK_BROWSER_RELAY_API_KEY', 'test-relay-key');

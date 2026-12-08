@@ -3,7 +3,7 @@ import http from 'node:http';
 import pg from 'pg';
 import { activeModelClaimDelay } from './endpoint-cooldown.js';
 import { startQueueAlerts } from './queue-alerts.js';
-import { loadWorkerEnvironment, readWorkerConfig } from './config.js';
+import { loadWorkerEnvironment, MissingSettingsError, readWorkerConfig } from './config.js';
 import type { CustomTool } from './mcp.js';
 import { createOpenConnectorServiceConfig, discoverOpenConnectorTools, startReadToolDirectoryRefresh } from './openconnector.js';
 import { runPiSupportAgent } from './agent.js';
@@ -22,15 +22,19 @@ import {
 } from './human-handoff.js';
 
 loadWorkerEnvironment();
-const config = readWorkerConfig();
+function startupConfig() {
+  try {
+    return readWorkerConfig();
+  } catch (error) {
+    if (!(error instanceof MissingSettingsError)) throw error;
+    console.error(`[Worker] Fatal: ${error.message}`);
+    process.exit(1);
+  }
+}
+const config = startupConfig();
 
 const WORKER_ID = `pi-agent-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
 const humanAlertTracker = new HumanAlertTracker(30 * 60 * 1000);
-
-if (!config.databaseUrl) {
-  console.error('[Worker] Fatal: DATABASE_URL is required');
-  process.exit(1);
-}
 
 const pool = new pg.Pool({ connectionString: config.databaseUrl });
 
@@ -51,9 +55,6 @@ async function main() {
     console.log(`[Worker] Healthcheck listening on http://0.0.0.0:${config.servicePort}/readyz`);
   });
 
-  if (!config.openConnector.runtimeToken) {
-    throw new Error('CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME is required');
-  }
   if (!config.feishuWebhookUrl) {
     console.warn('[Worker] FEISHU_WEBHOOK_URL is not configured; human takeover and failure alerts are disabled.');
   }
