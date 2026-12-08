@@ -171,16 +171,22 @@ Per job:
    After restart, the successor runs the usual preflight checks, including the
    check for a human request received during shutdown.
 8. **Final check** (inside the live session, before a draft may leave it):
-   reread the ticket under the same rules. Unread messages are added to the
-   session and the draft is revised and reviewed again (at most three
-   revisions); a takeover, assignment, ineligible status or staff reply stops
-   the public reply and keeps the draft in the run record. When revisions run
-   out, the worker records newly observed messages with known identifiers.
+   check for takeover and reread the ticket if automation is still active.
+   The agent returns the final decision with its result. Only `deliver` carries
+   the message cursors and coverage sequence used to request a delivery permit.
+   A `revise` decision feeds unread messages into the session for another draft
+   and review, up to three revisions. A `stop` decision gives the worker the
+   reason to withhold the reply. A monitor stop after review and before dispatch
+   uses the same stop handling. A human request triggers handoff, and assignment
+   or ineligible status preserves the available draft in the run record.
+   When revisions run out, the worker records newly observed messages with
+   known identifiers.
    Before ending an interrupted or already-answered job, or one that exhausted
-   its revisions, the worker checks for unanswered messages under the ticket
-   lock while it still owns the lease. If any remain, it delays an existing
-   queued customer job until at least 10 seconds from now, or queues a job for
-   10 seconds from now if no other customer job is active. A takeover or lost
+   its revisions, the worker calls `ensureSuccessor` to check for unanswered
+   messages under the ticket lock for the current claim. If any remain, it
+   delays an existing queued customer job until at least 10 seconds from now,
+   or queues a job for 10 seconds from now if no other customer job is active.
+   A takeover or lost
    lease stops this work. A queue error fails the job and sends the standard
    failure alert.
 9. **Delivery**:
@@ -189,14 +195,16 @@ Per job:
      in one transaction. The permit stores the reply and cursors under a stable
      delivery ID, including when the job reuses an old `reserved` permit.
      After commit, the worker abandons the permit if the job has been aborted.
-     Otherwise it calls Browser Relay `/send`.
+     Otherwise it calls Browser Relay `/send`. If shutdown supersedes the permit
+     before dispatch and the monitor has no stop reason, the worker records
+     `customer_delivery_superseded` and skips the successor check.
      The ticket remains available for ingress and takeover during the network call.
      The permit is refused while any known unanswered message is missing from
      the draft. If the conversation or its coverage changed, the worker records
      the identified messages it observed and checks for a successor before
      ending the job. A matching receipt commits coverage for the exact messages
-     read and checks for a successor under the same ticket lock, even if the
-     sending worker's lease has ended. To reconcile an interrupted public send,
+     read and applies the same successor rules under the same ticket lock, even
+     if the sending worker's lease has ended. To reconcile an interrupted public send,
      the worker checks Zendesk for the opaque marker on a public
      staff message. Newer customer messages retain their pending state.
      An uncertain outcome pauses automated public replies for that ticket
@@ -204,12 +212,17 @@ Per job:
    - Mention job: an idempotent internal note through the Zendesk API, marked
      `[DIFY_AI_AGENT_DRAFT:<job_id>]` and recorded in
      `internal_draft_deliveries`.
-10. **Outcome**. Every job that ends has a row in `run_records`. The worker
-    records the outcome and any available trace, rounds, tokens, tool calls and
-    delivery result before marking a job `completed`, `awaiting_customer`,
-    `cancelled` or `failed`. Jobs that exhaust their lease attempts or are
-    cancelled during a model quota pause get a minimal record with the status
+10. **Outcome**. Every job the worker ends has a row in `run_records` with
+    its terminal status and any available trace, rounds, tokens, tool calls
+    and delivery result. For a confirmed or uncertain public send, the delivery
+    transaction stores the outcome and the worker adds the trace afterward.
+    Jobs that exhaust their lease attempts or are cancelled during a model
+    quota pause get a minimal record with the status
     and reason in the same transaction. A deferred job gets its record when it ends.
+    The worker records `human_takeover` for an existing handoff and `human_request`
+    when it detects a customer's request for a person. Feishu handoff alerts
+    explain the reason in Chinese. When an exception fails a job, the worker
+    records the exception message.
 
 `FEISHU_WEBHOOK_URL` is optional. When it is unset, alerts are disabled and
 the worker logs a warning at startup.
@@ -233,10 +246,14 @@ The retired `run_events` and `outbox_messages` tables are scheduled for removal 
 ## Admin console
 
 `admin-api` serves the built `admin-web` from its own image together with
-the `/api` routes for run traces (retry, skip, escalate), model settings and
-connection tests, operating mode, safety settings and Feishu tests, the live
-MCP tool catalog, Skills, and live logs. Authentication uses the mounted admin
+the `/api` routes for run traces (`/api/traces`, with retry, skip and escalate
+controls), model settings and connection tests, operating mode, safety settings
+and Feishu tests, the live MCP tool catalog, Skills, and live logs. Authentication uses the mounted admin
 auth file and an internal token used by deployment scripts.
+Run details show known reason codes in the console's selected language
+(Chinese or English), display unknown reasons verbatim and omit empty reasons.
+For historical runs with only outbox delivery data, the trace shows the
+recorded delivery status without a duration.
 `GET /api/deliveries/{delivery_id}` returns the current public delivery status.
 For an uncertain send, open its Zendesk conversation and handle the customer
 messages there. In the run detail, record the public message ID under **Record
