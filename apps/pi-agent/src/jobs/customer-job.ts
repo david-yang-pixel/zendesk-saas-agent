@@ -119,8 +119,6 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     }
   }
   try {
-    if (await completePreviouslySentPublicJob(pool, job, job.lease_owner, job.attempts)) return;
-
     // Guard 1: Has this ticket already been transferred to human in database?
     const isHumanInDb = await isHumanCancelled(pool, job.ticket_id);
     if (isHumanInDb) {

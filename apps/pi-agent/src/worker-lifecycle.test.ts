@@ -230,6 +230,31 @@ it('clears the heartbeat when a duplicate-reply guard cancels before analysis', 
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it('does not look up earlier sends before running the customer guards', async () => {
+  vi.mocked(queue.isHumanCancelled).mockResolvedValue(true);
+  const deps = testDeps({ readTicket: ticketReader(async () => ({})) });
+  const job = claimedJob({ job_id: 'customer', ticket_id: 42 });
+  await runCustomerJob(job, new AbortController(), deps);
+  expect(queue.completePreviouslySentPublicJob).not.toHaveBeenCalled();
+  expect(queue.isHumanCancelled).toHaveBeenCalledExactlyOnceWith(deps.pool, job.ticket_id);
+  expect(queue.isHumanCancelled).toHaveBeenCalledBefore(endJob);
+  expect(deps.pool.query).not.toHaveBeenCalled();
+  expect(queue.loadCustomerCoverage).not.toHaveBeenCalled();
+});
+
+it('still completes the job when the delivery reports it was already sent', async () => {
+  vi.mocked(queue.deliverWithCustomerCoverage).mockResolvedValue({ outcome: 'already_sent', deliveryId: 'd' });
+  const deps = testDeps({
+    readTicket: ticketReader(async () => ({ message: 'Hello' })),
+    runAgent: async opts => ({ reply: 'Hello!', customerReply: 'Hello!', trace: agentTrace(), finalCheck: await opts.finalCheck!([]) }),
+  });
+  const job = claimedJob({ job_id: 'customer', ticket_id: 42 });
+  await runCustomerJob(job, new AbortController(), deps);
+  expect(queue.deliverWithCustomerCoverage).toHaveBeenCalledOnce();
+  expect(queue.completePreviouslySentPublicJob).toHaveBeenCalledExactlyOnceWith(deps.pool, job, job.lease_owner, job.attempts);
+  expect(queue.deliverWithCustomerCoverage).toHaveBeenCalledBefore(queue.completePreviouslySentPublicJob);
+});
+
 it('delivers with the plan returned by the final check without checking again', async () => {
   const cursors = ['zendesk:42'];
   const occurredAt = '2026-12-02T07:24:00Z';
