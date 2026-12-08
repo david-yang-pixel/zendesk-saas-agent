@@ -169,8 +169,15 @@ Per job:
    reread the ticket under the same rules. Unread messages are added to the
    session and the draft is revised and reviewed again (at most three
    revisions); a takeover, assignment, ineligible status or staff reply stops
-   the public reply and keeps the draft in the run record. Input the session
-   could not absorb is requeued as a durable successor.
+   the public reply and keeps the draft in the run record. When revisions run
+   out, the worker records newly observed messages with known identifiers.
+   Before ending an interrupted or already-answered job, or one that exhausted
+   its revisions, the worker checks for unanswered messages under the ticket
+   lock while it still owns the lease. If any remain, it delays an existing
+   queued customer job until at least 10 seconds from now, or queues a job for
+   10 seconds from now if no other customer job is active. A takeover or lost
+   lease stops this work. A queue error fails the job and sends the standard
+   failure alert.
 9. **Delivery**:
    - For a customer job, the worker locks the ticket, checks takeover, lease,
      message coverage and existing deliveries, and writes a `pending` permit
@@ -180,9 +187,11 @@ Per job:
      Otherwise it calls Browser Relay `/send`.
      The ticket remains available for ingress and takeover during the network call.
      The permit is refused while any known unanswered message is missing from
-     the draft. A matching receipt
-     commits coverage for the exact messages read and queues a successor for
-     messages still unanswered. After an
+     the draft. If the conversation or its coverage changed, the worker records
+     the identified messages it observed and checks for a successor before
+     ending the job. A matching receipt commits coverage for the exact messages
+     read and checks for a successor under the same ticket lock, even if the
+     sending worker's lease has ended. After an
      interruption the worker checks Zendesk for the opaque marker on a public
      staff message. Newer customer messages retain their pending state.
      An uncertain outcome pauses automated public replies for that ticket

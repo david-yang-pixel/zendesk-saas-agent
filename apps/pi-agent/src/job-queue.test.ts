@@ -1,7 +1,7 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { claimNextJob, claimPublicDeliveryCheck, confirmPublicDelivery, deferUnconfirmedConversation, deliverWithCustomerCoverage, loadCustomerCoverage, loadInvestigationCheckpoint, recordStaffCoverage, requeueLatestConversation, saveInvestigationCheckpoint, ticketIdFromDatabase } from './job-queue.js';
+import { claimNextJob, claimPublicDeliveryCheck, confirmPublicDelivery, deferUnconfirmedConversation, deliverWithCustomerCoverage, loadCustomerCoverage, loadInvestigationCheckpoint, recordStaffCoverage, ensureSuccessor, saveInvestigationCheckpoint, ticketIdFromDatabase } from './job-queue.js';
 import type { InvestigationDigest } from './investigation-digest.js';
 
 it('normalizes PostgreSQL bigint ticket ids before returning a claimed job', async () => {
@@ -52,118 +52,6 @@ it('rolls back and releases the client when claiming fails', async () => {
   expect(client.release).toHaveBeenCalledOnce();
 });
 
-// Minimal stand-in for the casework tables that enforces the constraints the
-// production incident (#5352) tripped: case_jobs.event_id -> events.event_id,
-// unique case_jobs.event_id, and one queued job per ticket.
-function fakeCaseworkDb(opts: { events?: string[]; jobs?: Record<string, any>[] } = {}) {
-  const events = new Map<string, Record<string, any>>((opts.events ?? []).map(id => [id, { event_id: id }]));
-  const jobs: Record<string, any>[] = (opts.jobs ?? []).map(job => ({ ...job }));
-  const statements: string[] = [];
-  const query = vi.fn(async (sql: string, params: any[] = []) => {
-    statements.push(sql.trim().split(/\s+/).slice(0, 3).join(' '));
-    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql.trim())) return { rows: [], rowCount: 0 };
-    if (sql.includes('SELECT generation, human_cancelled_at')) {
-      return { rows: [{ generation: 3, human_cancelled_at: null }] };
-    }
-    if (sql.includes('SELECT generation, is_operator_mention')) {
-      return { rows: jobs.filter(job => job.job_id === params[0] && job.ticket_id === params[1]) };
-    }
-    if (sql.includes('UPDATE case_jobs') && sql.includes("status = 'queued'")) {
-      const queued = jobs.filter(job => job.ticket_id === params[0] && job.status === 'queued' &&
-        (!sql.includes('NOT is_operator_mention') || !job.is_operator_mention));
-      return { rows: queued.map(job => ({ job_id: job.job_id })), rowCount: queued.length };
-    }
-    if (sql.includes('INSERT INTO events')) {
-      if (events.has(params[0])) return { rows: [], rowCount: 0 };
-      events.set(params[0], { event_id: params[0], ticket_id: params[1], customer_origin: sql.match(/'(internal|customer)'/)?.[1] });
-      return { rows: [], rowCount: 1 };
-    }
-    if (sql.includes('INSERT INTO case_jobs')) {
-      const [jobId, sessionId, eventId, expectedEventId, previousJobId] = params;
-      if (!events.has(eventId)) {
-        throw new Error('insert or update on table "case_jobs" violates foreign key constraint "case_jobs_event_id_fkey"');
-      }
-      if (jobs.some(job => job.event_id === eventId)) {
-        throw new Error('duplicate key value violates unique constraint "uq_case_jobs_event_id"');
-      }
-      const previous = jobs.find(job => job.job_id === previousJobId);
-      if (!previous) return { rows: [], rowCount: 0 };
-      const job = { ...previous, job_id: jobId, session_id: sessionId, event_id: eventId,
-        expected_event_id: expectedEventId, status: 'queued', attempts: 0 };
-      jobs.push(job);
-      return { rows: [{ job_id: jobId }], rowCount: 1 };
-    }
-    throw new Error(`unexpected SQL in fake casework db: ${sql}`);
-  });
-  const client = { query, release: vi.fn() };
-  return { events, jobs, statements, client, pool: { connect: vi.fn(async () => client), query } };
-}
-
-const interceptedJob = {
-  job_id: '880b1790-intercepted', ticket_id: 5352, generation: 3,
-  event_id: 'webhook-uuid-1', expected_event_id: 'webhook-uuid-1', status: 'running',
-  config_revision: 'rev-42', root_model_config_id: 'root-model', child_model_config_ids: ['child'],
-  model_digest: 'md', skill_digest: 'sd', tool_digest: 'td',
-};
-
-it('requeues an intercepted conversation against a recorded local event, not the Zendesk comment id', async () => {
-  // Zendesk already shows the new customer comment, but ingress has not
-  // recorded its webhook yet, so no local event row exists for it.
-  const db = fakeCaseworkDb({ events: ['webhook-uuid-1'], jobs: [interceptedJob] });
-  const result = await requeueLatestConversation(db.pool as any, {
-    job: interceptedJob, latestZendeskEventId: '41234567890', reason: 'new customer message',
-  });
-
-  expect(result.outcome).toBe('created');
-  const successor = db.jobs.find(job => job.job_id === result.jobId)!;
-  expect(successor).toMatchObject({
-    status: 'queued', ticket_id: 5352, generation: 3,
-    expected_event_id: '41234567890',
-    config_revision: 'rev-42', root_model_config_id: 'root-model', model_digest: 'md',
-  });
-  expect(successor.event_id).not.toBe('41234567890');
-  expect(db.events.get(successor.event_id)).toMatchObject({ ticket_id: 5352, customer_origin: 'internal' });
-  expect(db.client.query).toHaveBeenLastCalledWith('COMMIT');
-  expect(db.client.release).toHaveBeenCalledOnce();
-});
-
-it('reuses an already queued successor instead of inserting a second job', async () => {
-  const queued = { ...interceptedJob, job_id: 'ingress-queued', event_id: 'webhook-uuid-2', status: 'queued' };
-  const db = fakeCaseworkDb({ events: ['webhook-uuid-1', 'webhook-uuid-2'], jobs: [interceptedJob, queued] });
-  const result = await requeueLatestConversation(db.pool as any, {
-    job: interceptedJob, latestZendeskEventId: '41234567890', reason: 'new customer message',
-  });
-  expect(result).toEqual({ outcome: 'coalesced', jobId: 'ingress-queued' });
-  expect(db.jobs).toHaveLength(2);
-  expect(db.events.size).toBe(2);
-  expect(db.client.query).toHaveBeenLastCalledWith('COMMIT');
-});
-
-it('does not coalesce a customer requeue into an operator mention', async () => {
-  const mention = { ...interceptedJob, job_id: 'mention-job', event_id: 'mention:1', status: 'queued', is_operator_mention: true };
-  const db = fakeCaseworkDb({ events: [interceptedJob.event_id, mention.event_id], jobs: [interceptedJob, mention] });
-  const result = await requeueLatestConversation(db.pool as any, { job: interceptedJob, reason: 'new question' });
-  expect(result.outcome).toBe('created');
-  expect(db.jobs.find(job => job.job_id === mention.job_id)).toEqual(mention);
-});
-
-it('records a distinct event each time the same job is intercepted again', async () => {
-  const db = fakeCaseworkDb({ events: ['webhook-uuid-1'], jobs: [interceptedJob] });
-  const first = await requeueLatestConversation(db.pool as any, { job: interceptedJob, reason: 'first' });
-  db.jobs.find(job => job.job_id === first.jobId)!.status = 'cancelled';
-  const second = await requeueLatestConversation(db.pool as any, { job: interceptedJob, reason: 'second' });
-  expect(second.outcome).toBe('created');
-  expect(second.jobId).not.toBe(first.jobId);
-});
-
-it('rolls back the requeue when the intercepted job row is gone', async () => {
-  const db = fakeCaseworkDb({ events: [], jobs: [] });
-  await expect(requeueLatestConversation(db.pool as any, { job: interceptedJob, reason: 'gone' }))
-    .rejects.toThrow('not found');
-  expect(db.client.query).toHaveBeenLastCalledWith('ROLLBACK');
-  expect(db.client.release).toHaveBeenCalledOnce();
-});
-
 describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message coverage', () => {
   const pool = new pg.Pool({ connectionString: process.env.TEST_DATABASE_URL?.replace(/^postgresql\+\w+:\/\//, 'postgresql://') });
   const ticketIds: number[] = [];
@@ -205,7 +93,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     return { job_id: jobId, ticket_id: ticketId };
   }
 
-  async function admitMessage(ticketId: number, cursor: string) {
+  async function admitMessage(ticketId: number, cursor: string | null) {
     await pool.query(`
       WITH next_sequence AS (
         UPDATE ticket_states SET latest_customer_seq = latest_customer_seq + 1
@@ -220,6 +108,138 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
   async function state(ticketId: number) {
     return (await pool.query('SELECT * FROM ticket_states WHERE ticket_id = $1', [ticketId])).rows[0];
   }
+
+  const successorOptions = { reason: 'new message', lease: { workerId, attempt: 1 } };
+
+  async function queuedCustomers(ticketId: number) {
+    return (await pool.query(
+      "SELECT job_id FROM case_jobs WHERE ticket_id = $1 AND status = 'queued' AND NOT is_operator_mention", [ticketId],
+    )).rows;
+  }
+
+  it('ensureSuccessor queues a successor 10 seconds out for an unanswered message', async () => {
+    const ticketId = await createTicket();
+    const source = await addJob(ticketId, 'running');
+    await admitMessage(ticketId, 'zendesk:first');
+    await admitMessage(ticketId, 'zendesk:second');
+    const id = await ensureSuccessor(pool, source, successorOptions);
+    const { rows } = await pool.query(
+      `SELECT job.expected_event_id, job.config_revision, job.root_model_config_id, job.model_digest,
+         job.available_at - NOW() BETWEEN interval '9 seconds' AND interval '11 seconds' AS delayed,
+         event.event_id, event.customer_origin, event.payload
+       FROM case_jobs AS job JOIN events AS event ON event.event_id = job.event_id
+       WHERE job.job_id = $1`, [id],
+    );
+    expect(rows).toEqual([{ expected_event_id: 'zendesk:first', config_revision: 'test', root_model_config_id: 'test',
+      model_digest: 'test', delayed: true, event_id: expect.stringMatching(/^requeue:/), customer_origin: 'internal',
+      payload: { source_job_id: source.job_id, reason: successorOptions.reason } }]);
+  });
+
+  it('ensureSuccessor coalesces with a queued customer job instead of inserting a second one', async () => {
+    const ticketId = await createTicket();
+    const source = await addJob(ticketId, 'running');
+    const queued = await addJob(ticketId, 'queued');
+    await pool.query('UPDATE case_jobs SET generation = 2 WHERE job_id = $1', [queued.job_id]);
+    await admitMessage(ticketId, 'zendesk:pending');
+    const before = (await pool.query('SELECT NOW() AS started')).rows[0].started;
+    expect(await ensureSuccessor(pool, source, successorOptions)).toBe(queued.job_id);
+    expect(await queuedCustomers(ticketId)).toEqual([{ job_id: queued.job_id }]);
+    const { rows } = await pool.query("SELECT available_at >= $2::timestamptz + interval '10 seconds' AS delayed FROM case_jobs WHERE job_id = $1", [queued.job_id, before]);
+    expect(rows[0].delayed).toBe(true);
+  });
+
+  it('coalesces if another writer takes the queued slot during successor insertion', async () => {
+    const ticketId = await createTicket();
+    const source = await addJob(ticketId, 'running');
+    const other = await addJob(ticketId, 'queued');
+    await pool.query("UPDATE case_jobs SET status = 'cancelled' WHERE job_id = $1", [other.job_id]);
+    await admitMessage(ticketId, 'zendesk:pending');
+
+    const client = await pool.connect();
+    const query = client.query.bind(client);
+    const intercepted = vi.spyOn(client, 'query').mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.includes('INSERT INTO case_jobs')) {
+        await pool.query("UPDATE case_jobs SET status = 'queued' WHERE job_id = $1", [other.job_id]);
+      }
+      return query(sql, params);
+    });
+    try {
+      const connection = { connect: async () => client } as unknown as pg.Pool;
+      expect(await ensureSuccessor(connection, source, successorOptions)).toBe(other.job_id);
+    } finally {
+      intercepted.mockRestore();
+    }
+    expect(await queuedCustomers(ticketId)).toEqual([{ job_id: other.job_id }]);
+    const events = await pool.query("SELECT event_id FROM events WHERE ticket_id = $1 AND event_type = 'requeue_after_interception'", [ticketId]);
+    expect(events.rows).toEqual([]);
+  });
+
+  it('ensureSuccessor records observed messages and queues for them', async () => {
+    const ticketId = await createTicket();
+    const source = await addJob(ticketId, 'running');
+    const id = await ensureSuccessor(pool, source, { ...successorOptions, observed: [{ cursors: [] }, { cursors: ['zendesk:observed'] }] });
+    expect(await queuedCustomers(ticketId)).toEqual([{ job_id: id }]);
+    expect((await pool.query("SELECT message_id FROM events WHERE ticket_id = $1 AND event_type = 'customer.observed'", [ticketId])).rows)
+      .toEqual([{ message_id: 'zendesk:observed' }]);
+  });
+
+  it('ensureSuccessor queues nothing when every message is answered', async () => {
+    const ticketId = await createTicket();
+    const source = await addJob(ticketId, 'running');
+    await admitMessage(ticketId, 'zendesk:answered');
+    await recordStaffCoverage(pool, ticketId, ['zendesk:answered']);
+    expect(await ensureSuccessor(pool, source, { ...successorOptions, observed: [{ cursors: ['zendesk:answered'] }] })).toBeNull();
+    expect(await queuedCustomers(ticketId)).toEqual([]);
+  });
+
+  it('ensureSuccessor queues nothing after a takeover', async () => {
+    const ticketId = await createTicket();
+    const source = await addJob(ticketId, 'running');
+    await admitMessage(ticketId, 'zendesk:pending');
+    await pool.query('UPDATE ticket_states SET human_cancelled_at = NOW() WHERE ticket_id = $1', [ticketId]);
+    expect(await ensureSuccessor(pool, source, { ...successorOptions, observed: [{ cursors: ['zendesk:late'] }] })).toBeNull();
+    expect(await queuedCustomers(ticketId)).toEqual([]);
+    expect((await state(ticketId)).latest_customer_seq).toBe('1');
+  });
+
+  it('ensureSuccessor with a lease queues nothing once the source job lost it', async () => {
+    const ticketId = await createTicket();
+    const source = await addJob(ticketId, 'running');
+    await pool.query("UPDATE case_jobs SET lease_owner = 'new-owner' WHERE job_id = $1", [source.job_id]);
+    expect(await ensureSuccessor(pool, source, { ...successorOptions, observed: [{ cursors: ['zendesk:late'] }] })).toBeNull();
+    expect(await queuedCustomers(ticketId)).toEqual([]);
+    expect((await state(ticketId)).latest_customer_seq).toBe('0');
+  });
+
+  it('ensureSuccessor ignores the source job itself when looking for active jobs', async () => {
+    const ticketId = await createTicket();
+    const source = await addJob(ticketId, 'running');
+    await admitMessage(ticketId, null);
+    const first = await ensureSuccessor(pool, source, successorOptions);
+    await pool.query("UPDATE case_jobs SET status = 'cancelled' WHERE job_id = $1", [first]);
+    const second = await ensureSuccessor(pool, source, successorOptions);
+    const { rows } = await pool.query('SELECT event_id, expected_event_id FROM case_jobs WHERE job_id = ANY($1)', [[first, second]]);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].event_id).not.toBe(rows[1].event_id);
+    for (const row of rows) expect(row.expected_event_id).toBe(row.event_id);
+  });
+
+  it('ensureSuccessor queues nothing while another customer job is running', async () => {
+    const ticketId = await createTicket();
+    const source = await addJob(ticketId, 'running');
+    await addJob(ticketId, 'running');
+    await admitMessage(ticketId, 'zendesk:pending');
+    expect(await ensureSuccessor(pool, source, successorOptions)).toBeNull();
+    expect(await queuedCustomers(ticketId)).toEqual([]);
+  });
+
+  it('rolls back observed messages when the source job for a new successor is missing', async () => {
+    const ticketId = await createTicket();
+    const missing = { job_id: randomUUID(), ticket_id: ticketId };
+    await expect(ensureSuccessor(pool, missing, { reason: 'gone', observed: [{ cursors: ['zendesk:pending'] }] })).rejects.toThrow();
+    expect((await state(ticketId)).latest_customer_seq).toBe('0');
+    expect(await queuedCustomers(ticketId)).toEqual([]);
+  });
 
   it('keeps a job claimable after repeated delays in Zendesk history visibility', async () => {
     const ticketId = await createTicket();
@@ -258,6 +278,7 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     const coverage = await loadCustomerCoverage(pool, ticketId);
     expect(coverage.pending).toEqual([{ seq: 2n, cursor: 'messaging:after-read' }]);
     expect(coverage.coveredCursors).toEqual(new Set(['messaging:read', 'zendesk:history-read-id']));
+    expect(await queuedCustomers(ticketId)).toHaveLength(1);
     expect((await pool.query('SELECT status FROM case_jobs WHERE job_id = $1', [mention.job_id])).rows[0].status).toBe('queued');
   });
 
@@ -427,13 +448,13 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     const ticketId = await createTicket();
     const running = await addJob(ticketId, 'running');
     const mention = await addJob(ticketId, 'queued', true);
-    const results = await Promise.all(['a', 'b'].map(id => requeueLatestConversation(pool, {
-      job: running, reason: 'new', lease: { workerId, attempt: 1 },
-      observedCustomers: [{ cursors: [`messaging:${id}`] }],
+    const results = await Promise.all(['a', 'b'].map(id => ensureSuccessor(pool, running, {
+      ...successorOptions, observed: [{ cursors: [`messaging:${id}`] }],
     })));
-    expect(results.map(result => result.outcome).sort()).toEqual(['coalesced', 'created']);
-    expect(results[0].jobId).toBe(results[1].jobId);
-    expect(results[0].jobId).not.toBe(mention.job_id);
+    expect(results[0]).toBeTruthy();
+    expect(results[0]).toBe(results[1]);
+    expect(results[0]).not.toBe(mention.job_id);
+    expect(await queuedCustomers(ticketId)).toEqual([{ job_id: results[0] }]);
     expect((await loadCustomerCoverage(pool, ticketId)).pendingCursors).toEqual(new Set(['messaging:a', 'messaging:b']));
   });
 

@@ -24,8 +24,7 @@ vi.mock('./job-queue.js', async () => {
     loadCustomerCoverage: vi.fn(actual.loadCustomerCoverage),
     loadInvestigationCheckpoint: vi.fn(),
     recordStaffCoverage: vi.fn(),
-    requeueLatestConversation: vi.fn(actual.requeueLatestConversation),
-    requeuePendingCustomerMessages: vi.fn(),
+    ensureSuccessor: vi.fn(),
     saveInvestigationCheckpoint: vi.fn(),
   };
 });
@@ -87,7 +86,7 @@ beforeEach(() => {
   vi.mocked(queue.isHumanCancelled).mockResolvedValue(false);
   vi.mocked(queue.completePreviouslySentPublicJob).mockResolvedValue(false);
   vi.mocked(queue.deferUnconfirmedConversation).mockResolvedValue(false);
-  vi.mocked(queue.requeuePendingCustomerMessages).mockResolvedValue(null);
+  vi.mocked(queue.ensureSuccessor).mockResolvedValue(null);
   vi.mocked(queue.loadInvestigationCheckpoint).mockResolvedValue(null);
   vi.mocked(queue.saveInvestigationCheckpoint).mockResolvedValue(true);
   vi.mocked(cooldown.modelEndpointKey).mockReturnValue('test-endpoint');
@@ -374,40 +373,6 @@ it('does not treat an explicit public-reply request inside an operator mention a
   expect(vi.getTimerCount()).toBe(0);
 });
 
-// Enforces case_jobs.event_id -> events.event_id like production, which is
-// exactly the constraint ticket #5352 violated on requeue.
-function fkEnforcingPool(knownEvents: string[], runningJob: Record<string, unknown>) {
-  const events = new Set(knownEvents);
-  const jobs: Record<string, any>[] = [{ ...runningJob, status: 'running' }];
-  const query = vi.fn(async (sql: string, params: any[] = []) => {
-    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(sql.trim())) return { rows: [], rowCount: 0 };
-    if (sql.includes('SELECT generation, human_cancelled_at')) {
-      return { rows: [{ generation: runningJob.generation, human_cancelled_at: null }] };
-    }
-    if (sql.includes('SELECT generation, is_operator_mention')) {
-      return { rows: [{ ...runningJob, status: 'running', lease_owner: 'worker-test' }] };
-    }
-    if (sql.includes('INSERT INTO events')) {
-      events.add(params[0]);
-      return { rows: [], rowCount: 1 };
-    }
-    if (sql.includes('INSERT INTO case_jobs')) {
-      const eventId = params[2];
-      if (!events.has(eventId)) {
-        throw new Error('insert or update on table "case_jobs" violates foreign key constraint "case_jobs_event_id_fkey"');
-      }
-      jobs.push({ job_id: params[0], event_id: eventId, expected_event_id: params[3], ticket_id: runningJob.ticket_id, status: 'queued' });
-      return { rows: [{ job_id: params[0] }], rowCount: 1 };
-    }
-    if (sql.includes('UPDATE case_jobs') && sql.includes("status = 'queued'")) {
-      const queued = jobs.filter(job => job.status === 'queued');
-      return { rows: queued.map(job => ({ job_id: job.job_id })), rowCount: queued.length };
-    }
-    return { rows: [], rowCount: 0 };
-  });
-  return { events, jobs, pool: { query, connect: async () => ({ query, release: () => {} }) } };
-}
-
 const ticket5352Job = { job_id: '880b1790-test', ticket_id: 5352, generation: 1, attempts: 1, lease_owner: 'worker-test', event_id: 'webhook-uuid-1', expected_event_id: 'webhook-uuid-1' };
 const firstQuestion = { cursors: ['zendesk:41230000001'], text: 'first question', attachments: [], requestsHuman: false };
 const followUp = { cursors: ['zendesk:41230000002'], text: 'Conversation with n77 follow-up', attachments: [], requestsHuman: false };
@@ -418,7 +383,6 @@ const afterReasoning = { isAlreadyAnswered: false, hasRequestedHuman: false, mes
   readCustomerMessages: [{ cursors: firstQuestion.cursors }, { cursors: followUp.cursors }], unrepliedMessages: [firstQuestion, followUp] };
 
 function interceptionHarness(overrides: Partial<JobDeps> = {}) {
-  const db = fkEnforcingPool(['webhook-uuid-1'], ticket5352Job);
   const spies = {
     sendAlert: vi.fn(), sendBrowserRelay: vi.fn(),
   };
@@ -426,7 +390,6 @@ function interceptionHarness(overrides: Partial<JobDeps> = {}) {
     .mockResolvedValueOnce(beforeReasoning)
     .mockResolvedValue(afterReasoning);
   const deps = testDeps({
-    pool: testPool(db.pool),
     readTicket: ticketReader(getTicketDetails),
     runAgent: async opts => ({ finalCheck: await opts.finalCheck!([]), reply: 'stale reply', customerReply: 'stale reply', trace: agentTrace('stale reply') }),
     sendAlert: spies.sendAlert,
@@ -434,7 +397,7 @@ function interceptionHarness(overrides: Partial<JobDeps> = {}) {
     relay: testRelay({ send: spies.sendBrowserRelay }),
     ...overrides,
   });
-  return { db, deps, ...spies };
+  return { deps, ...spies };
 }
 
 function expectCancelledNotFailed(h: ReturnType<typeof interceptionHarness>) {
@@ -456,82 +419,65 @@ it('ticket #5352: pre-delivery interception requeues against a recorded event an
     await runCustomerJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
     expectCancelledNotFailed(h);
     expect(h.sendAlert).not.toHaveBeenCalled();
-    const successor = h.db.jobs.find(job => job.status === 'queued');
-    expect(successor).toBeDefined();
-    expect(h.db.events.has(successor!.event_id)).toBe(true);
-    expect(successor!.event_id).not.toBe('zendesk:41230000002');
-    expect(successor!.expected_event_id).toBe('zendesk:41230000002');
+    expect(queue.ensureSuccessor).toHaveBeenCalledWith(h.deps.pool, claimedJob(ticket5352Job), {
+      reason: 'customer_conversation_changed_during_processing', observed: afterReasoning.readCustomerMessages,
+      lease: { workerId: 'worker-test', attempt: 1 },
+    });
   } finally { warn.mockRestore(); log.mockRestore(); }
 });
 
-function failingRequeueHarness() {
-  vi.mocked(queue.requeueLatestConversation).mockRejectedValue(new Error('connection terminated'));
+it('fails the job with the standard failure alert when the successor cannot be queued', async () => {
+  vi.useFakeTimers();
   const h = interceptionHarness();
-  // Also fail any direct INSERT so a requeue that bypasses the helper fails too.
-  const query = h.db.pool.query;
-  h.db.pool.query = vi.fn(async (sql: string, params?: any[]) => {
-    if (sql.includes('INSERT INTO case_jobs')) throw new Error('connection terminated');
-    return query(sql, params);
+  const job = claimedJob(ticket5352Job);
+  vi.mocked(queue.ensureSuccessor).mockRejectedValue(new Error('connection terminated'));
+  await runCustomerJob(job, new AbortController(), h.deps);
+  expect(recordRun).toHaveBeenCalledOnce();
+  expect(recordRun).toHaveBeenCalledWith(h.deps.pool, job, expect.objectContaining({ status: 'failed', reason: 'connection terminated' }));
+  expect(endJob).toHaveBeenCalledOnce();
+  expect(endJob).toHaveBeenCalledWith(h.deps.pool, job, 'failed', 'connection terminated');
+  expect(h.sendAlert).toHaveBeenCalledOnce();
+  expect(h.sendAlert).toHaveBeenCalledWith(expect.objectContaining({ title: '🚨 Dify 工单投递/处理失败警告', reason: 'connection terminated' }));
+  expect(h.sendBrowserRelay).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each([
+  ['revision limit', 'customer_conversation_changed_during_processing'],
+  ['new_customer_message', 'customer_conversation_changed_before_delivery'],
+  ['customer_message_already_answered', 'customer_message_already_answered'],
+])('queues the successor before ending the job (%s)', async (scenario, reason) => {
+  const h = interceptionHarness();
+  if (scenario === 'new_customer_message') {
+    h.deps.readTicket = ticketReader(async () => beforeReasoning);
+    vi.mocked(queue.deliverWithCustomerCoverage).mockResolvedValue({ outcome: 'new_customer_message' });
+  } else if (scenario === 'customer_message_already_answered') {
+    h.deps.readTicket = ticketReader(vi.fn().mockResolvedValueOnce(beforeReasoning).mockResolvedValue({ unrepliedMessages: [] }));
+  }
+  const job = claimedJob(ticket5352Job);
+  await runCustomerJob(job, new AbortController(), h.deps);
+  expect(queue.ensureSuccessor).toHaveBeenCalledOnce();
+  expect(queue.ensureSuccessor).toHaveBeenCalledWith(h.deps.pool, job, expect.objectContaining({ reason, lease: { workerId: 'worker-test', attempt: 1 } }));
+  expect(endJob).toHaveBeenCalledWith(h.deps.pool, job, 'cancelled', reason);
+  expect(vi.mocked(queue.ensureSuccessor).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(endJob).mock.invocationCallOrder[0]);
+});
+
+it('queues observed messages after an in-flight abort for a new customer message and stays cancelled', async () => {
+  vi.useFakeTimers();
+  const abortController = new AbortController();
+  const h = interceptionHarness({
+    runAgent: async () => {
+      abortController.abort();
+      const err = new Error('aborted'); err.name = 'AbortError'; throw err;
+    },
   });
-  return h;
-}
-
-it('keeps an intercepted job cancelled and sends only a low-priority requeue alert when the requeue fails', async () => {
-  vi.useFakeTimers();
-  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-  try {
-    const h = failingRequeueHarness();
-    await runCustomerJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
-    expectCancelledNotFailed(h);
-    expect(endsWithStatus('cancelled')[0]?.[3]).toContain('connection terminated');
-    expect(h.sendAlert).toHaveBeenCalledOnce();
-    const [alert] = h.sendAlert.mock.calls[0]!;
-    expect(alert).toMatchObject({
-      title: 'ℹ️ Dify 工单重新排队失败提醒（低优先级）',
-      ticketId: 5352,
-      reason: 'connection terminated',
-      customerMessage: 'Conversation with n77 follow-up',
-    });
-    expect(alert.status).toContain('已取消');
-    expect(alert).not.toHaveProperty('draftReply');
-  } finally { warn.mockRestore(); error.mockRestore(); log.mockRestore(); }
-});
-
-it('still cancels the intercepted job when the requeue alert itself throws', async () => {
-  vi.useFakeTimers();
-  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-  try {
-    const h = failingRequeueHarness();
-    h.sendAlert.mockRejectedValue(new Error('feishu down'));
-    await runCustomerJob(claimedJob(ticket5352Job), new AbortController(), h.deps);
-    expectCancelledNotFailed(h);
-    expect(h.sendAlert).toHaveBeenCalledOnce();
-  } finally { warn.mockRestore(); error.mockRestore(); log.mockRestore(); }
-});
-
-it('in-flight abort for a new customer message requeues against a recorded event and stays cancelled', async () => {
-  vi.useFakeTimers();
-  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-  try {
-    const abortController = new AbortController();
-    const h = interceptionHarness({
-      runAgent: async () => {
-        abortController.abort();
-        const err = new Error('aborted'); err.name = 'AbortError'; throw err;
-      },
-    });
-    await runCustomerJob(claimedJob(ticket5352Job), abortController, h.deps);
-    expectCancelledNotFailed(h);
-    expect(h.sendAlert).not.toHaveBeenCalled();
-    const successor = h.db.jobs.find(job => job.status === 'queued');
-    expect(successor).toBeDefined();
-    expect(h.db.events.has(successor!.event_id)).toBe(true);
-  } finally { warn.mockRestore(); log.mockRestore(); }
+  await runCustomerJob(claimedJob(ticket5352Job), abortController, h.deps);
+  expectCancelledNotFailed(h);
+  expect(h.sendAlert).not.toHaveBeenCalled();
+  expect(queue.ensureSuccessor).toHaveBeenCalledWith(h.deps.pool, claimedJob(ticket5352Job), {
+    reason: 'customer_conversation_changed_during_processing', observed: afterReasoning.readCustomerMessages,
+    lease: { workerId: 'worker-test', attempt: 1 },
+  });
 });
 
 it('hands a human request found by the worker to the handoff queue and cancels the job', async () => {

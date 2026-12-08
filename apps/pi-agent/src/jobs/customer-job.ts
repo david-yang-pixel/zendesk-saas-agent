@@ -2,9 +2,9 @@ import { describeReadToolDirectory } from '../openconnector.js';
 import { detectCustomerLanguage } from '../reply-policy.js';
 import type { InvestigationDigest } from '../investigation-digest.js';
 import {
-  completePreviouslySentPublicJob, deferUnconfirmedConversation, deliverWithCustomerCoverage, isHumanCancelled,
+  completePreviouslySentPublicJob, deferUnconfirmedConversation, deliverWithCustomerCoverage, ensureSuccessor, isHumanCancelled,
   loadCustomerCoverage, loadInvestigationCheckpoint, recordStaffCoverage,
-  requeueLatestConversation, requeuePendingCustomerMessages, saveInvestigationCheckpoint,
+  saveInvestigationCheckpoint,
 } from '../job-queue.js';
 import { recordWorkerHandoff } from '../human-handoff.js';
 import { RelayPrewarm } from '../relay-prewarm.js';
@@ -82,42 +82,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     },
   });
 
-  // The job is cancelled once a newer customer message is seen; queueing the
-  // successor is follow-up work. If it fails, the run is still cancelled (not
-  // failed), the reason says why the successor is missing, and a low-priority
-  // alert (not the failure alert) is sent; ingress still queues a job when it
-  // records that customer message.
-  async function requeueAfterInterception(
-    latest: { lastEventId?: string; message?: string; readCustomerMessages?: TicketRead['readCustomerMessages'] },
-    interceptReason: string,
-  ): Promise<string> {
-    try {
-      const requeued = await requeueLatestConversation(pool, {
-        job,
-        latestZendeskEventId: latest.lastEventId,
-        observedCustomers: latest.readCustomerMessages,
-        lease: { workerId: job.lease_owner, attempt: job.attempts },
-        reason: interceptReason,
-      });
-      console.log(`[Worker] Requeued ticket #${job.ticket_id} as job ${requeued.jobId} (${requeued.outcome}) after intercepting job ${job.job_id}.`);
-      return interceptReason;
-    } catch (requeueErr: any) {
-      console.error(`[Worker] Failed to requeue ticket #${job.ticket_id} after intercepting job ${job.job_id}:`, requeueErr.message);
-      try {
-        await deps.sendAlert({
-          title: 'ℹ️ Dify 工单重新排队失败提醒（低优先级）',
-          ticketId: job.ticket_id,
-          status: '旧答复已取消（未发送），自动重新排队失败',
-          reason: requeueErr.message,
-          customerMessage: latest.message ? latest.message.slice(0, 500) : undefined,
-          note: '客户在 AI 推理期间发送了新消息，旧答复已作废。ingress 记录该消息后通常会自动排队处理；如稍后仍无 AI 回复，请人工跟进。',
-        });
-      } catch (alertErr: any) {
-        console.warn(`[Worker] Failed to send requeue alert for ticket #${job.ticket_id}:`, alertErr.message);
-      }
-      return `${interceptReason}（重新排队失败：${requeueErr.message}）`;
-    }
-  }
+  const lease = { workerId: job.lease_owner, attempt: job.attempts };
   try {
     // Guard 1: Has this ticket already been transferred to human in database?
     const isHumanInDb = await isHumanCancelled(pool, job.ticket_id);
@@ -162,7 +127,9 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
         await recordRun(pool, job, { status, startedAt, trace: null, delivery: null });
         await endJob(pool, job, status);
       } else {
-        if (reason !== 'customer_message_already_answered') {
+        if (reason === 'customer_message_already_answered') {
+          await ensureSuccessor(pool, job, { reason, lease });
+        } else {
           await recordRun(pool, job, { status, startedAt, trace: null, delivery: null, reason });
         }
         await endJob(pool, job, status, reason);
@@ -174,11 +141,6 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       details: initialDetails, coverage, abortController, onStop: reason => { void prewarm.release(reason); },
     });
     stopMonitor = startRunMonitor(state, deps, abortController.signal);
-
-    async function keepSuccessor(reason: string) {
-      await requeuePendingCustomerMessages(pool, job, reason)
-        .catch(error => console.warn(`[Worker] Could not keep a successor for ticket #${job.ticket_id}:`, error.message));
-    }
 
     async function postponeUntilVerified(reason: string): Promise<void> {
       if (!await deferUnconfirmedConversation(pool, job, job.lease_owner, job.attempts, reason)) {
@@ -196,6 +158,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
         if (await handOffToHuman(deps, job, details ?? state.latestDetails, humanReason) === 'superseded') return;
         reason = humanReason;
       }
+      if (reason === 'customer_message_already_answered') await ensureSuccessor(pool, job, { reason, lease });
       await recordRun(pool, job, {
         status: 'cancelled',
         startedAt, trace, delivery: null, reason,
@@ -203,7 +166,6 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
         ...(draft && (reason === 'ticket_assigned_to_human' || reason === 'ticket_status_ineligible') ? { internalDraft: draft } : {}),
       });
       await endJob(pool, job, 'cancelled', reason);
-      if (reason === 'customer_message_already_answered') await keepSuccessor(reason);
     }
 
     let agentResult: Awaited<ReturnType<typeof deps.runAgent>>;
@@ -284,9 +246,8 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
             const changed = freshDetails.lastEventId !== initialDetails.lastEventId ||
               freshDetails.message !== initialDetails.message || freshCoverage.pending.some(({ seq, cursor }) =>
                 seq > coverage.latestSeq && (!cursor || !state.contextCursors.has(cursor)));
-            const reason = changed
-              ? await requeueAfterInterception(freshDetails, 'customer_conversation_changed_during_processing')
-              : 'processing_interrupted';
+            const reason = changed ? 'customer_conversation_changed_during_processing' : 'processing_interrupted';
+            await ensureSuccessor(pool, job, { reason, lease, observed: changed ? freshDetails.readCustomerMessages : undefined });
             await recordRun(pool, job, {
               status: 'cancelled',
               startedAt,
@@ -295,8 +256,6 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
               reason,
             });
             await endJob(pool, job, 'cancelled', reason);
-            // A shutdown must not strand admitted messages without a queued job.
-            if (reason === 'processing_interrupted') await keepSuccessor(reason);
             return;
           }
         }
@@ -313,16 +272,15 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
       return;
     }
     if (decision?.action !== 'deliver' || abortController.signal.aborted) {
-      const interceptReason = decision?.action === 'revise'
-        ? await requeueAfterInterception(state.latestDetails, 'customer_conversation_changed_during_processing')
-        : 'processing_interrupted';
+      const revise = decision?.action === 'revise';
+      const interceptReason = revise ? 'customer_conversation_changed_during_processing' : 'processing_interrupted';
+      await ensureSuccessor(pool, job, { reason: interceptReason, lease, observed: revise ? state.latestDetails.readCustomerMessages : undefined });
       await recordRun(pool, job, {
         status: 'cancelled',
         startedAt, trace: agentResult.trace, delivery: null,
         reason: interceptReason,
       });
       await endJob(pool, job, 'cancelled', interceptReason);
-      if (interceptReason === 'processing_interrupted') await keepSuccessor(interceptReason);
       return;
     }
 
@@ -356,8 +314,9 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     if (delivered.outcome !== 'delivered') {
       let reason = 'customer_delivery_superseded';
       if (delivered.outcome === 'new_customer_message' || delivered.outcome === 'already_covered') {
-        reason = await requeueAfterInterception(state.latestDetails, delivered.outcome === 'new_customer_message'
-          ? 'customer_conversation_changed_before_delivery' : 'customer_coverage_changed_before_delivery');
+        reason = delivered.outcome === 'new_customer_message'
+          ? 'customer_conversation_changed_before_delivery' : 'customer_coverage_changed_before_delivery';
+        await ensureSuccessor(pool, job, { reason, lease, observed: state.latestDetails.readCustomerMessages });
       }
       if (delivered.outcome === 'unidentified_messages') reason = 'customer_message_identity_unconfirmed';
       await recordRun(pool, job, {

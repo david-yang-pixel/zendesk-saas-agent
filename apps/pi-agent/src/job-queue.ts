@@ -223,132 +223,81 @@ export async function deferUnconfirmedConversation(pool: pg.Pool, job: TicketJob
   }
 }
 
-export interface RequeueResult {
-  outcome: 'created' | 'coalesced' | 'superseded';
-  jobId: string;
+export interface SuccessorOptions {
+  reason: string;
+  observed?: ReadCustomerMessage[];
+  lease?: { workerId: string; attempt: number };
 }
 
-/** Preserve the local event FK and serialize with webhook admission and takeover. */
-export async function requeueLatestConversation(
-  pool: pg.Pool,
-  opts: {
-    job: TicketJob;
-    latestZendeskEventId?: string;
-    observedCustomers?: ReadCustomerMessage[];
-    reason: string;
-    debounceSeconds?: number;
-    lease?: { workerId: string; attempt: number };
-  },
-): Promise<RequeueResult> {
-  const debounce = `${opts.debounceSeconds ?? 10} seconds`;
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const ticket = await lockTicket(client, opts.job.ticket_id);
-    const result = await client.query(`
-      SELECT generation, is_operator_mention, status, lease_owner, attempts FROM case_jobs
-      WHERE job_id = $1 AND ticket_id = $2 FOR UPDATE
-    `, [opts.job.job_id, opts.job.ticket_id]);
-    const source = result.rows[0];
-    if (!source) throw new Error(`Intercepted job ${opts.job.job_id} not found; cannot requeue ticket #${opts.job.ticket_id}`);
-    if (!ticket || ticket.human_cancelled_at || source.generation !== ticket.generation || source.is_operator_mention ||
-        source.status !== 'running' || (opts.lease &&
-          (source.lease_owner !== opts.lease.workerId || source.attempts !== opts.lease.attempt))) {
-      await client.query('COMMIT');
-      return { outcome: 'superseded', jobId: opts.job.job_id };
-    }
+/** Return the queued customer job ID, or null when no successor is needed. */
+export async function ensureSuccessor(pool: pg.Pool, source: TicketJob, options: SuccessorOptions): Promise<string | null> {
+  return deliveryTransaction(pool, source.ticket_id, client => ensureSuccessorLocked(client, source, options));
+}
 
-    const requeueEventId = `requeue:${randomUUID()}`;
-    const observed = opts.observedCustomers ?? [];
-    const cursors = observed.at(-1)?.cursors ?? [];
-    for (const message of observed) {
-      if (message.cursors.length) {
-        await recordObservedCustomer(client, opts.job.ticket_id, `observed:${randomUUID()}`, message);
-      }
-    }
-    const coalesced = await client.query(`
-      UPDATE case_jobs
-      SET available_at = GREATEST(available_at, NOW() + $2::interval), updated_at = NOW()
-      WHERE ticket_id = $1 AND generation = $3 AND status = 'queued' AND NOT is_operator_mention
-      RETURNING job_id
-    `, [opts.job.ticket_id, debounce, ticket.generation]);
-    if (coalesced.rows.length > 0) {
-      await client.query('COMMIT');
-      return { outcome: 'coalesced', jobId: coalesced.rows[0].job_id };
-    }
-
-    const newJobId = await insertSuccessor(client, opts.job, requeueEventId,
-      cursors[0] || opts.latestZendeskEventId?.trim() || requeueEventId, debounce, {
-        intercepted_job_id: opts.job.job_id,
-        latest_zendesk_event_id: opts.latestZendeskEventId ?? null,
-        reason: opts.reason,
-      });
-    await client.query('COMMIT');
-    return { outcome: 'created', jobId: newJobId };
-  } catch (err) {
-    await client.query('ROLLBACK');
-    throw err;
-  } finally {
-    client.release();
+/** The caller holds the ticket lock through observation, coalescing and insertion. */
+async function ensureSuccessorLocked(client: pg.PoolClient, source: TicketJob, options: SuccessorOptions): Promise<string | null> {
+  const { ticket_id: ticketId, job_id: sourceId } = source;
+  const state = await client.query(
+    'SELECT generation FROM ticket_states WHERE ticket_id = $1 AND human_cancelled_at IS NULL', [ticketId],
+  );
+  if (!state.rows.length) return null;
+  const generation = state.rows[0].generation;
+  if (options.lease) {
+    const owned = await client.query(`
+      SELECT 1 FROM case_jobs WHERE job_id = $1 AND ticket_id = $2 AND generation = $3
+        AND status = 'running' AND lease_owner = $4 AND attempts = $5 AND NOT is_operator_mention
+      FOR UPDATE
+    `, [sourceId, ticketId, generation, options.lease.workerId, options.lease.attempt]);
+    if (!owned.rows.length) return null;
   }
-}
 
-/** Queue a customer job that copies the source job's frozen configuration. Ticket lock required. */
-async function insertSuccessor(client: pg.PoolClient, source: TicketJob, eventId: string, expected: string,
-  debounce: string, payload: Record<string, unknown>,
-): Promise<string> {
+  for (const message of options.observed ?? []) {
+    if (message.cursors.length) await recordObservedCustomer(client, ticketId, `observed:${randomUUID()}`, message);
+  }
+  const pending = await client.query<{ message_id: string | null }>(`
+    SELECT message_id FROM events WHERE ticket_id = $1 AND customer_seq IS NOT NULL
+      AND answered_by_job_id IS NULL AND NOT answered_by_staff
+    ORDER BY customer_seq LIMIT 1
+  `, [ticketId]);
+  if (!pending.rows.length) return null;
+
+  // The unique queued slot spans all generations of this ticket.
+  const queued = await client.query<{ job_id: string }>(`
+    UPDATE case_jobs SET available_at = GREATEST(available_at, NOW() + interval '10 seconds'), updated_at = NOW()
+    WHERE ticket_id = $1 AND status = 'queued' AND NOT is_operator_mention RETURNING job_id
+  `, [ticketId]);
+  if (queued.rows.length) return queued.rows[0].job_id;
+  const active = await client.query(`
+    SELECT 1 FROM case_jobs WHERE ticket_id = $1 AND job_id <> $2
+      AND status IN ${ACTIVE_STATUSES} AND NOT is_operator_mention LIMIT 1
+  `, [ticketId, sourceId]);
+  if (active.rows.length) return null;
+
+  const eventId = `requeue:${randomUUID()}`;
+  const jobId = randomUUID();
   await client.query(`
-    INSERT INTO events (
-      event_id, ticket_id, occurred_at, source, customer_origin, event_type, payload, received_at
-    )
+    INSERT INTO events (event_id, ticket_id, occurred_at, source, customer_origin, event_type, payload, received_at)
     VALUES ($1, $2, NOW(), 'pi-agent', 'internal', 'requeue_after_interception', $3::json, NOW())
-    ON CONFLICT (event_id) DO NOTHING
-  `, [eventId, source.ticket_id, JSON.stringify(payload)]);
-  const newJobId = randomUUID();
-  await client.query(`
+  `, [eventId, ticketId, JSON.stringify({ source_job_id: sourceId, reason: options.reason })]);
+  const successor = await client.query<{ job_id: string }>(`
     INSERT INTO case_jobs (
       job_id, session_id, event_id, expected_event_id, ticket_id, generation,
       status, attempts, available_at, created_at, updated_at,
-      config_revision, root_model_config_id, child_model_config_ids,
-      model_digest, skill_digest, tool_digest
-    )
-    SELECT $1, $2, $3, $4, job.ticket_id, state.generation,
-      'queued', 0, NOW() + $6::interval, NOW(), NOW(),
       config_revision, root_model_config_id, child_model_config_ids, model_digest, skill_digest, tool_digest
-    FROM case_jobs AS job JOIN ticket_states AS state ON state.ticket_id = job.ticket_id
-    WHERE job.job_id = $5
-  `, [newJobId, `session-${newJobId}`, eventId, expected, source.job_id, debounce]);
-  return newJobId;
-}
-
-/**
- * Keep a durable follow-up for customer messages that are still unanswered
- * after a job ends (for example a message that arrived after the send permit,
- * or one that was still missing from Zendesk history). Ticket lock required.
- */
-async function ensurePendingSuccessor(client: pg.PoolClient, source: TicketJob, reason: string): Promise<string | null> {
-  const { rows } = await client.query<{ message_id: string | null }>(`
-    SELECT event.message_id FROM ticket_states AS state
-    JOIN events AS event ON event.ticket_id = state.ticket_id AND event.customer_seq IS NOT NULL
-      AND event.answered_by_job_id IS NULL AND NOT event.answered_by_staff
-    WHERE state.ticket_id = $1 AND state.human_cancelled_at IS NULL AND NOT EXISTS (
-      -- One queued customer job per ticket is a unique index, whatever its generation.
-      SELECT 1 FROM case_jobs AS queued WHERE queued.ticket_id = $1
-        AND queued.status IN ('queued', ${ACTIVE_STATUSES.slice(1, -1)}) AND NOT queued.is_operator_mention
-        AND queued.job_id <> $2
     )
-    ORDER BY event.customer_seq LIMIT 1
-  `, [source.ticket_id, source.job_id]);
-  if (!rows[0]) return null;
-  const eventId = `requeue:${randomUUID()}`;
-  return insertSuccessor(client, source, eventId, rows[0].message_id || eventId, '10 seconds', {
-    source_job_id: source.job_id, reason,
-  });
-}
-
-/** Locked wrapper for job paths that end without a public reply. */
-export async function requeuePendingCustomerMessages(pool: pg.Pool, job: TicketJob, reason: string): Promise<string | null> {
-  return deliveryTransaction(pool, job.ticket_id, client => ensurePendingSuccessor(client, job, reason));
+    SELECT $1, $2, $3, $4, ticket_id, $5, 'queued', 0, NOW() + interval '10 seconds', NOW(), NOW(),
+      config_revision, root_model_config_id, child_model_config_ids, model_digest, skill_digest, tool_digest
+    FROM case_jobs WHERE job_id = $6 AND ticket_id = $7
+    ON CONFLICT (ticket_id) WHERE status = 'queued' AND NOT is_operator_mention
+      DO UPDATE SET available_at = GREATEST(case_jobs.available_at, EXCLUDED.available_at), updated_at = NOW()
+    RETURNING job_id
+  `, [jobId, `session-${jobId}`, eventId, pending.rows[0].message_id || eventId, generation, sourceId, ticketId]);
+  if (!successor.rows.length) throw new Error(`Source job ${sourceId} not found for ticket #${ticketId}`);
+  const successorId = successor.rows[0].job_id;
+  // A concurrent writer can take the queued slot without using the ticket lock.
+  // Its job keeps its original event, so discard the unused event from this attempt.
+  if (successorId !== jobId) await client.query('DELETE FROM events WHERE event_id = $1', [eventId]);
+  return successorId;
 }
 
 /**
@@ -650,7 +599,7 @@ export async function confirmPublicDelivery(pool: pg.Pool, identity: DeliveryIde
     }
     await refreshTicketCoverage(client, identity.ticket_id);
     const status = await storePublicDeliveryOutcome(client, identity, 'sent', receipt, null);
-    await ensurePendingSuccessor(client, identity, 'customer_messages_pending_after_delivery');
+    await ensureSuccessorLocked(client, identity, { reason: 'customer_messages_pending_after_delivery' });
     return status;
   });
 }
