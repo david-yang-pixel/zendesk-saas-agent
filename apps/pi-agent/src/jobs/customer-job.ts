@@ -87,7 +87,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     // Guard 1: Has this ticket already been transferred to human in database?
     const isHumanInDb = await isHumanCancelled(pool, job.ticket_id);
     if (isHumanInDb) {
-      const alertNote = '该工单此前已转人工客服，AI 已停止回复。';
+      const alertNote = '模式 B 人工优先保护：该工单此前已转人工客服，AI 坚决不介入。';
       console.warn(`[Worker] 🛡️ HUMAN TAKEOVER: ${alertNote}`);
       if (humanAlertTracker.shouldAlert(job.ticket_id)) {
         const details = await deps.readTicket(job.ticket_id, { eligibility: true });
@@ -145,7 +145,7 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
         return;
       }
       if (reason === 'human_request') {
-        const alertNote = '处理中检测到客户转人工诉求，旧答复已拦截并移交人工。';
+        const alertNote = '模式 B 人工优先保护：处理中检测到客户转人工诉求，旧答复已拦截并移交人工。';
         if (await handOffToHuman(deps, job, details ?? state.latestDetails, alertNote, startedAt) === 'superseded') return;
       }
       if (reason === 'customer_message_already_answered') await ensureSuccessor(pool, job, { reason, lease });
