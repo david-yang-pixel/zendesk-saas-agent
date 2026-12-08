@@ -194,6 +194,14 @@ def test_deploy_fences_old_worker_before_migrating(tmp_path: Path) -> None:
     assert TARGET in harness.current_release.read_text()
 
 
+def test_deploy_does_not_run_the_legacy_model_import(tmp_path: Path) -> None:
+    harness = ReleaseHarness(tmp_path)
+    harness.existing_release()
+    result = harness.run()
+    assert result.returncode == 0, result.stderr
+    assert "migrate_legacy_model_config" not in harness.commands()
+
+
 def test_initial_deploy_starts_postgres_then_runs_explicit_migration(tmp_path: Path) -> None:
     harness = ReleaseHarness(tmp_path)
     result = harness.run()

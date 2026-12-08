@@ -21,7 +21,7 @@ services:
   migration:
     # Production entrypoints run this explicitly after stopping the old worker.
     profiles: [migration]
-    image: ${CASEWORK_ADMIN_IMAGE:?render a release manifest first}
+    image: ${CASEWORK_ADMIN_IMAGE:?set it to a digest-pinned image reference}
     command: ["/app/.venv/bin/python", "/app/deploy/migrate.py"]
     environment: &common-environment
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
@@ -33,7 +33,7 @@ services:
     restart: "no"
 
   ingress:
-    image: ${CASEWORK_INGRESS_IMAGE:?render a release manifest first}
+    image: ${CASEWORK_INGRESS_IMAGE:?set it to a digest-pinned image reference}
     environment:
       <<: *common-environment
       ZENDESK_BASE_URL: ${ZENDESK_BASE_URL:?set ZENDESK_BASE_URL}
@@ -49,7 +49,7 @@ services:
     cpus: 0.25
 
   pi-agent:
-    image: ${CASEWORK_PI_AGENT_IMAGE:?render a release manifest first}
+    image: ${CASEWORK_PI_AGENT_IMAGE:?set it to a digest-pinned image reference}
     environment:
       <<: *common-environment
       CASEWORK_OPENCONNECTOR_MCP_URL: ${CASEWORK_OPENCONNECTOR_MCP_URL:-https://open-connector.yyg066340.workers.dev/mcp}
@@ -74,7 +74,7 @@ services:
     cpus: 0.5
 
   admin:
-    image: ${CASEWORK_ADMIN_IMAGE:?render a release manifest first}
+    image: ${CASEWORK_ADMIN_IMAGE:?set it to a digest-pinned image reference}
     environment:
       <<: *common-environment
       CASEWORK_TOOL_PROBE_ENDPOINTS: ${CASEWORK_TOOL_PROBE_ENDPOINTS:-}
@@ -97,7 +97,7 @@ services:
 
   log-sync:
     profiles: [log-sync]
-    image: ${CASEWORK_ADMIN_IMAGE:?render a release manifest first}
+    image: ${CASEWORK_ADMIN_IMAGE:?set it to a digest-pinned image reference}
     user: "10001:10001"
     command:
       - /app/.venv/bin/python

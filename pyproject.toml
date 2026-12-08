@@ -60,7 +60,7 @@ ignore = ["E501", "RUF001", "RUF002", "RUF003", "I001"]
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
-include = ["apps", "deploy/release.py", "packages", "tests"]
+include = ["apps", "packages", "tests"]
 exclude = ["apps/admin-web", "**/__pycache__"]
 extraPaths = [
   "packages/contracts/src",

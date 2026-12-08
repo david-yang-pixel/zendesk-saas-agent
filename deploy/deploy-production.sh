@@ -87,11 +87,6 @@ production_db < "$DEPLOY_DIR/production-queue-layout.sql"
 wait_ready ingress http://127.0.0.1:18101/readyz
 wait_ready admin http://127.0.0.1:18104/readyz
 
-python3 "$DEPLOY_DIR/migrate_legacy_model_config.py" \
-  --base-url http://127.0.0.1:18104 \
-  --internal-token-file "$STATE_DIR/admin-auth/internal-token" \
-  --state-dir "$STATE_DIR"
-
 python3 "$DEPLOY_DIR/configure_runtime.py" \
   --base-url http://127.0.0.1:18104 \
   --internal-token-file "$STATE_DIR/admin-auth/internal-token" \
