@@ -711,10 +711,6 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             or best_job.dead_letter_reason
             or None
         )
-        if not error_reason and best_job.status == "cancelled":
-            error_reason = "【模式 B 人工优先保护已生效】该工单已分配给人工经办人（如 David Yang）或命中客户人工转接关键词，系统遵照安全规则自动取消了 AI 推理。"
-        elif not error_reason and best_job.status == "completed" and not final_reply:
-            error_reason = "工单已由系统处理完毕（未生成外部公开答复）。"
 
         # Normalize steps
         raw_steps = (best_run.tool_call_records if best_run and isinstance(best_run.tool_call_records, list) else [])

@@ -89,6 +89,15 @@ function apiFixture(): AdminApiClient {
 }
 
 describe('RunsPage Trace Player', () => {
+  it('shows the translated reason of a cancelled run', async () => {
+    const fixture = apiFixture()
+    fixture.getTrace = async () => ({ ...mockTraceDetail, status: 'cancelled', error: 'ticket_assigned_to_human' })
+    const wrapper = mount(RunsPage, { global: { provide: { [ADMIN_API_KEY as symbol]: fixture } } })
+    await flushPromises()
+
+    expect(wrapper.get('.system-event-card__body').text()).toBe('工单已分配给人工')
+  })
+
   it('renders ticket list and selects trace details', async () => {
     const wrapper = mount(RunsPage, { global: { provide: { [ADMIN_API_KEY as symbol]: apiFixture() } } })
     await flushPromises()

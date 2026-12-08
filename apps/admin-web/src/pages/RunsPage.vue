@@ -6,6 +6,7 @@ import EmptyState from '../components/EmptyState.vue'
 import { ADMIN_API_KEY } from '../api/client'
 import type { AdminApiClient } from '../api/client'
 import { useI18n } from '../composables/useI18n'
+import { reasonLabel } from '../reason-labels'
 
 const injectedApi = inject(ADMIN_API_KEY)
 if (!injectedApi) throw new Error('Admin API client is not provided')
@@ -712,7 +713,7 @@ onMounted(() => {
                 </div>
                 <span :class="['status-pill', selectedDetail.status]">{{ selectedDetail.status }}</span>
               </div>
-              <p class="system-event-card__body">{{ selectedDetail.error }}</p>
+              <p class="system-event-card__body">{{ reasonLabel(selectedDetail.error, locale) }}</p>
             </div>
 
             <!-- Centered Interactive Agent Reasoning & Tools Accordion -->

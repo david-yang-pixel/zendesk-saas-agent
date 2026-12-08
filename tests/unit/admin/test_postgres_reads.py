@@ -59,6 +59,29 @@ class _Sessions:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["cancelled", "completed"])
+async def test_trace_detail_does_not_invent_a_reason_for_a_run_without_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str,
+) -> None:
+    sessions = _Sessions(tmp_path / "trace.sqlite")
+    monkeypatch.setattr(api_v2, "_credential_value", lambda _name: "")
+    async with sessions.transaction() as gateway:
+        await EventRepository(gateway).record(
+            event_id="event-1", ticket_id=3726, occurred_at=NOW,
+            source="zendesk", customer_origin="customer",
+        )
+        await JobRepository(gateway).enqueue(
+            ticket_id=3726, event_id="event-1", config=FROZEN, job_id="job-1",
+        )
+        await gateway.execute(update(CaseJobRow).where(CaseJobRow.job_id == "job-1").values(status=status))
+    transport = ASGITransport(app=create_app(transaction_scope=sessions.transaction))
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        trace = await client.get("/api/traces/3726", params={"job_id": "job-1"})
+    assert trace.status_code == 200
+    assert trace.json()["error"] is None
+
+
+@pytest.mark.asyncio
 async def test_outbox_fallback_shows_status_without_an_invented_duration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
