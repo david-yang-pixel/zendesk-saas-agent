@@ -24,7 +24,7 @@ interface TicketJob {
 }
 
 const MAX_ATTEMPTS = 3;
-const ACTIVE_STATUSES = "('claimed', 'sandbox_creating', 'running', 'finalizing')";
+const ACTIVE_STATUSES = "('claimed', 'running')";
 const UNRESOLVED_DELIVERY = "('pending', 'uncertain')";
 const NO_UNRESOLVED_DELIVERY = `NOT EXISTS (
   SELECT 1 FROM public_deliveries AS delivery
