@@ -58,7 +58,7 @@ it('recognizes only fresh public staff history carrying the exact invisible mark
     author: { type: 'agent' }, content: { text: payload.body } };
   expect(findPublicDeliveryEvidence([event], id, started)).toEqual({ source: 'zendesk-conversation', message_id: 'verified' });
   expect(findPublicDeliveryEvidence([
-    { ...event, author: { type: 'end-user', display_name: 'David Yang' } },
+    { ...event, author: { type: 'end-user', display_name: 'Support Agent' } },
     { ...event, metadata: { is_public: false } },
     { ...event, public: undefined },
     { ...event, created_at: '2026-08-01T00:00:00Z' },

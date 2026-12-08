@@ -28,14 +28,14 @@ describe('formatFeishuAlertText', () => {
     const text = formatFeishuAlertText({
       title: '🙋 Dify 工单转人工接管提醒',
       ticketId: 4280,
-      status: '模式 B 人工优先锁定（AI 保持静默）',
+      status: '人工优先锁定（AI 保持静默）',
       customerMessage: 'Please transfer me to human agent',
       note: '检测到客户诉求转人工或已有真人介入，AI 已自动暂停并移交，请真人客服及时跟进。',
     });
 
     expect(text).toContain('🙋 Dify 工单转人工接管提醒');
     expect(text).toContain('工单：#4280');
-    expect(text).toContain('状态：模式 B 人工优先锁定（AI 保持静默）');
+    expect(text).toContain('状态：人工优先锁定（AI 保持静默）');
     expect(text).toContain('链接：https://langgenius.zendesk.com/agent/tickets/4280');
     expect(text).toContain('客户最新诉求：\nPlease transfer me to human agent');
     expect(text).toContain('说明：\n检测到客户诉求转人工或已有真人介入，AI 已自动暂停并移交，请真人客服及时跟进。');
@@ -110,7 +110,7 @@ describe('HumanAlertTracker', () => {
     tracker.recordAlert(4277, t0);
     expect(tracker.shouldAlert(4277, t0 + 1000)).toBe(false);
 
-    // Operator mentions @David Yang -> clears ticket lock & alert tracker
+    // Operator mentions the agent -> clears ticket lock & alert tracker
     tracker.clear(4277);
     expect(tracker.shouldAlert(4277, t0 + 1000)).toBe(true);
   });

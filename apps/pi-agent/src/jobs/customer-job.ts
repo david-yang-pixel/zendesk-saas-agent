@@ -39,7 +39,7 @@ async function notifyHumanTakeover(deps: JobDeps, ticketId: number, customerMess
 async function handOffToHuman(
   deps: JobDeps, job: ClaimedJob,
   details: TicketRead,
-  reason: string, startedAt: Date,
+  alertNote: string, startedAt: Date,
 ): Promise<'superseded' | void> {
   const { pool } = deps;
   try {
@@ -50,7 +50,7 @@ async function handOffToHuman(
       leaseOwner: job.lease_owner, attempt: job.attempts, generation: job.generation,
       acknowledge: Boolean(details.latestRequestedHuman),
       observedResume: details.observedResume, requestOccurredAt: details.humanRequestOccurredAt,
-      reason,
+      reason: 'human_request',
     });
     if (outcome === 'lease_lost') return 'superseded';
     if (outcome === 'resume_changed') {
@@ -60,10 +60,10 @@ async function handOffToHuman(
       }
       return 'superseded';
     }
-    console.warn(`[Worker] 🛡️ HUMAN TAKEOVER for ticket #${job.ticket_id} (${outcome}): ${reason}`);
+    console.warn(`[Worker] 🛡️ HUMAN TAKEOVER for ticket #${job.ticket_id} (${outcome}): ${alertNote}`);
   } catch (error: any) {
     console.warn(`[Worker] Failed to record human handoff for ticket #${job.ticket_id}:`, error.message);
-    await notifyHumanTakeover(deps, job.ticket_id, details.message, reason);
+    await notifyHumanTakeover(deps, job.ticket_id, details.message, alertNote);
   }
 }
 
@@ -87,13 +87,13 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     // Guard 1: Has this ticket already been transferred to human in database?
     const isHumanInDb = await isHumanCancelled(pool, job.ticket_id);
     if (isHumanInDb) {
-      const humanReason = `模式 B 人工优先保护：该工单此前已转人工客服，AI 坚决不介入。`;
-      console.warn(`[Worker] 🛡️ HUMAN TAKEOVER: ${humanReason}`);
+      const alertNote = '该工单此前已转人工客服，AI 已停止回复。';
+      console.warn(`[Worker] 🛡️ HUMAN TAKEOVER: ${alertNote}`);
       if (humanAlertTracker.shouldAlert(job.ticket_id)) {
         const details = await deps.readTicket(job.ticket_id, { eligibility: true });
-        await notifyHumanTakeover(deps, job.ticket_id, details.message, humanReason);
+        await notifyHumanTakeover(deps, job.ticket_id, details.message, alertNote);
       }
-      await finish(pool, job, { status: 'cancelled', startedAt, reason: humanReason });
+      await finish(pool, job, { status: 'cancelled', startedAt, reason: 'human_takeover' });
       return;
     }
 
@@ -108,9 +108,9 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
     const afterRead = initialDetails.hasRequestedHuman ? coverage : await loadCustomerCoverage(pool, job.ticket_id);
     const beforeRun = judgeBeforeRun({ details: initialDetails, coverage, afterRead, expected });
     if (beforeRun.action === 'handoff') {
-      const humanReason = '客户请求人工支持，已停止自动回复。';
-      if (await handOffToHuman(deps, job, initialDetails, humanReason, startedAt) === 'superseded') return;
-      await finish(pool, job, { status: 'cancelled', startedAt, reason: humanReason });
+      const alertNote = '客户请求人工支持，已停止自动回复。';
+      if (await handOffToHuman(deps, job, initialDetails, alertNote, startedAt) === 'superseded') return;
+      await finish(pool, job, { status: 'cancelled', startedAt, reason: 'human_request' });
       return;
     }
     if (beforeRun.action === 'defer') {
@@ -145,9 +145,8 @@ export async function runCustomerJob(job: ClaimedJob, abortController: AbortCont
         return;
       }
       if (reason === 'human_request') {
-        const humanReason = '模式 B 人工优先保护：处理中检测到客户转人工诉求，旧答复已拦截并移交人工。';
-        if (await handOffToHuman(deps, job, details ?? state.latestDetails, humanReason, startedAt) === 'superseded') return;
-        reason = humanReason;
+        const alertNote = '处理中检测到客户转人工诉求，旧答复已拦截并移交人工。';
+        if (await handOffToHuman(deps, job, details ?? state.latestDetails, alertNote, startedAt) === 'superseded') return;
       }
       if (reason === 'customer_message_already_answered') await ensureSuccessor(pool, job, { reason, lease });
       await finish(pool, job, {

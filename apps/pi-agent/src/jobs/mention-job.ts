@@ -22,7 +22,7 @@ export async function runMentionJob(job: ClaimedJob, abortController: AbortContr
   try {
     const operatorInstruction = await loadOperatorInstruction(pool, job.event_id);
     const initialDetails = await deps.readTicket(job.ticket_id, { signal: abortController.signal, eligibility: false });
-    const customerMessage = `[来自人工座席内部备注 @David Yang 的直接指令]:\n"${operatorInstruction}"\n\n[工单客户最新消息]:\n"${initialDetails.message}"`;
+    const customerMessage = `Instruction from a support colleague's internal note:\n"${operatorInstruction}"\n\nLatest customer message:\n"${initialDetails.message}"`;
     const model = await prepareJobModel(job, deps);
     if (!model) return;
     console.log(`[Worker] Running Pi Agent for ticket #${job.ticket_id} (Model: ${model.modelConfig.model}, Trigger: operator mention)`);

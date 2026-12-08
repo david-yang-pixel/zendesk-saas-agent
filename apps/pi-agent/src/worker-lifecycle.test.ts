@@ -222,8 +222,8 @@ it('clears the heartbeat when a duplicate-reply guard cancels before analysis', 
 });
 
 it.each([
-  ['human_takeover', '模式 B 人工优先保护：该工单此前已转人工客服，AI 坚决不介入。'],
-  ['human_request', '客户请求人工支持，已停止自动回复。'],
+  ['human_takeover', 'human_takeover'],
+  ['human_request', 'human_request'],
   ['customer_conversation_snapshot_unconfirmed', 'customer_conversation_snapshot_unconfirmed'],
   ['customer_message_already_answered', 'customer_message_already_answered'],
 ])('writes a run record when a customer job ends before analysis (%s)', async (scenario, reason) => {
@@ -240,7 +240,7 @@ it.each([
   expect(finish).toHaveBeenCalledExactlyOnceWith(deps.pool, job, expect.objectContaining({ status: 'cancelled', reason }));
 });
 
-it('does not look up earlier sends before running the customer guards', async () => {
+it('records human_takeover for a ticket already handed to a person', async () => {
   vi.mocked(queue.isHumanCancelled).mockResolvedValue(true);
   const deps = testDeps({ readTicket: ticketReader(async () => ({})) });
   const job = claimedJob({ job_id: 'customer', ticket_id: 42 });
@@ -248,6 +248,7 @@ it('does not look up earlier sends before running the customer guards', async ()
   expect(queue.completePreviouslySentPublicJob).not.toHaveBeenCalled();
   expect(queue.isHumanCancelled).toHaveBeenCalledExactlyOnceWith(deps.pool, job.ticket_id);
   expect(queue.isHumanCancelled).toHaveBeenCalledBefore(finish);
+  expect(finish).toHaveBeenCalledExactlyOnceWith(deps.pool, job, expect.objectContaining({ status: 'cancelled', reason: 'human_takeover' }));
   expect(deps.pool.query).not.toHaveBeenCalled();
   expect(queue.loadCustomerCoverage).not.toHaveBeenCalled();
 });
@@ -326,10 +327,21 @@ it('uses two context reads before delivering a customer-origin public reply', as
   }
 });
 
+it('labels the operator instruction without naming a specific person', async () => {
+  const deps = testDeps({
+    pool: testPool({ query: vi.fn(async () => ({ rows: [{ payload: { body: 'Check the credits' } }] })) }),
+    readTicket: ticketReader(async () => ({ message: 'Where are my credits?' })),
+  });
+  await runMentionJob(claimedJob({ is_operator_mention: true }), new AbortController(), deps);
+  expect(deps.runAgent).toHaveBeenCalledWith(expect.objectContaining({
+    customerMessage: `Instruction from a support colleague's internal note:\n"Check the credits"\n\nLatest customer message:\n"Where are my credits?"`,
+  }));
+});
+
 it('writes the English customer draft as an internal note for a mention, never as a public reply', async () => {
   vi.useFakeTimers();
   const query = vi.fn(async (sql: string) => sql.startsWith('SELECT payload')
-    ? { rows: [{ payload: { body: '@David Yang 看下这个工单用户的教育积分情况' } }] }
+    ? { rows: [{ payload: { body: '@agent 看下这个工单用户的教育积分情况' } }] }
     : { rows: [], rowCount: 0 });
   const sendBrowserRelay = vi.fn();
   const deliverInternalDraft = vi.mocked(internalDraft.deliverInternalDraft);
@@ -505,8 +517,6 @@ it.each([
   const controller = new AbortController();
   const customerReply = 'Draft for the customer';
   const humanMessage = 'Please connect me with a person';
-  const humanReason = '模式 B 人工优先保护：处理中检测到客户转人工诉求，旧答复已拦截并移交人工。';
-  const reason = stopReason === 'human_request' ? humanReason : stopReason;
   const read = vi.fn(async (): Promise<Partial<TicketRead>> => beforeReasoning);
   const eligibility = vi.fn<JobDeps['readEligibility']>().mockResolvedValue('eligible');
   vi.mocked(recordWorkerHandoff).mockResolvedValue('recorded');
@@ -539,13 +549,13 @@ it.each([
   expect(queue.deliverWithCustomerCoverage).toHaveBeenCalledTimes(timing === 'during delivery' ? 1 : 0);
   expect(deps.relay.send).not.toHaveBeenCalled();
   expect(finish).toHaveBeenCalledExactlyOnceWith(deps.pool, job, expect.objectContaining({
-    status: 'cancelled', reason, delivery: null,
+    status: 'cancelled', reason: stopReason, delivery: null,
     ...(stopReason === 'ticket_assigned_to_human' ? { internalDraft: customerReply } : {}),
   }));
   expect(queue.ensureSuccessor).not.toHaveBeenCalled();
   if (stopReason === 'human_request') {
     expect(recordWorkerHandoff).toHaveBeenCalledExactlyOnceWith(deps.pool, expect.objectContaining({
-      jobId: job.job_id, customerMessage: humanMessage, acknowledge: true,
+      jobId: job.job_id, customerMessage: humanMessage, acknowledge: true, reason: 'human_request',
     }));
   }
 });
@@ -570,7 +580,7 @@ it('handles an abort without a monitor stop even when the agent returns a revisi
   expect(queue.deliverWithCustomerCoverage).not.toHaveBeenCalled();
 });
 
-it('hands a human request found by the worker to the handoff queue and cancels the job', async () => {
+it('records human_request when the conversation asks for a person', async () => {
   vi.useFakeTimers();
   const details = { isAlreadyAnswered: false, hasRequestedHuman: true, latestRequestedHuman: true, message: 'I want to talk to a human' };
   vi.mocked(recordWorkerHandoff).mockResolvedValue('recorded');
@@ -580,9 +590,9 @@ it('hands a human request found by the worker to the handoff queue and cancels t
   });
   await runCustomerJob(claimedJob({ job_id: 'job-h', ticket_id: 5500, event_id: 'evt-1', expected_event_id: 'evt-1' }), new AbortController(), deps);
   expect(recordWorkerHandoff).toHaveBeenCalledWith(deps.pool, expect.objectContaining({
-    jobId: 'job-h', customerMessage: details.message, acknowledge: true, reason: expect.stringContaining('人工'),
+    jobId: 'job-h', customerMessage: details.message, acknowledge: true, reason: 'human_request',
   }));
-  expect(finish).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'job-h' }), expect.objectContaining({ status: 'cancelled', reason: expect.stringContaining('人工') }));
+  expect(finish).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'job-h' }), expect.objectContaining({ status: 'cancelled', reason: 'human_request' }));
   expect(vi.getTimerCount()).toBe(0);
 });
 

@@ -14,7 +14,7 @@ it('does not treat the triggering internal mention as an answer', async () => {
   vi.mocked(loadConversation).mockResolvedValue([
     { id: '1', author: { type: 'agent' }, content: { text: 'Previous public answer' } },
     { id: '2', author: { type: 'end-user' }, content: { text: '你好' } },
-    { id: '3', author: { type: 'agent' }, content: { text: '@David Yang' }, metadata: { is_public: false } },
+    { id: '3', author: { type: 'agent' }, content: { text: '@agent' }, metadata: { is_public: false } },
   ]);
   const result = await getTicketDetails(3726, config);
   expect(result.message).toBe('你好');
@@ -183,7 +183,7 @@ it('uses the exact private comment cursor to order legacy events without usable 
 });
 
 it('uses roles and stable IDs even when customer, automation and staff have the same name', async () => {
-  const display_name = 'David Yang AI Agent';
+  const display_name = 'Support AI Agent';
   const customer = { type: 'end-user', id: 'customer-user', display_name };
   const staff = { type: 'agent', id: 73, display_name };
   const automation = { type: 'agent', id: 12, display_name };
