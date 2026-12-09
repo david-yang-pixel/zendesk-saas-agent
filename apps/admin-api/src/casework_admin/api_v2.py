@@ -14,7 +14,7 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import desc, func, select, text, update
+from sqlalchemy import desc, func, insert, select, text, update
 
 from casework_admin.postgres_reads import select_runs_with_ticket_state, ticket_coverage
 from casework_admin.read_models import TicketCoverage
@@ -27,7 +27,14 @@ from casework_admin.skills_store import (
     SkillView,
 )
 from casework_admin.trace_steps import normalize_steps, parse_rounds
-from casework_persistence.models import CaseJobRow, EventRecord, OutboxMessage, PublicDelivery, TicketState
+from casework_persistence.models import (
+    CaseJobRow,
+    EventRecord,
+    HumanHandoffRow,
+    OutboxMessage,
+    PublicDelivery,
+    TicketState,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +376,16 @@ def _run_reply(run: Any, outbox_body: str = "") -> tuple[str, Literal["public", 
 def _str_or_empty(value: object) -> str:
     """Legacy run outcomes may hold non-string values; treat them as absent."""
     return value if isinstance(value, str) else ""
+
+
+def _cancel_job(job: CaseJobRow, reason: str) -> None:
+    """Cancel a job on an operator's behalf and release its lease."""
+    now = datetime.now(UTC)
+    job.status = "cancelled"
+    job.dead_letter_reason = reason
+    job.lease_owner = job.lease_expires_at = None
+    job.finished_at = job.updated_at = now
+
 
 async def _fetch_zendesk_ticket_meta(ticket_id: int) -> dict[str, str]:
     if ticket_id in _TICKET_META_CACHE:
@@ -727,73 +744,55 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
     @router.post("/traces/{job_id}/skip")
     async def skip_job(job_id: str) -> dict[str, Any]:
         async with transaction_scope() as session:
-            await session.execute(
-                text("""
-                    UPDATE case_jobs
-                    SET status = 'skipped',
-                        lease_owner = NULL,
-                        lease_expires_at = NULL,
-                        finished_at = NOW(),
-                        dead_letter_reason = 'Manually skipped via Admin Console',
-                        updated_at = NOW()
-                    WHERE job_id = :job_id OR CAST(ticket_id AS text) = :job_id
-                """),
-                {"job_id": job_id},
-            )
-        return {"ok": True, "job_id": job_id, "message": "Job marked as skipped"}
+            job = (await session.execute(select(CaseJobRow).where(
+                CaseJobRow.job_id == job_id
+            ).with_for_update())).scalar_one_or_none()
+            if job is None:
+                raise HTTPException(status_code=404, detail="Job not found")
+            if job.status not in {"queued", "failed"}:
+                raise HTTPException(status_code=409, detail="Only a queued or failed job can be skipped")
+            _cancel_job(job, "skipped_by_operator")
+        return {"ok": True, "job_id": job_id, "message": "Job skipped"}
 
     @router.post("/traces/{job_id}/escalate")
-    async def escalate_job(job_id: str) -> dict[str, Any]:
+    async def escalate_job(job_id: str, request: Request) -> dict[str, Any]:
+        # Lock order matches retry_job and resolve_public_delivery: the ticket
+        # row first, then the job. The job is read unlocked only to find its ticket.
         async with transaction_scope() as session:
-            res = await session.execute(
-                text("SELECT ticket_id, job_id, subject FROM case_jobs WHERE job_id = :job_id OR CAST(ticket_id AS text) = :job_id LIMIT 1"),
-                {"job_id": job_id},
-            )
-            row = res.first()
-            if not row:
+            ticket_id = (await session.execute(select(CaseJobRow.ticket_id).where(
+                CaseJobRow.job_id == job_id
+            ))).scalar_one_or_none()
+            if ticket_id is None:
                 raise HTTPException(status_code=404, detail="Job not found")
-            ticket_id, jid, subject = row[0], row[1], row[2] or ""
-
-            await session.execute(
-                text("""
-                    UPDATE case_jobs
-                    SET status = 'escalated',
-                        lease_owner = NULL,
-                        lease_expires_at = NULL,
-                        finished_at = NOW(),
-                        dead_letter_reason = 'Manual escalation via Admin Console',
-                        updated_at = NOW()
-                    WHERE job_id = :jid
-                """),
-                {"jid": jid},
-            )
-
-            feishu_url = os.environ.get("FEISHU_WEBHOOK_URL")
-            if feishu_url:
-                try:
-                    card = {
-                        "msg_type": "interactive",
-                        "card": {
-                            "header": {
-                                "title": {"tag": "plain_text", "content": f"🚨 [Admin 手动转人工] 工单 #{ticket_id}"},
-                                "template": "red",
-                            },
-                            "elements": [
-                                {
-                                    "tag": "div",
-                                    "text": {
-                                        "tag": "lark_md",
-                                        "content": f"**工单 ID**: #{ticket_id}\n**主题**: {subject}\n**操作人**: Admin 控制台人工介入",
-                                    },
-                                }
-                            ],
-                        },
-                    }
-                    async with httpx.AsyncClient(timeout=5.0) as client:
-                        await client.post(feishu_url, json=card)
-                except Exception:
-                    pass
-
+            state = (await session.execute(select(TicketState).where(
+                TicketState.ticket_id == ticket_id
+            ).with_for_update())).scalar_one_or_none()
+            if state is None:
+                await session.execute(insert(TicketState).values(ticket_id=ticket_id))
+                state = (await session.execute(select(TicketState).where(
+                    TicketState.ticket_id == ticket_id
+                ).with_for_update())).scalar_one()
+            if state.human_cancelled_at is not None:
+                return {"ok": True, "ticket_id": ticket_id, "message": "Ticket already under human control"}
+            job = (await session.execute(select(CaseJobRow).where(
+                CaseJobRow.job_id == job_id
+            ).with_for_update())).scalar_one()
+            now = datetime.now(UTC)
+            handoff_id = f"handoff:operator:{job_id}"
+            state.human_cancelled_at = now
+            state.updated_at = now
+            await session.execute(insert(EventRecord).values(
+                event_id=handoff_id, ticket_id=ticket_id, source="admin", customer_origin="internal",
+                event_type="human.handoff_requested_by_operator",
+                payload={"job_id": job_id, "actor": getattr(request.state, "admin_actor", None) or "local-admin"},
+                occurred_at=now, received_at=now,
+            ))
+            await session.execute(insert(HumanHandoffRow).values(
+                handoff_id=handoff_id, ticket_id=ticket_id, acknowledge=False, customer_message=None,
+                status="pending", attempts=0, available_at=now,
+            ))
+            if job.status in {"queued", "failed"}:
+                _cancel_job(job, "escalated_by_operator")
         return {"ok": True, "ticket_id": ticket_id, "message": "Job escalated to human successfully"}
 
     # -----------------------------------------------------------------------
