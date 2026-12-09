@@ -111,3 +111,20 @@ async def test_trace_detail_reports_null_rounds_for_malformed_telemetry(admin_db
     body = response.json()
     assert body["rounds"] is None
     assert [s["round"] for s in body["steps"]] == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    {"final_reply": {"text": "legacy"}},
+    {"internal_draft": ["legacy"]},
+    {"answer": 42},
+])
+async def test_trace_detail_tolerates_non_string_reply_fields(admin_db: AdminDb, outcome: dict[str, object]) -> None:
+    await admin_db.seed_job(
+        ticket_id=3727, job_id="job-legacy", created_at=CREATED,
+        run={"tool_call_records": [{"type": "answer", "text": "Draft"}], "outcome": outcome},
+    )
+    async with await admin_db.client() as client:
+        response = await client.get("/api/traces/3727", params={"job_id": "job-legacy"})
+    assert response.status_code == 200
+    assert response.json()["final_reply"] == ""

@@ -90,6 +90,11 @@ def test_last_answer_is_dropped_only_when_it_matches_the_reply() -> None:
     assert normalize_steps([{"type": "answer", "text": "Hi"}, {"type": "answer", "text": "more"}], None, "Hi")[0]["text"] == "Hi"
 
 
+def test_non_string_reply_keeps_every_answer() -> None:
+    records = [{"type": "answer", "text": "Hi"}]
+    assert normalize_steps(records, None, {"x": 1}) == [{"type": "text", "text": "Hi", "round": None}]  # pyright: ignore[reportArgumentType]
+
+
 def test_tool_status_prefers_telemetry_then_step_then_none() -> None:
     rounds = parse_rounds([_round(1, ("call-a", "a.one", "failed", 1), ("call-c", "c.three", "unknown", None))])
     records = [

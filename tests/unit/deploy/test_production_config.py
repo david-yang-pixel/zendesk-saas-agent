@@ -629,6 +629,8 @@ def test_configure_runtime_sets_rules_models_skills_and_tools(
     assert config["root_model"]["base_url"] == "https://api.openai.com"
     assert config["subagent_slots"] == []
     assert config["rules"]["statuses"] == ["new", "open"]
+    assert config["rules"]["saas_tag"] == "saas"
+    assert config["rules"]["human_aliases"] == ["human", "人工", "真人"]
     assert config["rules"]["saas_assignee"] == "40685275477140"
     assert config["rules"]["reply_enabled"] is True
     assert config["enabled_skills"] == ["core-casework", "app-run-investigation"]

@@ -352,18 +352,23 @@ def _run_reply(run: Any, outbox_body: str = "") -> tuple[str, Literal["public", 
     """
     outcome = run.outcome if run and isinstance(run.outcome, dict) else {}
     if outcome.get("internal_draft"):
-        return outcome["internal_draft"], "internal_draft"
+        return _str_or_empty(outcome["internal_draft"]), "internal_draft"
     delivery = outcome.get("delivery")
     if isinstance(delivery, dict) and delivery.get("channel") == "zendesk-internal-note":
         # Runs recorded before internal_draft existed keep the delivered draft
         # only in the reviewed answer step.
         records = run.tool_call_records if isinstance(run.tool_call_records, list) else []
-        answers = [st.get("text") or "" for st in records if isinstance(st, dict) and st.get("type") == "answer"]
+        answers = [_str_or_empty(st.get("text")) for st in records if isinstance(st, dict) and st.get("type") == "answer"]
         marker = "=== CUSTOMER REPLY ==="
         if answers and marker in answers[-1]:
             return answers[-1].split(marker, 1)[1].split("=== INTERNAL NOTE ===", 1)[0].strip(), "internal_draft"
         return "", "internal_draft"
-    return outcome.get("final_reply") or outcome.get("answer") or outbox_body or "", "public"
+    return _str_or_empty(outcome.get("final_reply")) or _str_or_empty(outcome.get("answer")) or outbox_body or "", "public"
+
+
+def _str_or_empty(value: object) -> str:
+    """Legacy run outcomes may hold non-string values; treat them as absent."""
+    return value if isinstance(value, str) else ""
 
 async def _fetch_zendesk_ticket_meta(ticket_id: int) -> dict[str, str]:
     if ticket_id in _TICKET_META_CACHE:

@@ -194,7 +194,8 @@ def normalize_steps(
             steps.append(_tool_step(record, calls))
 
     # The last answer is the reply itself, which the response already carries.
-    if answer_positions and steps[answer_positions[-1]]["text"].strip() == final_reply.strip():
+    reply = final_reply.strip() if isinstance(final_reply, str) else ""
+    if answer_positions and reply and steps[answer_positions[-1]]["text"].strip() == reply:
         del steps[answer_positions[-1]]
 
     next_round = rounds[-1]["round"] if rounds else None
