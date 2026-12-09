@@ -105,4 +105,39 @@ describe('Admin API client', () => {
       }),
     })
   })
+
+  it('requests traces with search, status and days filters', async () => {
+    const transport = transportFor({ '/api/traces?query=a+b&status=running&days=7': { items: [], total: 0 } })
+
+    await createAdminApiClient(transport).getTraces({ query: 'a b', status: 'running', days: 7 })
+
+    expect(transport.calls.map((call) => call.path)).toEqual(['/api/traces?query=a+b&status=running&days=7'])
+  })
+
+  it('omits days and the all status when they are not given', async () => {
+    const transport = transportFor({ '/api/traces': { items: [], total: 0 } })
+
+    await createAdminApiClient(transport).getTraces({ status: 'all' })
+
+    expect(transport.calls.map((call) => call.path)).toEqual(['/api/traces'])
+  })
+
+  it('saves a skill with the revision it was loaded at', async () => {
+    const transport = transportFor({ '/api/skills/core': { id: 'core' } })
+
+    await createAdminApiClient(transport).saveSkill('core', 'x', 'r1')
+
+    expect(transport.calls[0]?.path).toBe('/api/skills/core')
+    expect(transport.calls[0]?.init?.method).toBe('PUT')
+    expect(transport.calls[0]?.init?.body).toBe('{"content":"x","expected_revision":"r1"}')
+  })
+
+  it('restores a skill by deleting its edit', async () => {
+    const transport = transportFor({ '/api/skills/core/edit': { id: 'core' } })
+
+    await createAdminApiClient(transport).restoreSkill('core')
+
+    expect(transport.calls[0]?.path).toBe('/api/skills/core/edit')
+    expect(transport.calls[0]?.init?.method).toBe('DELETE')
+  })
 })
