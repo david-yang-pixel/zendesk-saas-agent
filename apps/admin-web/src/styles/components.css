@@ -117,7 +117,9 @@ table.grid tr:last-child td { border-bottom: 0; }
 .detail { flex: 1; min-width: 0; overflow: hidden; }
 
 /* ---- settings pages ---- */
-.page { overflow: hidden; }
+.page { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+/* The form column is 620px wide but its scrollbar belongs at the page edge. */
+.page > .form { flex: 1; min-height: 0; width: 100%; max-width: none; overflow-y: auto; padding-right: max(28px, calc(100% - 592px)); }
 .ph { display: flex; align-items: center; gap: 16px; padding: 16px 28px; border-bottom: 1px solid var(--line); }
 .ph > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 .ph h1 { font-size: 17px; font-weight: 600; }

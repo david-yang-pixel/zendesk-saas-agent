@@ -250,12 +250,13 @@ onMounted(load)
 </template>
 
 <style scoped>
-.skills-page { display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
+.skills-page { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; }
 .skills-state { padding: 24px 28px; }
 .split { min-height: 0; }
 
 .sklist { overflow-y: auto; }
 .sk { display: block; width: 100%; text-align: left; }
+.sk-d { display: block; }
 .sk-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sk-edited { flex: none; font-family: var(--font); font-size: 11.5px; color: var(--muted); }
 .dotm { flex: none; }
