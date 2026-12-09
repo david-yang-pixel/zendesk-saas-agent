@@ -215,6 +215,20 @@ def test_log_sync_is_opt_in_and_uses_private_credentials() -> None:
     assert "Missing required log-sync input" in workflow
 
 
+def test_skill_edits_volume_is_shared_read_only_with_the_agent() -> None:
+    root = Path(__file__).resolve().parents[3]
+    compose = (root / "deploy/compose.release.yaml").read_text()
+    dockerfile = (root / "deploy/Dockerfile").read_text()
+    assert "\n  casework-skill-edits:\n" in compose
+    assert "- casework-skill-edits:/app/skill-edits\n" in compose
+    assert "- casework-skill-edits:/app/skill-edits:ro\n" in compose
+    assert (
+        "RUN mkdir -p /app/skill-edits && chown casework:casework /app/skill-edits"
+        in dockerfile
+    )
+    assert "RUN mkdir -p /app/skill-edits\n" in dockerfile
+
+
 def test_saved_tools_validate_and_reuse_without_discovery(tmp_path, monkeypatch):
     _deployment_environment(monkeypatch)
     for name in ("CASEWORK_INGRESS_IMAGE", "CASEWORK_PI_AGENT_IMAGE", "CASEWORK_ADMIN_IMAGE"):

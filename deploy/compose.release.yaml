@@ -67,6 +67,7 @@ services:
     ports: ["127.0.0.1:${CASEWORK_PI_AGENT_PORT:-18102}:8102"]
     volumes:
       - ${CASEWORK_CREDENTIAL_DIR:?set CASEWORK_CREDENTIAL_DIR}/credentials.env:/app/credentials.env:ro
+      - casework-skill-edits:/app/skill-edits:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
@@ -90,6 +91,7 @@ services:
       - ${CASEWORK_CREDENTIAL_DIR:?set CASEWORK_CREDENTIAL_DIR}:/run/casework-credentials
       - ${CASEWORK_ADMIN_AUTH_DIR:?set CASEWORK_ADMIN_AUTH_DIR}:/run/casework-admin-auth
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - casework-skill-edits:/app/skill-edits
     restart: unless-stopped
     mem_limit: 256m
     cpus: 0.25
@@ -115,3 +117,4 @@ services:
 
 volumes:
   casework-postgres:
+  casework-skill-edits:
