@@ -127,18 +127,17 @@ async def test_list_does_not_invent_customer_message(admin_db: AdminDb) -> None:
 
 @pytest.mark.asyncio
 async def test_list_reports_end_reason_and_duration(admin_db: AdminDb) -> None:
+    def run(seconds: int, **extra: Any) -> dict[str, Any]:
+        return {"started_at": CREATED, "finished_at": CREATED + timedelta(seconds=seconds), **extra}
+
     await admin_db.seed_job(
         ticket_id=1, job_id="job-outcome", status="failed", created_at=CREATED,
-        run={"outcome": {"error": "model_timeout"}},
+        run=run(75, outcome={"error": "model_timeout"}),
     )
-    await admin_db.seed_job(ticket_id=2, job_id="job-dead", status="failed", created_at=CREATED)
-    await admin_db.seed_job(ticket_id=3, job_id="job-ok", status="completed", created_at=CREATED)
+    await admin_db.seed_job(ticket_id=2, job_id="job-dead", status="failed", created_at=CREATED, run=run(5))
+    await admin_db.seed_job(ticket_id=3, job_id="job-ok", status="completed", created_at=CREATED, run=run(12))
     await admin_db.seed_job(ticket_id=4, job_id="job-open", status="running", created_at=CREATED)
     async with admin_db.transaction() as gateway:
-        for job_id, seconds in (("job-outcome", 75), ("job-dead", 5), ("job-ok", 12)):
-            await gateway.execute(update(CaseJobRow).where(CaseJobRow.job_id == job_id).values(
-                finished_at=CREATED + timedelta(seconds=seconds),
-            ))
         await gateway.execute(update(CaseJobRow).where(CaseJobRow.job_id == "job-dead").values(
             dead_letter_reason="human_request",
         ))
@@ -151,6 +150,26 @@ async def test_list_reports_end_reason_and_duration(admin_db: AdminDb) -> None:
     assert by_job["job-ok"]["duration_ms"] == 12_000
     assert by_job["job-open"]["end_reason"] is None
     assert by_job["job-open"]["duration_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_list_duration_is_the_runs_processing_time_not_the_jobs_age(admin_db: AdminDb) -> None:
+    started = CREATED + timedelta(hours=3)
+    await admin_db.seed_job(
+        ticket_id=1, job_id="job-late", status="completed", created_at=CREATED,
+        run={"started_at": started, "finished_at": started + timedelta(seconds=30)},
+    )
+    # A run that never started (or a skipped queued job) has no processing time, whatever the job's times say.
+    await admin_db.seed_job(ticket_id=2, job_id="job-unstarted", status="completed", created_at=CREATED, run={})
+    await admin_db.seed_job(ticket_id=3, job_id="job-skipped", status="cancelled", created_at=CREATED)
+    async with admin_db.transaction() as gateway:
+        await gateway.execute(update(CaseJobRow).where(CaseJobRow.job_id.in_(["job-unstarted", "job-skipped"])).values(
+            finished_at=CREATED + timedelta(hours=5),
+        ))
+    by_job = {i["job_id"]: i for i in await _list(admin_db)}
+    assert by_job["job-late"]["duration_ms"] == 30_000
+    assert by_job["job-unstarted"]["duration_ms"] is None
+    assert by_job["job-skipped"]["duration_ms"] is None
 
 
 @pytest.mark.asyncio
