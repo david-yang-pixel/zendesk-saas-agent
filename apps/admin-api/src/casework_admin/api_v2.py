@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -17,6 +18,14 @@ from sqlalchemy import desc, func, select, text, update
 
 from casework_admin.postgres_reads import select_runs_with_ticket_state, ticket_coverage
 from casework_admin.read_models import TicketCoverage
+from casework_admin.skills_store import (
+    SkillConflict,
+    SkillEditsUnavailable,
+    SkillNotFound,
+    SkillStore,
+    SkillValidationError,
+    SkillView,
+)
 from casework_admin.trace_steps import normalize_steps, parse_rounds
 from casework_persistence.models import CaseJobRow, EventRecord, OutboxMessage, PublicDelivery, TicketState
 
@@ -125,14 +134,18 @@ class McpMeshResponse(BaseModel):
 
 
 class SkillItem(BaseModel):
+    id: str
     name: str
     description: str
-    path: str
     content: str
+    revision: str
+    edited: bool
+    repo_changed_since_edit: bool
 
 
 class SkillSaveRequest(BaseModel):
     content: str
+    expected_revision: str
 
 
 class ModeUpdateRequest(BaseModel):
@@ -1078,45 +1091,45 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
     # Endpoints: Skills Management
     # -----------------------------------------------------------------------
 
+    def _skill_store() -> SkillStore:
+        return SkillStore(
+            _get_skills_dir(),
+            Path(os.environ.get("CASEWORK_SKILL_EDITS_DIR", "/app/skill-edits")),
+        )
+
+    def _skill_item(view: SkillView) -> SkillItem:
+        return SkillItem(**asdict(view))
+
+    def _skill_error(error: Exception) -> HTTPException:
+        if isinstance(error, SkillNotFound):
+            return HTTPException(status_code=404, detail="技能不存在")
+        if isinstance(error, SkillValidationError):
+            return HTTPException(status_code=400, detail=str(error))
+        if isinstance(error, SkillConflict):
+            return HTTPException(status_code=409, detail="技能已被其他人修改，请刷新后重试")
+        return HTTPException(status_code=503, detail="技能修改目录不可写，请检查部署")
+
+    _SKILL_ERRORS = (SkillNotFound, SkillValidationError, SkillConflict, SkillEditsUnavailable)
+
     @router.get("/skills")
-    async def list_skills() -> list[SkillItem]:
-        sdir = _get_skills_dir()
-        items: list[SkillItem] = []
-        if not sdir.exists():
-            return items
+    def list_skills() -> list[SkillItem]:
+        return [_skill_item(view) for view in _skill_store().list()]
 
-        for p in sorted(sdir.iterdir()):
-            if p.is_dir():
-                skill_file = p / "SKILL.md"
-                if skill_file.exists():
-                    raw = skill_file.read_text(encoding="utf-8")
-                    name = p.name
-                    desc = ""
-                    for line in raw.splitlines():
-                        if line.startswith("name:"):
-                            name = line.replace("name:", "").strip()
-                        elif line.startswith("description:"):
-                            desc = line.replace("description:", "").strip()
-                    items.append(
-                        SkillItem(
-                            name=name,
-                            description=desc,
-                            path=str(skill_file),
-                            content=raw,
-                        )
-                    )
-        return items
+    @router.put("/skills/{skill_id}")
+    def update_skill(skill_id: str, payload: SkillSaveRequest) -> SkillItem:
+        try:
+            return _skill_item(
+                _skill_store().save(skill_id, payload.content, payload.expected_revision)
+            )
+        except _SKILL_ERRORS as error:
+            raise _skill_error(error) from error
 
-    @router.put("/skills/{skill_name}")
-    async def update_skill(skill_name: str, payload: SkillSaveRequest) -> dict[str, Any]:
-        sdir = _get_skills_dir()
-        target_dir = sdir / skill_name
-        if not target_dir.exists():
-            target_dir.mkdir(parents=True, exist_ok=True)
-
-        target_file = target_dir / "SKILL.md"
-        target_file.write_text(payload.content, encoding="utf-8")
-        return {"ok": True, "path": str(target_file), "message": f"Skill {skill_name} saved successfully."}
+    @router.delete("/skills/{skill_id}/edit")
+    def restore_skill(skill_id: str) -> SkillItem:
+        try:
+            return _skill_item(_skill_store().restore(skill_id))
+        except _SKILL_ERRORS as error:
+            raise _skill_error(error) from error
 
     # -----------------------------------------------------------------------
     # Endpoints: Emergency Control & Run Mode
