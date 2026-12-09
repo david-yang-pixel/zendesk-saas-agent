@@ -31,6 +31,13 @@ const canConfirm = computed(
 function onKeydown(event: KeyboardEvent) {
   if (event.key !== 'Escape') return
   event.preventDefault()
+  cancel()
+}
+
+// While the action is in flight it can no longer be called off, so closing
+// the dialog would wrongly suggest 取消 stopped it.
+function cancel() {
+  if (props.busy) return
   emit('cancel')
 }
 
@@ -61,7 +68,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="dlg-backdrop" data-backdrop @click.self="emit('cancel')">
+    <div v-if="open" class="dlg-backdrop" data-backdrop @click.self="cancel">
       <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlg-title" aria-describedby="dlg-msg">
         <h2 id="dlg-title" class="dlg-h">{{ title }}</h2>
         <p id="dlg-msg" class="dlg-msg">{{ message }}</p>
@@ -80,7 +87,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           </div>
 
           <div class="dlg-f">
-            <button ref="cancelRef" type="button" class="btn" data-cancel @click="emit('cancel')">
+            <button ref="cancelRef" type="button" class="btn" data-cancel :disabled="busy" @click="cancel">
               {{ cancelLabel ?? t('common.cancel') }}
             </button>
             <button

@@ -45,8 +45,8 @@ export function deliveryView(
   hasReply: boolean,
   t: Translate,
 ): StatusView | null {
-  if (!hasReply && !delivery) return null
   if (replyKind === 'internal_draft') return { label: t('common.delivery.internal_note'), tone: 'warn' }
+  if (!hasReply && !delivery) return null
   const status = delivery?.status
   switch (status) {
     case 'sent':

@@ -67,6 +67,7 @@ describe('deliveryView (spec 6.1.3)', () => {
   it('an internal draft is always 仅内部备注 (warn), whatever the delivery status', () => {
     expect(deliveryView({ status: 'sent' }, 'internal_draft', true, t)).toEqual({ label: '仅内部备注', tone: 'warn' })
     expect(deliveryView(null, 'internal_draft', true, t)).toEqual({ label: '仅内部备注', tone: 'warn' })
+    expect(deliveryView(null, 'internal_draft', false, t)).toEqual({ label: '仅内部备注', tone: 'warn' })
   })
 
   it('a reply with no delivery info is 没有发出 (idle)', () => {

@@ -92,6 +92,16 @@ describe('ConfirmDialog', () => {
     wrapper.unmount()
   })
 
+  it('cannot be cancelled while busy: Esc, backdrop and Cancel do nothing', () => {
+    const wrapper = mountDialog({ busy: true })
+    expect(cancelButton().disabled).toBe(true)
+    cancelButton().click()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    body().querySelector<HTMLElement>('[data-backdrop]')!.click()
+    expect(wrapper.emitted('cancel')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('uses the danger style for destructive confirmations', () => {
     const wrapper = mountDialog({ danger: true })
     expect(confirmButton().classList.contains('danger')).toBe(true)
