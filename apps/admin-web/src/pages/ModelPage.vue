@@ -9,16 +9,13 @@ import type { AdminApiClient } from '../api/client'
 import { useI18n } from '../composables/useI18n'
 import { useToast } from '../composables/useToast'
 import { useUnsavedGuard } from '../composables/useUnsavedGuard'
+import { fill } from '../lib/interpolate'
 
 const injectedApi = inject(ADMIN_API_KEY)
 if (!injectedApi) throw new Error('Admin API client is not provided')
 const api: AdminApiClient = injectedApi
 const { t } = useI18n()
 const toast = useToast()
-
-function fill(text: string, values: Record<string, string | number>): string {
-  return text.replace(/\{(\w+)\}/g, (match, name: string) => (name in values ? String(values[name]) : match))
-}
 
 function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err)

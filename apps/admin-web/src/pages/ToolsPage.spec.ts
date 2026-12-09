@@ -124,7 +124,7 @@ describe('ToolsPage', () => {
   })
 
   it('says 不需要参数 for a schema that declares no properties', async () => {
-    const empty = service({ tools: [{ name: 'ping', inputSchema: { type: 'object', properties: {} } }] })
+    const empty = service({ tools: [{ name: 'ping', inputSchema: { properties: {} } }] })
     const { wrapper } = await mountPage([empty])
     expect(wrapper.text()).toContain('不需要参数')
     expect(wrapper.text()).not.toContain('参数格式无法识别')

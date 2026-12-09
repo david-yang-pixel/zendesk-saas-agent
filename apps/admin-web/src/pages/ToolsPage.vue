@@ -7,6 +7,7 @@ import CopyButton from '../components/CopyButton.vue'
 import Notice from '../components/Notice.vue'
 import PageHeader from '../components/PageHeader.vue'
 import { useI18n } from '../composables/useI18n'
+import { fill } from '../lib/interpolate'
 import { paramsFromSchema, schemaParamsState } from '../lib/schema-params'
 
 interface ServiceView {
@@ -29,10 +30,6 @@ const loaded = ref(false)
 const errorText = ref<string | null>(null)
 const selection = ref<Selection | null>(null)
 let requestSeq = 0
-
-function fill(text: string, values: Record<string, string | number>): string {
-  return text.replace(/\{(\w+)\}/g, (whole, key: string) => (key in values ? String(values[key]) : whole))
-}
 
 function defaultSelection(list: ServiceView[]): Selection | null {
   const first = list[0]

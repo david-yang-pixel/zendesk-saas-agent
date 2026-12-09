@@ -49,8 +49,8 @@ describe('schemaParamsState', () => {
     expect(schemaParamsState(undefined)).toBe('none')
     expect(schemaParamsState(null as never)).toBe('none')
     expect(schemaParamsState({})).toBe('none')
-    expect(schemaParamsState({ type: 'object' })).toBe('none')
-    expect(schemaParamsState({ type: 'object', properties: {} })).toBe('none')
+    expect(schemaParamsState({ required: ['x'] })).toBe('none')
+    expect(schemaParamsState({ properties: {} })).toBe('none')
   })
 
   it('is list when there are properties to show', () => {
