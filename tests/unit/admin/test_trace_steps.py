@@ -185,3 +185,11 @@ def test_malformed_records_are_skipped_without_raising(records: object, types: l
     steps = normalize_steps(records, None, "")
     assert [s["type"] for s in steps] == types
     assert all(s.get("call_id") is None for s in steps)
+
+
+def test_last_answer_is_kept_whole_when_the_run_has_no_reply() -> None:
+    # Nothing else shows the drafted reply when the run sent none (e.g. it failed).
+    record = _answer(("INTERNAL NOTE", "Checked."), ("CUSTOMER REPLY", "Draft"))
+    steps = normalize_steps([record], None, "")
+    assert steps == [{"type": "text", "text": record["text"], "round": None}]
+

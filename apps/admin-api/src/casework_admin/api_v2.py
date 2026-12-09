@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from dataclasses import asdict
@@ -207,13 +208,22 @@ def _elapsed_ms(start: datetime, end: datetime | None) -> int:
     return max(0, int((e - s).total_seconds() * 1000))
 
 
-def _run_duration_ms(run: RunRecordRow | None) -> int | None:
-    """Processing time of a run: its own start to its finish (to now while it is open).
+def _run_duration_ms(run: RunRecordRow | None, job_status: str) -> int | None:
+    """Processing time of the job's latest attempt, or None when there is none to show.
 
     Not the job's ``created_at``: a retried job keeps its original one, and a skipped
-    queued job never ran. No run record, or one that never started, has no time.
+    queued job never ran. While the job is queued or in progress its run record, if
+    any, belongs to an earlier attempt (a retry re-queues the same job), so there is
+    no time yet. The attempt's own ``outcome.total_duration_ms`` comes first: the
+    agent writes it on every finish, while ``started_at`` keeps the first attempt's.
     """
-    if run is None or run.started_at is None:
+    if run is None or job_status == "queued" or job_status in _RUNNING_STATUSES:
+        return None
+    outcome = run.outcome if isinstance(run.outcome, dict) else {}
+    total = outcome.get("total_duration_ms")
+    if isinstance(total, (int, float)) and not isinstance(total, bool) and math.isfinite(total) and total >= 0:
+        return int(total)
+    if run.started_at is None:
         return None
     return _elapsed_ms(run.started_at, run.finished_at)
 
@@ -606,7 +616,7 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
                     created_at=_utc(job.created_at),
                     finished_at=_utc(job.finished_at),
                     duration=_calc_duration(job.created_at, job.finished_at),
-                    duration_ms=_run_duration_ms(run),
+                    duration_ms=_run_duration_ms(run, job.status),
                     end_reason=_str_or_empty(outcome.get("error")) or job.dead_letter_reason or None,
                     customer_message=customer_msg,
                     requester_email=email,
@@ -696,7 +706,7 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             or None
         )
 
-        duration_ms = _run_duration_ms(best_run)
+        duration_ms = _run_duration_ms(best_run, best_job.status)
         rounds = parse_rounds(outcome.get("rounds"))
         steps = normalize_steps(
             best_run.tool_call_records if best_run else None, rounds, final_reply,

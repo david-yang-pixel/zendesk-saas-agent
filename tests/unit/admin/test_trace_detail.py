@@ -166,3 +166,23 @@ async def test_trace_detail_tolerates_non_string_reply_fields(admin_db: AdminDb,
         response = await client.get("/api/traces/3727", params={"job_id": "job-legacy"})
     assert response.status_code == 200
     assert response.json()["final_reply"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "expected"), [("completed", 30_000), ("queued", None), ("running", None)])
+async def test_trace_detail_duration_is_the_latest_attempts_time_and_absent_while_in_progress(
+    admin_db: AdminDb, status: str, expected: int | None,
+) -> None:
+    first_start = CREATED + timedelta(hours=1)
+    await admin_db.seed_job(
+        ticket_id=3726, job_id="job-1", status="completed", created_at=CREATED,
+        run={"started_at": first_start, "finished_at": first_start + timedelta(hours=4),
+             "outcome": {"total_duration_ms": 30_000}},
+    )
+    # A retry re-queues the same job; its run record still describes the earlier attempt.
+    async with admin_db.transaction() as gateway:
+        await gateway.execute(update(CaseJobRow).where(CaseJobRow.job_id == "job-1").values(status=status))
+    async with await admin_db.client() as client:
+        body = (await client.get("/api/traces/3726", params={"job_id": "job-1"})).json()
+    assert body["duration_ms"] == expected
+

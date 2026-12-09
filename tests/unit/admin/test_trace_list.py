@@ -182,3 +182,28 @@ async def test_live_logs_report_unavailable_when_docker_is_unreachable(
         response = await client.get("/api/logs/live")
     assert response.status_code == 200
     assert response.json() == {"lines": [], "total": 0, "available": False}
+
+
+@pytest.mark.asyncio
+async def test_list_duration_is_the_latest_attempts_time_and_absent_while_requeued(admin_db: AdminDb) -> None:
+    # started_at keeps the first attempt's start; total_duration_ms is the latest attempt's own time.
+    first_start = CREATED + timedelta(hours=1)
+    await admin_db.seed_job(
+        ticket_id=1, job_id="job-retried", status="completed", created_at=CREATED,
+        run={"started_at": first_start, "finished_at": first_start + timedelta(hours=4),
+             "outcome": {"total_duration_ms": 30_000}},
+    )
+    # Re-queued by a retry: the run record still describes the previous attempt.
+    await admin_db.seed_job(
+        ticket_id=2, job_id="job-requeued", status="completed", created_at=CREATED,
+        run={"started_at": first_start, "finished_at": first_start + timedelta(seconds=40),
+             "outcome": {"total_duration_ms": 40_000}},
+    )
+    async with admin_db.transaction() as gateway:
+        await gateway.execute(update(CaseJobRow).where(CaseJobRow.job_id == "job-requeued").values(
+            status="queued", finished_at=None,
+        ))
+    by_job = {i["job_id"]: i for i in await _list(admin_db)}
+    assert by_job["job-retried"]["duration_ms"] == 30_000
+    assert by_job["job-requeued"]["duration_ms"] is None
+

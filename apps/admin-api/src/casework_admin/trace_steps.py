@@ -224,7 +224,9 @@ def normalize_steps(
         reply = final_reply.strip() if isinstance(final_reply, str) else ""
         if reply and text.strip() == reply:
             del steps[last]
-        else:
+        elif reply:
+            # Only when the 答复 node shows the reply; otherwise this is the one place
+            # the drafted reply is visible (e.g. a failed run that sent nothing).
             remainder = _without_customer_reply(text)
             if remainder == "":
                 del steps[last]

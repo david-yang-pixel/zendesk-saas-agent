@@ -200,7 +200,7 @@ describe('RunStateControl', () => {
 
     expect(toasts()).toHaveLength(1)
     expect(toasts()[0].tone).toBe('fail')
-    expect(toasts()[0].message).toBe('运行状态已被其他人修改，重新读取失败：offline')
+    expect(toasts()[0].message).toBe('配置已被其他人修改，重新读取失败：offline')
     expect(toasts()[0].message).not.toContain('已重新读取')
     expect(wrapper.get('[data-run-trigger]').text()).toBe('状态未知')
   })
