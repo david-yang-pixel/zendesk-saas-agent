@@ -79,8 +79,8 @@ async function submitPasswordChange() {
             </svg>
           </div>
           <div>
-            <div class="showcase-name">{{ t('brand.name') }}</div>
-            <div class="showcase-caption">{{ t('brand.caption') }}</div>
+            <div class="showcase-name">{{ t('shell.brand.name') }}</div>
+            <div class="showcase-caption">{{ t('auth.brand_caption') }}</div>
           </div>
         </div>
 
@@ -88,7 +88,7 @@ async function submitPasswordChange() {
           <h2>{{ t('auth.side_headline') }}</h2>
           <p>{{ t('auth.side_desc') }}</p>
           <ul class="showcase-list">
-            <li><AppIcon name="runs" :size="15" /><span>{{ t('auth.side_item_1') }}</span></li>
+            <li><AppIcon name="msg" :size="15" /><span>{{ t('auth.side_item_1') }}</span></li>
             <li><AppIcon name="shield" :size="15" /><span>{{ t('auth.side_item_2') }}</span></li>
             <li><AppIcon name="server" :size="15" /><span>{{ t('auth.side_item_3') }}</span></li>
           </ul>
@@ -109,21 +109,21 @@ async function submitPasswordChange() {
             :class="['segmented-pill__btn', { active: locale === 'zh-CN' }]"
             @click="setLocale('zh-CN')"
           >
-            {{ t('lang.zh') }}
+            {{ t('shell.lang.zh') }}
           </button>
           <button
             type="button"
             :class="['segmented-pill__btn', { active: locale === 'en-US' }]"
             @click="setLocale('en-US')"
           >
-            {{ t('lang.en') }}
+            {{ t('shell.lang.en') }}
           </button>
         </div>
         <button
           type="button"
           class="theme-btn"
-          :title="isDark ? t('theme.light') : t('theme.dark')"
-          :aria-label="isDark ? t('theme.light') : t('theme.dark')"
+          :title="isDark ? t('shell.theme.light') : t('shell.theme.dark')"
+          :aria-label="isDark ? t('shell.theme.light') : t('shell.theme.dark')"
           @click="toggleTheme"
         >
           <AppIcon :name="isDark ? 'sun' : 'moon'" :size="15" />
@@ -138,7 +138,7 @@ async function submitPasswordChange() {
               <circle cx="19" cy="7" r="2" fill="#88E6D6" />
             </svg>
           </div>
-          <span>{{ t('brand.name') }}</span>
+          <span>{{ t('shell.brand.name') }}</span>
         </div>
 
         <template v-if="changingPassword">
@@ -186,7 +186,7 @@ async function submitPasswordChange() {
             </div>
 
             <div v-if="errorMessage" class="alert-strip alert-strip--danger" role="alert">
-              <AppIcon name="alert" :size="15" class="alert-strip__icon" />
+              <AppIcon name="x" :size="15" class="alert-strip__icon" />
               <span>{{ errorMessage }}</span>
             </div>
 
@@ -201,7 +201,7 @@ async function submitPasswordChange() {
           <p class="access-desc">{{ t('auth.sign_in_desc') }}</p>
 
           <div v-if="notice" class="alert-strip alert-strip--success access-notice" role="status">
-            <AppIcon name="check-circle" :size="15" class="alert-strip__icon" />
+            <AppIcon name="check" :size="15" class="alert-strip__icon" />
             <span>{{ notice }}</span>
           </div>
 
@@ -233,7 +233,7 @@ async function submitPasswordChange() {
             </div>
 
             <div v-if="errorMessage" class="alert-strip alert-strip--danger" role="alert">
-              <AppIcon name="alert" :size="15" class="alert-strip__icon" />
+              <AppIcon name="x" :size="15" class="alert-strip__icon" />
               <span>{{ errorMessage }}</span>
             </div>
 

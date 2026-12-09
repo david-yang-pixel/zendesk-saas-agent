@@ -2,7 +2,9 @@ import { createApp } from 'vue'
 import App from './App.vue'
 import { ADMIN_API_KEY } from './api/client'
 import { createAppRouter } from './router'
-import './styles.css'
+import './styles/tokens.css'
+import './styles/base.css'
+import './styles/components.css'
 
 async function bootstrap() {
   let preview = false

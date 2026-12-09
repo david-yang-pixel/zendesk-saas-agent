@@ -13,15 +13,15 @@ const { locale, setLocale, t } = useI18n()
 const { isDark, toggleTheme } = useTheme()
 
 const localizedNavItems = computed(() => [
-  { label: t('nav.tickets'), path: '/tickets', icon: 'inbox' as const },
-  { label: t('nav.model'), path: '/model', icon: 'cpu' as const },
-  { label: t('nav.skills'), path: '/skills', icon: 'skills' as const },
-  { label: t('nav.rules'), path: '/rules', icon: 'shield' as const },
-  { label: t('nav.tools'), path: '/tools', icon: 'server' as const },
+  { label: t('shell.nav.tickets'), path: '/tickets', icon: 'inbox' as const },
+  { label: t('shell.nav.model'), path: '/model', icon: 'cpu' as const },
+  { label: t('shell.nav.skills'), path: '/skills', icon: 'book' as const },
+  { label: t('shell.nav.rules'), path: '/rules', icon: 'shield' as const },
+  { label: t('shell.nav.tools'), path: '/tools', icon: 'plug' as const },
 ])
 
 const currentLabel = computed(
-  () => localizedNavItems.value.find((item) => item.path === route.path)?.label ?? t('nav.tickets'),
+  () => localizedNavItems.value.find((item) => item.path === route.path)?.label ?? t('shell.nav.tickets'),
 )
 
 function getStoredSidebarCollapsed(): boolean {
@@ -129,8 +129,8 @@ onMounted(async () => {
           <button
             type="button"
             class="brand-mark"
-            :title="isCollapsed ? t('nav.expand') : t('brand.name')"
-            :aria-label="isCollapsed ? t('nav.expand') : t('brand.name')"
+            :title="isCollapsed ? t('shell.nav.expand') : t('shell.brand.name')"
+            :aria-label="isCollapsed ? t('shell.nav.expand') : t('shell.brand.name')"
             @click="toggleSidebar"
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -139,8 +139,8 @@ onMounted(async () => {
             </svg>
           </button>
           <div v-show="!isCollapsed" class="rail-brand__copy">
-            <span class="rail-brand__name">{{ t('brand.name') }}</span>
-            <span class="rail-brand__sub">{{ t('workspace.title') }}</span>
+            <span class="rail-brand__name">{{ t('shell.brand.name') }}</span>
+            <span class="rail-brand__sub">{{ t('shell.workspace.title') }}</span>
           </div>
         </div>
       </div>
@@ -166,7 +166,7 @@ onMounted(async () => {
         <div v-show="!isCollapsed" class="rail-env-row">
           <span class="env-badge">
             <span class="env-badge__dot" aria-hidden="true" />
-            <span>{{ t('workspace.env') }}</span>
+            <span>{{ t('shell.workspace.env') }}</span>
           </span>
         </div>
 
@@ -178,7 +178,7 @@ onMounted(async () => {
               title="切换至简体中文"
               @click="setLocale('zh-CN')"
             >
-              {{ t('lang.zh') }}
+              {{ t('shell.lang.zh') }}
             </button>
             <button
               type="button"
@@ -186,14 +186,14 @@ onMounted(async () => {
               title="Switch to English"
               @click="setLocale('en-US')"
             >
-              {{ t('lang.en') }}
+              {{ t('shell.lang.en') }}
             </button>
           </div>
 
           <button
             type="button"
             class="theme-btn"
-            :title="isDark ? t('theme.light') : t('theme.dark')"
+            :title="isDark ? t('shell.theme.light') : t('shell.theme.dark')"
             aria-label="Toggle Theme"
             @click="toggleTheme"
           >
@@ -204,25 +204,25 @@ onMounted(async () => {
         <button
           type="button"
           class="rail-collapse-btn"
-          :title="isCollapsed ? t('nav.expand') : t('nav.collapse')"
-          :aria-label="isCollapsed ? t('nav.expand') : t('nav.collapse')"
+          :title="isCollapsed ? t('shell.nav.expand') : t('shell.nav.collapse')"
+          :aria-label="isCollapsed ? t('shell.nav.expand') : t('shell.nav.collapse')"
           @click="toggleSidebar"
         >
-          <AppIcon name="sidebar" :size="15" />
-          <span v-show="!isCollapsed">{{ t('nav.collapse') }}</span>
+          <AppIcon name="layout" :size="15" />
+          <span v-show="!isCollapsed">{{ t('shell.nav.collapse') }}</span>
         </button>
 
         <div class="rail-account">
           <div class="rail-avatar" :title="session?.username">{{ session?.username?.slice(0, 1).toUpperCase() }}</div>
           <div v-show="!isCollapsed" class="rail-user-copy">
             <strong>{{ session?.username }}</strong>
-            <span>{{ t('user.admin') }}</span>
+            <span>{{ t('shell.user.admin') }}</span>
           </div>
           <button
             type="button"
             class="icon-btn"
-            :aria-label="t('user.logout')"
-            :title="t('user.logout')"
+            :aria-label="t('shell.user.logout')"
+            :title="t('shell.user.logout')"
             @click="signOut"
           >
             <AppIcon name="logout" :size="15" />
@@ -248,7 +248,7 @@ onMounted(async () => {
         <button
           type="button"
           class="theme-btn"
-          :title="isDark ? t('theme.light') : t('theme.dark')"
+          :title="isDark ? t('shell.theme.light') : t('shell.theme.dark')"
           aria-label="Toggle Theme"
           @click="toggleTheme"
         >
