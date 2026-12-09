@@ -430,7 +430,57 @@ describe('TicketsPage · actions (spec 6.1.6)', () => {
     expect(toastTexts()).toEqual(['这张工单的状态已经变了，请刷新后再看。'])
     expect(useToast().toasts.value[0].tone).toBe('fail')
     expect(dialog()).toBeNull()
+  })
+
+  it('a skip refused with 409 refreshes the list and the open run, so the new status shows', async () => {
+    const items = [listItem(1, { status: 'queued' })]
+    const skipJob = vi.fn(async () => {
+      // Someone else cancelled it first.
+      items[0] = listItem(1, { status: 'cancelled' })
+      throw new AdminApiHttpError(409, '/api/traces/job-1/skip', 'Job is not queued or failed')
+    })
+    const api = apiWith(items, { skipJob })
+    const wrapper = await mountPage(api)
+    expect(wrapper.get('.head').text()).toContain('排队中')
     expect(api.getTraces).toHaveBeenCalledTimes(1)
+    expect(api.getTrace).toHaveBeenCalledTimes(1)
+
+    await wrapper.get('[data-action="skip"]').trigger('click')
+    dialogButton('confirm').click()
+    await flushPromises()
+
+    expect(toastTexts()).toEqual(['这张工单的状态已经变了，请刷新后再看。'])
+    expect(api.getTraces).toHaveBeenCalledTimes(2)
+    expect(api.getTrace).toHaveBeenCalledTimes(2)
+    expect(api.getTrace).toHaveBeenLastCalledWith(1, 'job-1')
+    expect(wrapper.get('.head').text()).toContain('已取消')
+    expect(selectedJob(wrapper)).toBe('job-1')
+  })
+
+  it('a plain refresh reloads the open run when its row now has another status', async () => {
+    const items = [listItem(1, { status: 'queued' }), listItem(2)]
+    const api = apiWith(items)
+    const wrapper = await mountPage(api)
+    expect(wrapper.get('.head').text()).toContain('排队中')
+    expect(api.getTrace).toHaveBeenCalledTimes(1)
+
+    items[0] = listItem(1, { status: 'failed' })
+    await wrapper.get('[data-refresh]').trigger('click')
+    await flushPromises()
+
+    expect(api.getTrace).toHaveBeenCalledTimes(2)
+    expect(api.getTrace).toHaveBeenLastCalledWith(1, 'job-1')
+    expect(wrapper.get('.head').text()).toContain('失败')
+    expect(selectedJob(wrapper)).toBe('job-1')
+  })
+
+  it('a plain refresh whose row kept its status does not reload the run', async () => {
+    const api = apiWith([listItem(1), listItem(2)])
+    const wrapper = await mountPage(api)
+    await wrapper.get('[data-refresh]').trigger('click')
+    await flushPromises()
+    expect(api.getTraces).toHaveBeenCalledTimes(2)
+    expect(api.getTrace).toHaveBeenCalledTimes(1)
   })
 
   it('shows the spec message for a refused retry', async () => {

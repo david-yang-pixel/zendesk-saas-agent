@@ -87,9 +87,12 @@ async function run(action: TicketAction) {
     const result = await REQUESTS[action](jobId)
     if (result.ok === false) throw new Error(result.message)
   } catch (error) {
-    const conflict = error instanceof AdminApiHttpError && error.status === 409 ? CONFLICTS[action] : undefined
+    const refused = error instanceof AdminApiHttpError && error.status === 409
+    const conflict = refused ? CONFLICTS[action] : undefined
     const reasonText = error instanceof Error ? error.message : String(error)
     show(conflict ? t(conflict) : fill(t(`tickets.actions.${action}_failed`), { reason: reasonText }), 'fail')
+    // The run changed under the user: the advice to look again only works if the page does.
+    if (refused) emit('changed')
     return
   } finally {
     inFlight.value = inFlight.value.filter((entry) => entry !== key)
