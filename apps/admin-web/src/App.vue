@@ -13,20 +13,16 @@ const { locale, setLocale, t } = useI18n()
 const { isDark, toggleTheme } = useTheme()
 
 const localizedNavItems = computed(() => [
-  { label: t('nav.runs'), path: '/runs', icon: 'runs' as const },
+  { label: t('nav.tickets'), path: '/tickets', icon: 'inbox' as const },
   { label: t('nav.model'), path: '/model', icon: 'cpu' as const },
+  { label: t('nav.skills'), path: '/skills', icon: 'skills' as const },
   { label: t('nav.rules'), path: '/rules', icon: 'shield' as const },
   { label: t('nav.tools'), path: '/tools', icon: 'server' as const },
 ])
 
-const currentLabel = computed(() => {
-  const p = route.path
-  if (p === '/runs') return t('nav.runs')
-  if (p === '/model') return t('nav.model')
-  if (p === '/rules') return t('nav.rules')
-  if (p === '/tools') return t('nav.tools')
-  return String(route.meta.label ?? t('nav.runs'))
-})
+const currentLabel = computed(
+  () => localizedNavItems.value.find((item) => item.path === route.path)?.label ?? t('nav.tickets'),
+)
 
 function getStoredSidebarCollapsed(): boolean {
   try {
