@@ -170,18 +170,78 @@ describe('RunStateControl', () => {
     expect(api.getConfig).toHaveBeenCalledTimes(1)
 
     await choose(wrapper, 'paused')
+    await flushPromises()
+    // Opening the menu read it once; the confirmed change hits the 409 and reads again.
+    expect(api.getConfig).toHaveBeenCalledTimes(2)
     confirmButton().click()
     await flushPromises()
 
-    expect(api.getConfig).toHaveBeenCalledTimes(2)
+    expect(api.getConfig).toHaveBeenCalledTimes(3)
     expect(toasts().map((toast) => [toast.message, toast.tone])).toEqual([[CONFLICT_MESSAGE, 'fail']])
     expect(wrapper.get('[data-run-trigger]').text()).toBe('运行中')
+  })
+
+  it('on a 409 whose re-read fails it says so with the error, and never claims 已重新读取', async () => {
+    const snapshot = await snapshotWith('running')
+    const getConfig = vi.fn<AdminApiClient['getConfig']>()
+    getConfig.mockResolvedValueOnce(snapshot) // mount
+    getConfig.mockResolvedValueOnce(snapshot) // menu opened
+    getConfig.mockRejectedValueOnce(new Error('offline')) // re-read after the 409
+    const api = fakeApi({
+      getConfig,
+      saveConfig: vi.fn(async () => { throw new AdminApiHttpError(409, '/api/config', 'revision mismatch') }),
+    })
+    const wrapper = await mountControl(api)
+
+    await choose(wrapper, 'paused')
+    await flushPromises()
+    confirmButton().click()
+    await flushPromises()
+
+    expect(toasts()).toHaveLength(1)
+    expect(toasts()[0].tone).toBe('fail')
+    expect(toasts()[0].message).toBe('运行状态已被其他人修改，重新读取失败：offline')
+    expect(toasts()[0].message).not.toContain('已重新读取')
+    expect(wrapper.get('[data-run-trigger]').text()).toBe('状态未知')
+  })
+
+  it('opening the menu reads the config again', async () => {
+    const api = await runningApi()
+    const wrapper = await mountControl(api)
+    expect(api.getConfig).toHaveBeenCalledTimes(1)
+
+    await wrapper.get('[data-run-trigger]').trigger('click')
+    await flushPromises()
+    expect(api.getConfig).toHaveBeenCalledTimes(2)
+
+    // Closing the menu again reads nothing.
+    await wrapper.get('[data-run-trigger]').trigger('click')
+    await flushPromises()
+    expect(api.getConfig).toHaveBeenCalledTimes(2)
+  })
+
+  it('a failed read after an earlier success says 状态未知 instead of showing the old state', async () => {
+    const snapshot = await snapshotWith('running')
+    const getConfig = vi.fn<AdminApiClient['getConfig']>()
+    getConfig.mockResolvedValueOnce(snapshot)
+    getConfig.mockRejectedValueOnce(new Error('offline'))
+    const wrapper = await mountControl(fakeApi({ getConfig }))
+    expect(wrapper.get('[data-run-trigger]').text()).toBe('运行中')
+
+    await wrapper.get('[data-run-trigger]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-run-trigger]').text()).toBe('状态未知')
+    expect(wrapper.text()).not.toContain('运行中')
+    expect(wrapper.find('[data-run-option]').exists()).toBe(false)
+    expect(wrapper.find('[data-run-retry]').exists()).toBe(true)
   })
 
   it('when the config cannot be read it says 状态未知, never 运行中, and can retry', async () => {
     const snapshot = await snapshotWith('running')
     const getConfig = vi.fn<AdminApiClient['getConfig']>()
-    getConfig.mockRejectedValueOnce(new Error('offline'))
+    getConfig.mockRejectedValueOnce(new Error('offline')) // mount
+    getConfig.mockRejectedValueOnce(new Error('offline')) // menu opened
     getConfig.mockResolvedValue(snapshot)
     const wrapper = await mountControl(fakeApi({ getConfig }))
 
@@ -190,11 +250,12 @@ describe('RunStateControl', () => {
     expect(wrapper.get('[data-run-trigger] .dot').classes()).toContain('idle')
 
     await wrapper.get('[data-run-trigger]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('[data-run-option]').exists()).toBe(false)
     await wrapper.get('[data-run-retry]').trigger('click')
     await flushPromises()
 
-    expect(getConfig).toHaveBeenCalledTimes(2)
+    expect(getConfig).toHaveBeenCalledTimes(3)
     expect(wrapper.get('[data-run-trigger]').text()).toBe('运行中')
   })
 

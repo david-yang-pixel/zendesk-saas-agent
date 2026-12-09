@@ -3,7 +3,7 @@ import { nextTick } from 'vue'
 import { createMemoryHistory } from 'vue-router'
 import App from './App.vue'
 import { ADMIN_API_KEY, type AdminApiClient } from './api/client'
-import { resetAdminConfigStore } from './composables/useAdminConfig'
+import { resetAdminConfigStore, useAdminConfig } from './composables/useAdminConfig'
 import { createAppRouter } from './router'
 import { fakeApi } from './test/fake-api'
 import { installFakeMatchMedia } from './test/match-media'
@@ -226,6 +226,66 @@ describe('Casework 管理后台壳', () => {
       expect(wrapper.find('aside').exists()).toBe(false)
       expect(wrapper.get('form').text()).not.toBe('')
       expect(wrapper.text()).toContain('已安全退出管理后台。')
+    })
+
+    it('退出后重新登录，若读不到运行状态就显示状态未知，而不是上一个会话的状态', async () => {
+      const running = await fakeApi().getConfig()
+      const getConfig = vi.fn<AdminApiClient['getConfig']>()
+      getConfig.mockResolvedValueOnce({ ...running, config: { ...running.config, desiredState: 'running' } })
+      getConfig.mockRejectedValue(new Error('offline'))
+      const { wrapper } = await mountConsole('/', fakeApi({ getConfig }))
+      expect(wrapper.get('[data-run-trigger]').text()).toBe('运行中')
+
+      await wrapper.get('[data-user-trigger]').trigger('click')
+      await wrapper.get('[data-sign-out]').trigger('click')
+      await flushPromises()
+      await wrapper.get('#auth-pass').setValue('secret')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+
+      expect(wrapper.find('aside').exists()).toBe(true)
+      expect(wrapper.get('[data-run-trigger]').text()).toBe('状态未知')
+      expect(wrapper.text()).not.toContain('运行中')
+    })
+
+    it('最近一次读取失败时不再声称已暂停', async () => {
+      const paused = await fakeApi().getConfig()
+      const getConfig = vi.fn<AdminApiClient['getConfig']>()
+      getConfig.mockResolvedValueOnce(paused)
+      getConfig.mockRejectedValue(new Error('offline'))
+      const { wrapper } = await mountConsole('/', fakeApi({ getConfig }))
+      expect(wrapper.find('[data-paused-banner]').exists()).toBe(true)
+
+      await wrapper.get('[data-run-trigger]').trigger('click')
+      await flushPromises()
+
+      expect(wrapper.get('[data-run-trigger]').text()).toBe('状态未知')
+      expect(wrapper.find('[data-paused-banner]').exists()).toBe(false)
+    })
+
+    it('改密码后清掉共享的配置快照', async () => {
+      const api = fakeApi({
+        getSession: vi.fn(async () => ({ username: 'admin', csrfToken: 'csrf', forcePasswordChange: true })),
+      })
+      await useAdminConfig(api).load()
+      expect(useAdminConfig(api).snapshot.value).not.toBeNull()
+
+      const router = createAppRouter(createMemoryHistory())
+      router.push('/')
+      await router.isReady()
+      const wrapper = mount(App, { global: { plugins: [router], provide: { [ADMIN_API_KEY as symbol]: api } }, attachTo: document.body })
+      mounted.push(wrapper)
+      await flushPromises()
+
+      await wrapper.get('#auth-cur-pwd').setValue('old-password')
+      await wrapper.get('#auth-new-pwd').setValue('new-password-1')
+      await wrapper.get('#auth-cfm-pwd').setValue('new-password-1')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+
+      expect(api.changePassword).toHaveBeenCalledTimes(1)
+      expect(wrapper.text()).toContain('密码已更新')
+      expect(useAdminConfig(api).snapshot.value).toBeNull()
     })
   })
 })

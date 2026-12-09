@@ -7,6 +7,7 @@ import AppSidebar from './components/shell/AppSidebar.vue'
 import PausedBanner from './components/shell/PausedBanner.vue'
 import ToastHost from './components/ToastHost.vue'
 import { ADMIN_API_KEY, createAdminApiClient, type AdminSession } from './api/client'
+import { clearAdminConfig } from './composables/useAdminConfig'
 import { useI18n } from './composables/useI18n'
 import { SIDEBAR_DEFAULT, SIDEBAR_ICON, useSidebarWidth } from './composables/useSidebarWidth'
 import { useViewport } from './composables/useViewport'
@@ -51,6 +52,7 @@ async function signOut() {
   try {
     await api.logout()
   } finally {
+    clearAdminConfig()
     session.value = null
     authState.value = 'signed-out'
     authNotice.value = t('auth.signed_out')
@@ -58,6 +60,7 @@ async function signOut() {
 }
 
 function passwordChanged() {
+  clearAdminConfig()
   session.value = null
   authState.value = 'signed-out'
   authNotice.value = t('auth.password_updated')
