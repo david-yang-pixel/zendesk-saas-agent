@@ -7,7 +7,7 @@ import CopyButton from '../components/CopyButton.vue'
 import Notice from '../components/Notice.vue'
 import PageHeader from '../components/PageHeader.vue'
 import { useI18n } from '../composables/useI18n'
-import { paramsFromSchema } from '../lib/schema-params'
+import { paramsFromSchema, schemaParamsState } from '../lib/schema-params'
 
 interface ServiceView {
   service: McpService
@@ -91,6 +91,7 @@ const selectedTool = computed(() => {
   return name === null || name === undefined ? undefined : selectedView.value?.tools.find((tool) => tool.name === name)
 })
 const params = computed(() => paramsFromSchema(selectedTool.value?.inputSchema))
+const paramsState = computed(() => schemaParamsState(selectedTool.value?.inputSchema))
 const rawSchema = computed(() => {
   const schema = selectedTool.value?.inputSchema
   if (schema === undefined || schema === null) return ''
@@ -205,7 +206,7 @@ function showsError(service: McpService): boolean {
             </div>
             <div class="sec">
               <div class="sec-h">{{ t('tools.section.params') }}</div>
-              <table v-if="params.length" class="grid">
+              <table v-if="paramsState === 'list'" class="grid">
                 <thead>
                   <tr>
                     <th class="c-name">{{ t('tools.col.param') }}</th>
@@ -223,6 +224,7 @@ function showsError(service: McpService): boolean {
                   </tr>
                 </tbody>
               </table>
+              <p v-else-if="paramsState === 'unreadable'" class="muted">{{ t('tools.params_unreadable') }}</p>
               <p v-else class="muted">{{ t('tools.no_params') }}</p>
               <details v-if="rawSchema" class="raw">
                 <summary>{{ t('tools.raw_schema') }}</summary>
