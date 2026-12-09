@@ -6,7 +6,7 @@ import json
 import os
 import time
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -14,7 +14,7 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import desc, func, insert, select, text, update
+from sqlalchemy import String, cast as sql_cast, desc, func, insert, or_, select, text, update
 
 from casework_admin.postgres_reads import select_runs_with_ticket_state, ticket_coverage
 from casework_admin.read_models import TicketCoverage
@@ -33,6 +33,7 @@ from casework_persistence.models import (
     HumanHandoffRow,
     OutboxMessage,
     PublicDelivery,
+    RunRecordRow,
     TicketState,
 )
 
@@ -49,6 +50,8 @@ class TraceListItem(BaseModel):
     created_at: str
     finished_at: str | None = None
     duration: str
+    duration_ms: int | None = None
+    end_reason: str | None = None
     customer_message: str = ""
     requester_email: str = ""
     model: str = ""
@@ -194,13 +197,20 @@ def _utc(value: datetime | None) -> str:
     return aware.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _elapsed_ms(start: datetime, end: datetime | None) -> int:
+    """Milliseconds from ``start`` to ``end`` (now when unfinished), never negative.
+
+    Naive datetimes (SQLite) are read as UTC, aware ones (Postgres) are converted.
+    """
+    s = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
+    e = (end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)) if end else datetime.now(UTC)
+    return max(0, int((e - s).total_seconds() * 1000))
+
+
 def _calc_duration(start: datetime | None, end: datetime | None) -> str:
     if start is None:
         return "-"
-    s = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
-    e = (end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)) if end else datetime.now(UTC)
-    sec = max(0, int((e - s).total_seconds()))
-    m, remainder = divmod(sec, 60)
+    m, remainder = divmod(_elapsed_ms(start, end) // 1000, 60)
     return f"{m}m {remainder}s" if m else f"{remainder}s"
 
 
@@ -387,6 +397,16 @@ def _cancel_job(job: CaseJobRow, reason: str) -> None:
     job.finished_at = job.updated_at = now
 
 
+# Job states that count as "in progress" for the list's status=running filter.
+_RUNNING_STATUSES = ("claimed", "sandbox_creating", "running", "finalizing")
+_DOCKER_SOCKET = Path("/var/run/docker.sock")
+
+
+def _like_contains(term: str) -> str:
+    """LIKE pattern matching ``term`` literally; pair with ``escape="\\"``."""
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
 async def _fetch_zendesk_ticket_meta(ticket_id: int) -> dict[str, str]:
     if ticket_id in _TICKET_META_CACHE:
         return _TICKET_META_CACHE[ticket_id]
@@ -502,13 +522,26 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
     async def list_traces(
         query: str = Query(default=""),
         status: str = Query(default=""),
+        days: int | None = Query(default=None, ge=1),
     ) -> TraceListResponse:
+        stmt = select_runs_with_ticket_state()
+        if status == "running":
+            stmt = stmt.where(CaseJobRow.status.in_(_RUNNING_STATUSES))
+        elif status and status != "all":
+            stmt = stmt.where(CaseJobRow.status == status)
+        if days is not None:
+            stmt = stmt.where(CaseJobRow.created_at >= datetime.now(UTC) - timedelta(days=days))
+        term = query.strip()
+        if term:
+            pattern = _like_contains(term)
+            stmt = stmt.where(or_(
+                sql_cast(CaseJobRow.ticket_id, String).ilike(pattern, escape="\\"),
+                CaseJobRow.job_id.ilike(pattern, escape="\\"),
+                RunRecordRow.active_question["customer_message"].as_string().ilike(pattern, escape="\\"),
+                RunRecordRow.active_question["requester_email"].as_string().ilike(pattern, escape="\\"),
+            ))
         async with transaction_scope() as session:
-            stmt = (
-                select_runs_with_ticket_state()
-                .order_by(desc(CaseJobRow.created_at))
-                .limit(200)
-            )
+            stmt = stmt.order_by(desc(CaseJobRow.created_at)).limit(200)
             res = await session.execute(stmt)
             rows = res.all()
 
@@ -527,12 +560,6 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
         items: list[TraceListItem] = []
         now = datetime.now(UTC)
         for job, run, state in rows:
-            if status and status != "all":
-                if status == "running" and job.status in {"running", "leased"}:
-                    pass
-                elif job.status != status:
-                    continue
-
             active_q = (run.active_question if run and isinstance(run.active_question, dict) else {})
             outcome = (run.outcome if run and isinstance(run.outcome, dict) else {})
 
@@ -546,13 +573,6 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
                 meta = _TICKET_META_CACHE.get(job.ticket_id)
                 if meta:
                     customer_msg = meta.get("subject") or meta.get("message") or ""
-            if not customer_msg:
-                if job.status == "cancelled":
-                    customer_msg = f"工单 #{job.ticket_id} (触发人工优先保护拦截)"
-                elif job.status == "completed":
-                    customer_msg = f"工单 #{job.ticket_id} (已完成排障处理)"
-                else:
-                    customer_msg = f"工单 #{job.ticket_id} (已接收)"
 
             email = active_q.get("requester_email") or ""
             model_used = active_q.get("model") or ""
@@ -563,17 +583,6 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             delivery_status = public_statuses.get(job.job_id, delivery_status)
             if not delivery_status and outbox_msg:
                 delivery_status = outbox_msg.status
-
-            if query:
-                q = query.casefold()
-                matches = (
-                    str(job.ticket_id).casefold() in q
-                    or str(job.job_id).casefold() in q
-                    or customer_msg.casefold() in q
-                    or email.casefold() in q
-                )
-                if not matches:
-                    continue
 
             tool_count = _count_run_tool_calls(run)
 
@@ -586,6 +595,11 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
                     created_at=_utc(job.created_at),
                     finished_at=_utc(job.finished_at),
                     duration=_calc_duration(job.created_at, job.finished_at),
+                    duration_ms=(
+                        _elapsed_ms(job.created_at, job.finished_at)
+                        if job.finished_at is not None else None
+                    ),
+                    end_reason=_str_or_empty(outcome.get("error")) or job.dead_letter_reason or None,
                     customer_message=customer_msg,
                     requester_email=email,
                     model=model_used,
@@ -674,13 +688,10 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             or None
         )
 
-        duration_ms = None
-        if best_job.finished_at is not None:
-            started, finished = (
-                v.replace(tzinfo=UTC) if v.tzinfo is None else v.astimezone(UTC)
-                for v in (best_job.created_at, best_job.finished_at)
-            )
-            duration_ms = max(0, int((finished - started).total_seconds() * 1000))
+        duration_ms = (
+            _elapsed_ms(best_job.created_at, best_job.finished_at)
+            if best_job.finished_at is not None else None
+        )
         rounds = parse_rounds(outcome.get("rounds"))
         steps = normalize_steps(
             best_run.tool_call_records if best_run else None, rounds, final_reply,
@@ -1247,10 +1258,9 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
     @router.get("/logs/live")
     async def get_live_logs(tail: int = 150) -> dict[str, Any]:
         lines: list[str] = []
-        sock_path = Path("/var/run/docker.sock")
-        if sock_path.exists():  # noqa: ASYNC240
+        if _DOCKER_SOCKET.exists():  # noqa: ASYNC240
             try:
-                transport = httpx.AsyncHTTPTransport(uds=str(sock_path))
+                transport = httpx.AsyncHTTPTransport(uds=str(_DOCKER_SOCKET))
                 async with httpx.AsyncClient(transport=transport) as client:
                     res = await client.get(
                         f"http://localhost/containers/casework-greenfield-pi-agent-1/logs?stdout=1&stderr=1&tail={tail}&timestamps=1",
@@ -1270,16 +1280,7 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             except Exception:
                 pass
 
-        if not lines:
-            async with transaction_scope() as session:
-                stmt = select(CaseJobRow).order_by(desc(CaseJobRow.updated_at)).limit(40)
-                res = await session.execute(stmt)
-                jobs = res.scalars().all()
-                for j in reversed(jobs):
-                    status_icon = "✅" if j.status == "completed" else "⏳" if j.status == "running" else "⚠️"
-                    lines.append(f"[{_utc(j.updated_at)}] {status_icon} Ticket #{j.ticket_id} | Status: {j.status} | Attempts: {j.attempts} | DeadLetterReason: {j.dead_letter_reason or 'None'}")
-
-        return {"lines": lines, "total": len(lines)}
+        return {"lines": lines, "total": len(lines), "available": bool(lines)}
 
     # Mount modern routes
     app.include_router(router)
