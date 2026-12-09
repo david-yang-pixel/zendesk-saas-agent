@@ -3,21 +3,40 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
-from datetime import UTC, datetime
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import desc, func, select, text, update
+from sqlalchemy import String, cast as sql_cast, desc, func, insert, or_, select, text, update
 
 from casework_admin.postgres_reads import select_runs_with_ticket_state, ticket_coverage
 from casework_admin.read_models import TicketCoverage
-from casework_persistence.models import CaseJobRow, EventRecord, OutboxMessage, PublicDelivery, TicketState
+from casework_admin.skills_store import (
+    SkillConflict,
+    SkillEditsUnavailable,
+    SkillNotFound,
+    SkillStore,
+    SkillValidationError,
+    SkillView,
+)
+from casework_admin.trace_steps import normalize_steps, parse_rounds
+from casework_persistence.models import (
+    CaseJobRow,
+    EventRecord,
+    HumanHandoffRow,
+    OutboxMessage,
+    PublicDelivery,
+    RunRecordRow,
+    TicketState,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -32,6 +51,8 @@ class TraceListItem(BaseModel):
     created_at: str
     finished_at: str | None = None
     duration: str
+    duration_ms: int | None = None
+    end_reason: str | None = None
     customer_message: str = ""
     requester_email: str = ""
     model: str = ""
@@ -124,14 +145,18 @@ class McpMeshResponse(BaseModel):
 
 
 class SkillItem(BaseModel):
+    id: str
     name: str
     description: str
-    path: str
     content: str
+    revision: str
+    edited: bool
+    repo_changed_since_edit: bool
 
 
 class SkillSaveRequest(BaseModel):
     content: str
+    expected_revision: str
 
 
 class ModeUpdateRequest(BaseModel):
@@ -173,13 +198,40 @@ def _utc(value: datetime | None) -> str:
     return aware.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _elapsed_ms(start: datetime, end: datetime | None) -> int:
+    """Milliseconds from ``start`` to ``end`` (now when unfinished), never negative.
+
+    Naive datetimes (SQLite) are read as UTC, aware ones (Postgres) are converted.
+    """
+    s = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
+    e = (end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)) if end else datetime.now(UTC)
+    return max(0, int((e - s).total_seconds() * 1000))
+
+
+def _run_duration_ms(run: RunRecordRow | None, job_status: str) -> int | None:
+    """Processing time of the job's latest attempt, or None when there is none to show.
+
+    Not the job's ``created_at``: a retried job keeps its original one, and a skipped
+    queued job never ran. While the job is queued or in progress its run record, if
+    any, belongs to an earlier attempt (a retry re-queues the same job), so there is
+    no time yet. The attempt's own ``outcome.total_duration_ms`` comes first: the
+    agent writes it on every finish, while ``started_at`` keeps the first attempt's.
+    """
+    if run is None or job_status == "queued" or job_status in _RUNNING_STATUSES:
+        return None
+    outcome = run.outcome if isinstance(run.outcome, dict) else {}
+    total = outcome.get("total_duration_ms")
+    if isinstance(total, (int, float)) and not isinstance(total, bool) and math.isfinite(total) and total >= 0:
+        return int(total)
+    if run.started_at is None:
+        return None
+    return _elapsed_ms(run.started_at, run.finished_at)
+
+
 def _calc_duration(start: datetime | None, end: datetime | None) -> str:
     if start is None:
         return "-"
-    s = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
-    e = (end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)) if end else datetime.now(UTC)
-    sec = max(0, int((e - s).total_seconds()))
-    m, remainder = divmod(sec, 60)
+    m, remainder = divmod(_elapsed_ms(start, end) // 1000, 60)
     return f"{m}m {remainder}s" if m else f"{remainder}s"
 
 
@@ -317,80 +369,6 @@ def _credential_value(name: str, *, for_mesh: bool = False) -> str:
             continue
     return ""
 
-def _guess_service(tool_name: str) -> str:
-    name = tool_name.lower()
-    if "db" in name or "sql" in name:
-        return "db-gateway"
-    if "signoz" in name or "log" in name or "trace" in name or name == "sz_run":
-        return "signoz"
-    if "source" in name or "repo" in name or "code" in name:
-        return "source"
-    if "feishu" in name:
-        return "feishu"
-    if "github" in name or "issue" in name or "pr" in name:
-        return "github"
-    if "doc" in name or "article" in name:
-        return "docs"
-    if "ticket" in name or "user" in name or "zd" in name:
-        return "zendesk"
-    if "relay" in name or "native" in name or "message" in name:
-        return "zendesk-browser-relay"
-    return "mcp"
-
-def _parse_tool_result(raw: Any) -> Any:
-    if isinstance(raw, dict):
-        csv_text = raw.get("csv")
-        if isinstance(csv_text, str) and "," in csv_text:
-            try:
-                import csv
-                import io
-                clean_lines = [line for line in csv_text.splitlines() if not line.startswith("(")]
-                reader = csv.DictReader(io.StringIO("\n".join(clean_lines)))
-                rows = list(reader)
-                if rows:
-                    return rows
-            except Exception:
-                pass
-        return raw
-    if isinstance(raw, str):
-        if not raw.strip():
-            return ""
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                return _parse_tool_result(parsed)
-            return parsed
-        except Exception:
-            if '"csv": "' in raw or '"csv":"' in raw:
-                try:
-                    import csv
-                    import io
-                    start = raw.index('"csv": "') + len('"csv": "') if '"csv": "' in raw else raw.index('"csv":"') + len('"csv":"')
-                    csv_part = raw[start:]
-                    if csv_part.endswith('"}') or csv_part.endswith('"'):
-                        csv_part = csv_part.rsplit('"', 1)[0]
-                    csv_text = csv_part.replace('\\n', '\n').replace('\\"', '"').replace('\\\\', '\\')
-                    clean_lines = [line for line in csv_text.splitlines() if not line.startswith("(") and "," in line]
-                    reader = csv.DictReader(io.StringIO("\n".join(clean_lines)))
-                    rows = list(reader)
-                    if rows and len(rows[0]) > 1:
-                        return rows
-                except Exception:
-                    pass
-            if "\n" in raw and "," in raw:
-                try:
-                    import csv
-                    import io
-                    clean_lines = [line for line in raw.splitlines() if not line.startswith("(") and "," in line]
-                    reader = csv.DictReader(io.StringIO("\n".join(clean_lines)))
-                    rows = list(reader)
-                    if rows and len(rows[0]) > 1:
-                        return rows
-                except Exception:
-                    pass
-            return raw
-    return raw
-
 def _count_run_tool_calls(run: Any) -> int:
     if not run:
         return 0
@@ -412,18 +390,43 @@ def _run_reply(run: Any, outbox_body: str = "") -> tuple[str, Literal["public", 
     """
     outcome = run.outcome if run and isinstance(run.outcome, dict) else {}
     if outcome.get("internal_draft"):
-        return outcome["internal_draft"], "internal_draft"
+        return _str_or_empty(outcome["internal_draft"]), "internal_draft"
     delivery = outcome.get("delivery")
     if isinstance(delivery, dict) and delivery.get("channel") == "zendesk-internal-note":
         # Runs recorded before internal_draft existed keep the delivered draft
         # only in the reviewed answer step.
         records = run.tool_call_records if isinstance(run.tool_call_records, list) else []
-        answers = [st.get("text") or "" for st in records if isinstance(st, dict) and st.get("type") == "answer"]
+        answers = [_str_or_empty(st.get("text")) for st in records if isinstance(st, dict) and st.get("type") == "answer"]
         marker = "=== CUSTOMER REPLY ==="
         if answers and marker in answers[-1]:
             return answers[-1].split(marker, 1)[1].split("=== INTERNAL NOTE ===", 1)[0].strip(), "internal_draft"
         return "", "internal_draft"
-    return outcome.get("final_reply") or outcome.get("answer") or outbox_body or "", "public"
+    return _str_or_empty(outcome.get("final_reply")) or _str_or_empty(outcome.get("answer")) or outbox_body or "", "public"
+
+
+def _str_or_empty(value: object) -> str:
+    """Legacy run outcomes may hold non-string values; treat them as absent."""
+    return value if isinstance(value, str) else ""
+
+
+def _cancel_job(job: CaseJobRow, reason: str) -> None:
+    """Cancel a job on an operator's behalf and release its lease."""
+    now = datetime.now(UTC)
+    job.status = "cancelled"
+    job.dead_letter_reason = reason
+    job.lease_owner = job.lease_expires_at = None
+    job.finished_at = job.updated_at = now
+
+
+# Job states that count as "in progress" for the list's status=running filter.
+_RUNNING_STATUSES = ("claimed", "sandbox_creating", "running", "finalizing")
+_DOCKER_SOCKET = Path("/var/run/docker.sock")
+
+
+def _like_contains(term: str) -> str:
+    """LIKE pattern matching ``term`` literally; pair with ``escape="\\"``."""
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 async def _fetch_zendesk_ticket_meta(ticket_id: int) -> dict[str, str]:
     if ticket_id in _TICKET_META_CACHE:
@@ -540,13 +543,26 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
     async def list_traces(
         query: str = Query(default=""),
         status: str = Query(default=""),
+        days: int | None = Query(default=None, ge=1),
     ) -> TraceListResponse:
+        stmt = select_runs_with_ticket_state()
+        if status == "running":
+            stmt = stmt.where(CaseJobRow.status.in_(_RUNNING_STATUSES))
+        elif status and status != "all":
+            stmt = stmt.where(CaseJobRow.status == status)
+        if days is not None:
+            stmt = stmt.where(CaseJobRow.created_at >= datetime.now(UTC) - timedelta(days=days))
+        term = query.strip()
+        if term:
+            pattern = _like_contains(term)
+            stmt = stmt.where(or_(
+                sql_cast(CaseJobRow.ticket_id, String).ilike(pattern, escape="\\"),
+                CaseJobRow.job_id.ilike(pattern, escape="\\"),
+                RunRecordRow.active_question["customer_message"].as_string().ilike(pattern, escape="\\"),
+                RunRecordRow.active_question["requester_email"].as_string().ilike(pattern, escape="\\"),
+            ))
         async with transaction_scope() as session:
-            stmt = (
-                select_runs_with_ticket_state()
-                .order_by(desc(CaseJobRow.created_at))
-                .limit(200)
-            )
+            stmt = stmt.order_by(desc(CaseJobRow.created_at)).limit(200)
             res = await session.execute(stmt)
             rows = res.all()
 
@@ -565,12 +581,6 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
         items: list[TraceListItem] = []
         now = datetime.now(UTC)
         for job, run, state in rows:
-            if status and status != "all":
-                if status == "running" and job.status in {"running", "leased"}:
-                    pass
-                elif job.status != status:
-                    continue
-
             active_q = (run.active_question if run and isinstance(run.active_question, dict) else {})
             outcome = (run.outcome if run and isinstance(run.outcome, dict) else {})
 
@@ -584,13 +594,6 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
                 meta = _TICKET_META_CACHE.get(job.ticket_id)
                 if meta:
                     customer_msg = meta.get("subject") or meta.get("message") or ""
-            if not customer_msg:
-                if job.status == "cancelled":
-                    customer_msg = f"工单 #{job.ticket_id} (触发人工优先保护拦截)"
-                elif job.status == "completed":
-                    customer_msg = f"工单 #{job.ticket_id} (已完成排障处理)"
-                else:
-                    customer_msg = f"工单 #{job.ticket_id} (已接收)"
 
             email = active_q.get("requester_email") or ""
             model_used = active_q.get("model") or ""
@@ -601,17 +604,6 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             delivery_status = public_statuses.get(job.job_id, delivery_status)
             if not delivery_status and outbox_msg:
                 delivery_status = outbox_msg.status
-
-            if query:
-                q = query.casefold()
-                matches = (
-                    str(job.ticket_id).casefold() in q
-                    or str(job.job_id).casefold() in q
-                    or customer_msg.casefold() in q
-                    or email.casefold() in q
-                )
-                if not matches:
-                    continue
 
             tool_count = _count_run_tool_calls(run)
 
@@ -624,6 +616,8 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
                     created_at=_utc(job.created_at),
                     finished_at=_utc(job.finished_at),
                     duration=_calc_duration(job.created_at, job.finished_at),
+                    duration_ms=_run_duration_ms(run, job.status),
+                    end_reason=_str_or_empty(outcome.get("error")) or job.dead_letter_reason or None,
                     customer_message=customer_msg,
                     requester_email=email,
                     model=model_used,
@@ -688,7 +682,7 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
         )
         if not customer_message:
             meta = await _fetch_zendesk_ticket_meta(ticket_id)
-            customer_message = meta.get("message") or meta.get("subject") or f"Zendesk 工单 #{ticket_id}"
+            customer_message = meta.get("message") or meta.get("subject") or ""
 
         requester_email = active_q.get("requester_email") or ""
         model_used = active_q.get("model") or ""
@@ -712,77 +706,11 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             or None
         )
 
-        # Normalize steps
-        raw_steps = (best_run.tool_call_records if best_run and isinstance(best_run.tool_call_records, list) else [])
-        steps = []
-        for _idx, st in enumerate(raw_steps):
-            if not isinstance(st, dict):
-                continue
-
-            step_type = st.get("type")
-            # Skip answer steps (already displayed in final_reply)
-            if step_type == "answer":
-                continue
-
-            # If trace recorded a thinking step
-            if step_type == "thinking":
-                thinking_text = st.get("text") or st.get("thinking") or ""
-                if thinking_text:
-                    steps.append({
-                        "type": "thinking",
-                        "thinking": thinking_text,
-                    })
-                continue
-
-            tname = st.get("tool_name") or st.get("toolName")
-            # Skip records that are neither tool_call nor have a tool name or call_id
-            if not tname and step_type != "tool_call" and not st.get("call_id"):
-                continue
-
-            tname = tname or "mcp_tool"
-            svc = st.get("service") or _guess_service(tname)
-
-            arguments = st.get("arguments") or st.get("args") or {}
-            raw_summary = st.get("summary") or st.get("result") or ""
-
-            # If arguments is empty and summary has JSON with query or arguments, extract it
-            if not arguments and isinstance(raw_summary, str):
-                try:
-                    parsed_s = json.loads(raw_summary)
-                    if isinstance(parsed_s, dict):
-                        if "query" in parsed_s:
-                            arguments = {"query": parsed_s["query"]}
-                        elif "arguments" in parsed_s:
-                            arguments = parsed_s["arguments"]
-                except Exception:
-                    pass
-
-            parsed_result = _parse_tool_result(raw_summary)
-            call_id = st.get("toolCallId") or st.get("call_id") or f"call-{_idx + 1}"
-
-            steps.append({
-                "type": "tool_call",
-                "toolName": tname,
-                "service": svc,
-                "arguments": arguments,
-                "result": parsed_result,
-                "status": st.get("status", "succeeded"),
-                "evidence_ids": st.get("evidence_ids", []),
-                "call_id": call_id,
-            })
-
-        has_thinking_step = any(s.get("type") == "thinking" for s in steps)
-        if not has_thinking_step:
-            reasoning_text = ""
-            if best_run and best_run.context_checkpoint and isinstance(best_run.context_checkpoint, dict):
-                reasoning_text = best_run.context_checkpoint.get("summary") or best_run.context_checkpoint.get("notes") or ""
-            if not reasoning_text and final_reply:
-                reasoning_text = f"已分析工单 #{ticket_id}，检索客服排障知识库与客户历史背景，已完成上下文整合并生成答复。"
-            if reasoning_text:
-                steps.insert(0, {
-                    "type": "thinking",
-                    "thinking": reasoning_text,
-                })
+        duration_ms = _run_duration_ms(best_run, best_job.status)
+        rounds = parse_rounds(outcome.get("rounds"))
+        steps = normalize_steps(
+            best_run.tool_call_records if best_run else None, rounds, final_reply,
+        )
 
         return {
             "ticket_id": best_job.ticket_id,
@@ -791,10 +719,12 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             "created_at": _utc(best_job.created_at),
             "finished_at": _utc(best_job.finished_at),
             "duration": _calc_duration(best_job.created_at, best_job.finished_at),
+            "duration_ms": duration_ms,
             "customer_message": customer_message,
             "requester_email": requester_email,
             "model": model_used,
             "steps": steps,
+            "rounds": rounds,
             "final_reply": final_reply,
             "reply_kind": reply_kind,
             "delivery": delivery,
@@ -840,73 +770,58 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
     @router.post("/traces/{job_id}/skip")
     async def skip_job(job_id: str) -> dict[str, Any]:
         async with transaction_scope() as session:
-            await session.execute(
-                text("""
-                    UPDATE case_jobs
-                    SET status = 'skipped',
-                        lease_owner = NULL,
-                        lease_expires_at = NULL,
-                        finished_at = NOW(),
-                        dead_letter_reason = 'Manually skipped via Admin Console',
-                        updated_at = NOW()
-                    WHERE job_id = :job_id OR CAST(ticket_id AS text) = :job_id
-                """),
-                {"job_id": job_id},
-            )
-        return {"ok": True, "job_id": job_id, "message": "Job marked as skipped"}
+            job = (await session.execute(select(CaseJobRow).where(
+                CaseJobRow.job_id == job_id
+            ).with_for_update())).scalar_one_or_none()
+            if job is None:
+                raise HTTPException(status_code=404, detail="Job not found")
+            if job.status not in {"queued", "failed"}:
+                raise HTTPException(status_code=409, detail="Only a queued or failed job can be skipped")
+            _cancel_job(job, "skipped_by_operator")
+        return {"ok": True, "job_id": job_id, "message": "Job skipped"}
 
     @router.post("/traces/{job_id}/escalate")
-    async def escalate_job(job_id: str) -> dict[str, Any]:
+    async def escalate_job(job_id: str, request: Request) -> dict[str, Any]:
+        # Lock order matches retry_job and resolve_public_delivery: the ticket
+        # row first, then the job. The job is read unlocked only to find its ticket.
         async with transaction_scope() as session:
-            res = await session.execute(
-                text("SELECT ticket_id, job_id, subject FROM case_jobs WHERE job_id = :job_id OR CAST(ticket_id AS text) = :job_id LIMIT 1"),
-                {"job_id": job_id},
-            )
-            row = res.first()
-            if not row:
+            ticket_id = (await session.execute(select(CaseJobRow.ticket_id).where(
+                CaseJobRow.job_id == job_id
+            ))).scalar_one_or_none()
+            if ticket_id is None:
                 raise HTTPException(status_code=404, detail="Job not found")
-            ticket_id, jid, subject = row[0], row[1], row[2] or ""
-
-            await session.execute(
-                text("""
-                    UPDATE case_jobs
-                    SET status = 'escalated',
-                        lease_owner = NULL,
-                        lease_expires_at = NULL,
-                        finished_at = NOW(),
-                        dead_letter_reason = 'Manual escalation via Admin Console',
-                        updated_at = NOW()
-                    WHERE job_id = :jid
-                """),
-                {"jid": jid},
-            )
-
-            feishu_url = os.environ.get("FEISHU_WEBHOOK_URL")
-            if feishu_url:
-                try:
-                    card = {
-                        "msg_type": "interactive",
-                        "card": {
-                            "header": {
-                                "title": {"tag": "plain_text", "content": f"🚨 [Admin 手动转人工] 工单 #{ticket_id}"},
-                                "template": "red",
-                            },
-                            "elements": [
-                                {
-                                    "tag": "div",
-                                    "text": {
-                                        "tag": "lark_md",
-                                        "content": f"**工单 ID**: #{ticket_id}\n**主题**: {subject}\n**操作人**: Admin 控制台人工介入",
-                                    },
-                                }
-                            ],
-                        },
-                    }
-                    async with httpx.AsyncClient(timeout=5.0) as client:
-                        await client.post(feishu_url, json=card)
-                except Exception:
-                    pass
-
+            state = (await session.execute(select(TicketState).where(
+                TicketState.ticket_id == ticket_id
+            ).with_for_update())).scalar_one_or_none()
+            if state is None:
+                await session.execute(insert(TicketState).values(ticket_id=ticket_id))
+                state = (await session.execute(select(TicketState).where(
+                    TicketState.ticket_id == ticket_id
+                ).with_for_update())).scalar_one()
+            if state.human_cancelled_at is not None:
+                return {"ok": True, "ticket_id": ticket_id, "message": "Ticket already under human control"}
+            job = (await session.execute(select(CaseJobRow).where(
+                CaseJobRow.job_id == job_id
+            ).with_for_update())).scalar_one()
+            now = datetime.now(UTC)
+            # Unique per escalation: a takeover that was lifted can be escalated again, and
+            # the event and handoff primary keys must not collide. The pi-agent tells operator
+            # handoffs apart by this prefix.
+            handoff_id = f"handoff:operator:{job_id}:{uuid4().hex[:8]}"
+            state.human_cancelled_at = now
+            state.updated_at = now
+            await session.execute(insert(EventRecord).values(
+                event_id=handoff_id, ticket_id=ticket_id, source="admin", customer_origin="internal",
+                event_type="human.handoff_requested_by_operator",
+                payload={"job_id": job_id, "actor": getattr(request.state, "admin_actor", None) or "local-admin"},
+                occurred_at=now, received_at=now,
+            ))
+            await session.execute(insert(HumanHandoffRow).values(
+                handoff_id=handoff_id, ticket_id=ticket_id, acknowledge=False, customer_message=None,
+                status="pending", attempts=0, available_at=now,
+            ))
+            if job.status in {"queued", "failed"}:
+                _cancel_job(job, "escalated_by_operator")
         return {"ok": True, "ticket_id": ticket_id, "message": "Job escalated to human successfully"}
 
     # -----------------------------------------------------------------------
@@ -1209,45 +1124,45 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
     # Endpoints: Skills Management
     # -----------------------------------------------------------------------
 
+    def _skill_store() -> SkillStore:
+        return SkillStore(
+            _get_skills_dir(),
+            Path(os.environ.get("CASEWORK_SKILL_EDITS_DIR", "/app/skill-edits")),
+        )
+
+    def _skill_item(view: SkillView) -> SkillItem:
+        return SkillItem(**asdict(view))
+
+    def _skill_error(error: Exception) -> HTTPException:
+        if isinstance(error, SkillNotFound):
+            return HTTPException(status_code=404, detail="技能不存在")
+        if isinstance(error, SkillValidationError):
+            return HTTPException(status_code=400, detail=str(error))
+        if isinstance(error, SkillConflict):
+            return HTTPException(status_code=409, detail="技能已被其他人修改，请刷新后重试")
+        return HTTPException(status_code=503, detail="技能修改目录不可写，请检查部署")
+
+    _SKILL_ERRORS = (SkillNotFound, SkillValidationError, SkillConflict, SkillEditsUnavailable)
+
     @router.get("/skills")
-    async def list_skills() -> list[SkillItem]:
-        sdir = _get_skills_dir()
-        items: list[SkillItem] = []
-        if not sdir.exists():
-            return items
+    def list_skills() -> list[SkillItem]:
+        return [_skill_item(view) for view in _skill_store().list()]
 
-        for p in sorted(sdir.iterdir()):
-            if p.is_dir():
-                skill_file = p / "SKILL.md"
-                if skill_file.exists():
-                    raw = skill_file.read_text(encoding="utf-8")
-                    name = p.name
-                    desc = ""
-                    for line in raw.splitlines():
-                        if line.startswith("name:"):
-                            name = line.replace("name:", "").strip()
-                        elif line.startswith("description:"):
-                            desc = line.replace("description:", "").strip()
-                    items.append(
-                        SkillItem(
-                            name=name,
-                            description=desc,
-                            path=str(skill_file),
-                            content=raw,
-                        )
-                    )
-        return items
+    @router.put("/skills/{skill_id}")
+    def update_skill(skill_id: str, payload: SkillSaveRequest) -> SkillItem:
+        try:
+            return _skill_item(
+                _skill_store().save(skill_id, payload.content, payload.expected_revision)
+            )
+        except _SKILL_ERRORS as error:
+            raise _skill_error(error) from error
 
-    @router.put("/skills/{skill_name}")
-    async def update_skill(skill_name: str, payload: SkillSaveRequest) -> dict[str, Any]:
-        sdir = _get_skills_dir()
-        target_dir = sdir / skill_name
-        if not target_dir.exists():
-            target_dir.mkdir(parents=True, exist_ok=True)
-
-        target_file = target_dir / "SKILL.md"
-        target_file.write_text(payload.content, encoding="utf-8")
-        return {"ok": True, "path": str(target_file), "message": f"Skill {skill_name} saved successfully."}
+    @router.delete("/skills/{skill_id}/edit")
+    def restore_skill(skill_id: str) -> SkillItem:
+        try:
+            return _skill_item(_skill_store().restore(skill_id))
+        except _SKILL_ERRORS as error:
+            raise _skill_error(error) from error
 
     # -----------------------------------------------------------------------
     # Endpoints: Emergency Control & Run Mode
@@ -1361,10 +1276,9 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
     @router.get("/logs/live")
     async def get_live_logs(tail: int = 150) -> dict[str, Any]:
         lines: list[str] = []
-        sock_path = Path("/var/run/docker.sock")
-        if sock_path.exists():  # noqa: ASYNC240
+        if _DOCKER_SOCKET.exists():  # noqa: ASYNC240
             try:
-                transport = httpx.AsyncHTTPTransport(uds=str(sock_path))
+                transport = httpx.AsyncHTTPTransport(uds=str(_DOCKER_SOCKET))
                 async with httpx.AsyncClient(transport=transport) as client:
                     res = await client.get(
                         f"http://localhost/containers/casework-greenfield-pi-agent-1/logs?stdout=1&stderr=1&tail={tail}&timestamps=1",
@@ -1384,16 +1298,7 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             except Exception:
                 pass
 
-        if not lines:
-            async with transaction_scope() as session:
-                stmt = select(CaseJobRow).order_by(desc(CaseJobRow.updated_at)).limit(40)
-                res = await session.execute(stmt)
-                jobs = res.scalars().all()
-                for j in reversed(jobs):
-                    status_icon = "✅" if j.status == "completed" else "⏳" if j.status == "running" else "⚠️"
-                    lines.append(f"[{_utc(j.updated_at)}] {status_icon} Ticket #{j.ticket_id} | Status: {j.status} | Attempts: {j.attempts} | DeadLetterReason: {j.dead_letter_reason or 'None'}")
-
-        return {"lines": lines, "total": len(lines)}
+        return {"lines": lines, "total": len(lines), "available": bool(lines)}
 
     # Mount modern routes
     app.include_router(router)

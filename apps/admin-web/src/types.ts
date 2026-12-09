@@ -1,88 +1,32 @@
 export type AgentDesiredState = 'running' | 'paused'
-export type StatusTone = 'success' | 'warning' | 'danger' | 'neutral' | 'info'
 export type IconName =
-  | 'overview'
-  | 'harness'
-  | 'rules'
-  | 'skills'
-  | 'runs'
-  | 'chevron'
-  | 'chevron-right'
-  | 'external'
-  | 'bell'
+  | 'inbox'
+  | 'cpu'
+  | 'book'
+  | 'shield'
+  | 'plug'
   | 'search'
   | 'refresh'
-  | 'play'
-  | 'pause'
-  | 'check'
-  | 'check-circle'
-  | 'x-circle'
+  | 'down'
+  | 'right'
+  | 'left'
+  | 'msg'
+  | 'bulb'
+  | 'wrench'
+  | 'send'
+  | 'layout'
+  | 'ext'
+  | 'term'
+  | 'server'
+  | 'file'
+  | 'eye'
+  | 'eye-off'
   | 'x'
-  | 'plus'
-  | 'alert'
-  | 'clock'
-  | 'sliders'
-  | 'database'
-  | 'box'
-  | 'spark'
-  | 'shield'
-  | 'shield-alert'
-  | 'more'
-  | 'arrow-up'
-  | 'arrow-down'
-  | 'activity'
-  | 'terminal'
-  | 'download'
+  | 'check'
+  | 'menu'
   | 'logout'
   | 'sun'
   | 'moon'
-  | 'globe'
-  | 'sidebar'
-  | 'inbox'
-  | 'cpu'
-  | 'send'
-  | 'copy'
-  | 'eye'
-  | 'eye-off'
-  | 'key'
-  | 'layers'
-  | 'zap'
-  | 'file-text'
-  | 'server'
-  | 'link'
-  | 'user-check'
-  | 'stop-circle'
-  | 'menu'
-  | 'wrench'
-  | 'message'
-
-export interface HarnessConfig {
-  rootModel: string
-  rootProvider: string
-  rootBaseUrl: string
-  rootCredentialRef: string
-  subagents: Array<{
-    id: string
-    name: string
-    purpose: string
-    model: string
-    provider: string
-    baseUrl: string
-    credentialRef: string
-    contextWindowTokens: number
-    maxToolRounds: number
-    maxParallel: number
-    enabled: boolean
-  }>
-  contextWindow: string
-  softCompaction: number
-  hardCheckpoint: number
-  sandboxCpu: string
-  sandboxMemory: string
-  timeoutMinutes: number
-  maxRetries: number
-  maxToolRounds: number
-}
 
 export interface ModelRoutingConfig {
   provider: string

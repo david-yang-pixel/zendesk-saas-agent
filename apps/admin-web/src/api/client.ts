@@ -5,6 +5,14 @@ import type {
   SafetySettings,
 } from '../types'
 import type { InjectionKey } from 'vue'
+import type {
+  LiveLogs,
+  McpService,
+  SkillItem,
+  TraceDetail,
+  TraceListItem,
+  TraceStatusFilter,
+} from './contracts'
 import { adminApiBasePath, adminBasePath } from '../base-path'
 
 export { adminApiBasePath, adminBasePath } from '../base-path'
@@ -19,6 +27,16 @@ export class AdminApiHttpError extends Error {
     super(message)
     this.name = 'AdminApiHttpError'
   }
+}
+
+/** FastAPI's `detail` is a string, or for a 422 a list of `{ loc, msg, type }` items. */
+function errorDetail(detail: unknown): string {
+  if (typeof detail === 'string') return detail
+  if (!Array.isArray(detail)) return ''
+  return detail
+    .map((item) => (typeof item === 'object' && item !== null && typeof (item as { msg?: unknown }).msg === 'string' ? (item as { msg: string }).msg : ''))
+    .filter(Boolean)
+    .join('；')
 }
 
 class FetchAdminApiTransport implements AdminApiTransport {
@@ -45,8 +63,8 @@ class FetchAdminApiTransport implements AdminApiTransport {
     if (!response.ok) {
       let message = response.statusText || 'Admin API request failed'
       try {
-        const body = (await response.json()) as { detail?: string }
-        if (body.detail) message = body.detail
+        const body = (await response.json()) as { detail?: unknown }
+        message = errorDetail(body.detail) || message
       } catch {
         // Keep the HTTP status message when the error body is not JSON.
       }
@@ -213,9 +231,9 @@ export interface AdminApiClient {
   changePassword(input: { currentPassword: string; newPassword: string }): Promise<void>
   getConfig(): Promise<AdminConfigSnapshot>
   saveConfig(input: { expectedRevision: string; config: AdminConfig }): Promise<AdminConfigSnapshot>
-  getTraces(input?: { query?: string; status?: string }): Promise<{ items: any[]; total: number }>
-  getTrace(ticketId: number, jobId?: string): Promise<any>
-  resolveDeliveryByStaff?(id: string, messageId: string): Promise<{ status: string }>
+  getTraces(input?: { query?: string; status?: TraceStatusFilter; days?: number }): Promise<{ items: TraceListItem[]; total: number }>
+  getTrace(ticketId: number, jobId?: string): Promise<TraceDetail>
+  resolveDeliveryByStaff(id: string, messageId: string): Promise<{ status: string }>
   retryJob(jobId: string): Promise<{ ok: boolean; message: string }>
   skipJob(jobId: string): Promise<{ ok: boolean; job_id: string; message: string }>
   escalateJob(jobId: string): Promise<{ ok: boolean; ticket_id: number; message: string }>
@@ -228,10 +246,11 @@ export interface AdminApiClient {
   saveModelSettings(data: any): Promise<{ ok: boolean; message: string }>
   testModelConnection(data: any): Promise<{ ok: boolean; status_code: number; latency_ms: number; message: string; sample_text: string }>
   detectReasoningLevels(data: { base_url: string; model: string; api_key?: string }): Promise<{ ok: boolean; levels: string[]; message: string }>
-  getMcpMesh(): Promise<{ services: any[]; total_tools: number }>
-  getSkills(): Promise<any[]>
-  saveSkill(skillName: string, content: string): Promise<{ ok: boolean; message: string }>
-  getLiveLogs(tail?: number): Promise<{ lines: string[]; total: number }>
+  getMcpMesh(): Promise<{ services: McpService[]; total_tools: number }>
+  getSkills(): Promise<SkillItem[]>
+  saveSkill(id: string, content: string, expectedRevision: string): Promise<SkillItem>
+  restoreSkill(id: string): Promise<SkillItem>
+  getLiveLogs(tail?: number): Promise<LiveLogs>
 }
 
 export function createAdminApiClient(transport: AdminApiTransport = new FetchAdminApiTransport()): AdminApiClient {
@@ -278,6 +297,7 @@ export function createAdminApiClient(transport: AdminApiTransport = new FetchAdm
       const params = new URLSearchParams()
       if (input.query?.trim()) params.set('query', input.query.trim())
       if (input.status && input.status !== 'all') params.set('status', input.status)
+      if (input.days !== undefined) params.set('days', String(input.days))
       const suffix = params.toString() ? `?${params.toString()}` : ''
       return transport.request(`/api/traces${suffix}`)
     },
@@ -356,12 +376,15 @@ export function createAdminApiClient(transport: AdminApiTransport = new FetchAdm
     async getSkills() {
       return transport.request('/api/skills')
     },
-    async saveSkill(skillName, content) {
-      return transport.request(`/api/skills/${encodeURIComponent(skillName)}`, {
+    async saveSkill(id, content, expectedRevision) {
+      return transport.request(`/api/skills/${encodeURIComponent(id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({ content, expected_revision: expectedRevision }),
       })
+    },
+    async restoreSkill(id) {
+      return transport.request(`/api/skills/${encodeURIComponent(id)}/edit`, { method: 'DELETE' })
     },
     async getLiveLogs(tail = 150) {
       return transport.request(`/api/logs/live?tail=${tail}`)

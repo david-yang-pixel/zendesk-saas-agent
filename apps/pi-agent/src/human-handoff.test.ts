@@ -276,6 +276,58 @@ describe('processHandoff', () => {
     expect(statusOf(queries)).toEqual(['tagged_at', 'alerted_at', "ack_state = 'skipped'", "status = 'completed'"]);
   });
 
+  describe('operator handoffs (escalated from the admin console)', () => {
+    const operatorRow = (overrides: Partial<HandoffRow> = {}) =>
+      row({ handoff_id: 'handoff:operator:job-1:ab12cd34', acknowledge: false, customer_message: null, ...overrides });
+
+    it('announces that an admin handed the ticket over, with no customer message', async () => {
+      const { value } = deps();
+      await processHandoff(operatorRow(), value);
+      const alert = vi.mocked(value.sendAlert).mock.calls[0][0];
+      expect(alert).toMatchObject({
+        title: '🙋 工单 #5459 需要人工处理',
+        color: 'red',
+        status: '管理员在后台把工单转给人工，AI 已停止回复。当前在支持时间内，请尽快跟进。',
+        note: '已给工单打标签 human_requested。\n本次不自动回复客户：由管理员在后台转人工。',
+      });
+      expect(alert).not.toHaveProperty('customerMessage');
+      expect(alert.status).not.toContain('客户请求');
+      expect(value.sendReply).not.toHaveBeenCalled();
+    });
+
+    it('keeps the out-of-hours sentence', async () => {
+      const { value } = deps({ now: () => new Date('2026-11-14T15:00:00Z') });
+      await processHandoff(operatorRow(), value);
+      expect(vi.mocked(value.sendAlert).mock.calls[0][0].status)
+        .toBe('管理员在后台把工单转给人工，AI 已停止回复。当前不在支持时间内，请在支持时间开始后第一时间处理。');
+    });
+
+    it('gives the exhausted-retries alert no customer message and no customer-request wording', async () => {
+      const { value } = deps({ sendAlert: vi.fn(async () => false) });
+      await processHandoff(operatorRow({ attempts: MAX_HANDOFF_ATTEMPTS, tagged_at: new Date() }), value);
+      const last = vi.mocked(value.sendAlert).mock.calls.at(-1)![0];
+      expect(last.title).toContain('多次发送失败后重发');
+      expect(last).not.toHaveProperty('customerMessage');
+      expect(last.status).toContain('管理员在后台把工单转给人工');
+      expect(last.status).not.toContain('客户请求');
+    });
+
+    it('leaves a customer handoff exactly as it was', async () => {
+      const { value } = deps();
+      await processHandoff(row({ handoff_id: 'handoff:job-1' }), value);
+      const alert = vi.mocked(value.sendAlert).mock.calls[0][0];
+      expect(alert.status).toBe('客户请求人工支持，AI 已停止回复。当前在支持时间内，请尽快跟进。');
+      expect(alert.customerMessage).toBe('human');
+      expect(alert.note).toContain('AI 将自动回复客户');
+
+      const exhausted = deps({ sendAlert: vi.fn(async () => false) });
+      await processHandoff(row({ handoff_id: 'handoff:job-1', attempts: MAX_HANDOFF_ATTEMPTS, tagged_at: new Date(), ack_state: 'sent' }), exhausted.value);
+      const last = vi.mocked(exhausted.value.sendAlert).mock.calls.at(-1)![0];
+      expect(last.customerMessage).toBe('human');
+      expect(last.status).toContain('客户请求人工支持');
+    });
+  });
+
   it('falls back to the command language when the conversation cannot be loaded', async () => {
     const { value } = deps({ loadConversation: vi.fn(async () => { throw new Error('unavailable'); }) });
     await processHandoff(row({ customer_message: '人工' }), value);

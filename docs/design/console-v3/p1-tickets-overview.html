@@ -1,0 +1,51 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>工单 · 概览</title>
+<link rel="stylesheet" href="mock.css"><link rel="stylesheet" href="pages.css"><style></style></head>
+<body><div class="app">
+<aside class="side">
+  <div class="brand"><span class="brand-mark">Z</span>Zendesk Agent</div>
+  <div class="state"><span class="dot" style="background:var(--green)"></span>运行中<svg class="caret" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></div>
+  <nav class="nav"><a class="on"><svg viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>工单</a><a class=""><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/></svg>模型</a><a class=""><svg viewBox="0 0 24 24"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>技能</a><a class=""><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>规则</a><a class=""><svg viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>工具</a></nav>
+  <div class="me"><span class="avatar">A</span>admin</div>
+</aside>
+
+<section class="list">
+  <div class="list-top">
+    <div class="row"><div class="input"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>搜索工单号、邮箱、内容</div><button class="btn icon"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg></button></div>
+    <div class="row"><span class="select">状态 <b>全部</b><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span><span class="select">时间 <b>最近 7 天</b><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span></div>
+  </div>
+  <div class="rows">
+    <div class="r"><div class="l1"><span class="no">#4391</span><span class="st run"><span class="dot"></span>处理中</span><span class="time">10:12</span></div><div class="l2">Our knowledge base indexing has been stuck at 0% since this morning</div></div>
+    <div class="r on"><div class="l1"><span class="no">#3726</span><span class="st ok"><span class="dot"></span>已完成</span><span class="time">10:00</span></div><div class="l2">Why is my workflow returning 500 internal server error when calling our webhook node?</div></div>
+    <div class="r"><div class="l1"><span class="no">#4217</span><span class="st ok"><span class="dot"></span>已完成</span><span class="time">09:42</span></div><div class="l2">We upgraded to Professional plan 2 hours ago but still see the sandbox quota</div><div class="l3" style="color:var(--amber)">客户已等待 9 分钟</div></div>
+    <div class="r"><div class="l1"><span class="no">#4308</span><span class="st idle"><span class="dot"></span>已取消</span><span class="time">09:15</span></div><div class="l2">Please transfer to human agent immediately regarding our invoice</div><div class="l3">客户要求转人工</div></div>
+    <div class="r"><div class="l1"><span class="no">#4175</span><span class="st fail"><span class="dot"></span>失败</span><span class="time">08:51</span></div><div class="l2">Our API key suddenly returns 401 for every request after rotation</div></div>
+    <div class="r"><div class="l1"><span class="no">#4130</span><span class="st idle"><span class="dot"></span>等待客户回复</span><span class="time">昨天</span></div><div class="l2">Can I connect a self-hosted Ollama model to Dify Cloud?</div></div>
+    <div class="r"><div class="l1"><span class="no">#4102</span><span class="st ok"><span class="dot"></span>已完成</span><span class="time">昨天</span></div><div class="l2">How do I export my app as a DSL file and import it into another workspace?</div></div>
+    <div class="r"><div class="l1"><span class="no">#4088</span><span class="st idle"><span class="dot"></span>人工接管</span><span class="time">昨天</span></div><div class="l2">Refund request for duplicated annual subscription charge</div></div>
+  </div>
+</section>
+<main class="main"><div class="head">
+    <span class="t">#3726</span><span class="st ok"><span class="dot"></span>已完成</span>
+    <span class="m"><span>customer@acme.com</span><span>12-04 10:00</span><span>用时 25 秒</span><span>3 轮 · 3 次工具</span></span>
+    <div class="acts"><button class="btn ghost">在 Zendesk 查看<svg viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></button><span class="sep"></span>
+      <button class="btn" disabled>重新处理</button><button class="btn" disabled>跳过</button><button class="btn danger">转人工</button></div>
+  </div>
+  <div class="split"><div class="treecol"><div class="tree"><div class="tn on"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg><span class="lbl">概览</span><span class="meta">25.0s</span></div><div class="tn"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span class="lbl">客户提问</span><span class="meta"></span></div><div class="tn grp"><svg class="chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg><span class="lbl">第 1 轮 <span class="cnt">· 2 个工具</span></span><span class="meta">8.2s</span></div><div class="tn l1"><svg viewBox="0 0 24 24"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M15.09 14c.18-.98.65-1.74 1.41-2.5A4.65 4.65 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .23 2.23 1.5 3.5A4.61 4.61 0 0 1 8.91 14"/></svg><span class="lbl">思考</span></div><div class="tn l1"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg><span class="lbl tool">signoz_search_logs</span><span class="meta">1.8s<span class="dot ok"></span></span></div><div class="tn l1"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg><span class="lbl tool">execute_action</span><span class="meta">0.4s<span class="dot ok"></span></span></div><div class="tn grp"><svg class="chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg><span class="lbl">第 2 轮 <span class="cnt">· 1 个工具</span></span><span class="meta">4.6s</span></div><div class="tn l1"><svg viewBox="0 0 24 24"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M15.09 14c.18-.98.65-1.74 1.41-2.5A4.65 4.65 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .23 2.23 1.5 3.5A4.61 4.61 0 0 1 8.91 14"/></svg><span class="lbl">思考</span></div><div class="tn l1"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg><span class="lbl tool">search_actions</span><span class="meta">0.9s<span class="dot ok"></span></span></div><div class="tn grp"><svg class="chev" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg><span class="lbl">第 3 轮 <span class="cnt">· 没有调用工具</span></span><span class="meta">6.3s</span></div><div class="tn l1"><svg viewBox="0 0 24 24"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M15.09 14c.18-.98.65-1.74 1.41-2.5A4.65 4.65 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .23 2.23 1.5 3.5A4.61 4.61 0 0 1 8.91 14"/></svg><span class="lbl">思考</span></div><div style="height:4px"></div><div class="tn"><svg viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg><span class="lbl">答复</span><span class="meta"><span class="st ok"><span class="dot"></span>已发给客户</span></span></div><div class="tn"><svg viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg><span class="lbl">原始日志</span><span class="meta"></span></div></div></div><div class="detail">
+  <div class="dt-head"><div class="dt-title"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>概览</div>
+    <div class="dt-sub"><span class="st ok"><span class="dot"></span>已完成</span>·<span>3 轮</span>·<span>3 次工具</span>·<span>用时 25 秒</span></div></div>
+  <div class="dt-body">
+    <div class="sec"><div class="sec-h">客户提问</div>
+      <div class="quote">Why is my workflow returning 500 internal server error when calling our webhook node? It started this morning and affects all runs.</div></div>
+    <div class="sec"><div class="sec-h"><span>答复 <span class="st ok" style="margin-left:6px"><span class="dot"></span>已发给客户</span></span><span class="act"><span>复制</span></span></div>
+      <div class="reply">Hello,
+
+We checked the server telemetry for your workflow run. The 500 error was caused by an upstream timeout from the HTTP request node (http_request_2): your webhook endpoint did not respond within 30 seconds.
+
+Please increase the node timeout, or make sure the endpoint responds within 30 seconds. Let us know if the error continues after that.</div>
+      <div class="note">通过 Zendesk 网页发送，用时 1.2 秒</div></div>
+    <div class="sec"><div class="sec-h">详细信息</div>
+      <dl class="kv"><dt>客户邮箱</dt><dd>customer@acme.com</dd><dt>开始时间</dt><dd>12-04 10:00:03</dd><dt>结束原因</dt><dd class="muted">—</dd>
+      <dt>模型</dt><dd>gpt-5.2 · 推理深度 中</dd><dt>任务编号</dt><dd class="mono">job_7c1e0a4b</dd><dt>投递编号</dt><dd class="mono">dlv_51b9e2</dd></dl></div>
+  </div></div></div>
+</main>
+</div></body></html>

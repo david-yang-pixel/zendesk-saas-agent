@@ -62,6 +62,7 @@ COPY --chown=casework:casework deploy ./deploy
 COPY --chown=casework:casework skills ./skills
 COPY --chown=casework:casework apps/admin-api ./apps/admin-api
 COPY --from=admin-web-build --chown=casework:casework /src/apps/admin-web/dist /app/apps/admin-web/dist
+RUN mkdir -p /app/skill-edits && chown casework:casework /app/skill-edits
 EXPOSE 8104
 CMD ["/app/.venv/bin/python", "-m", "uvicorn", "casework_admin.composition:create_app", "--factory", "--host", "0.0.0.0", "--port", "8104"]
 
@@ -78,6 +79,7 @@ RUN pnpm --dir apps/pi-agent install --frozen-lockfile
 COPY apps/pi-agent ./apps/pi-agent
 COPY skills ./skills
 RUN pnpm --dir apps/pi-agent build
+RUN mkdir -p /app/skill-edits
 
 EXPOSE 8102
 CMD ["node", "apps/pi-agent/dist/worker.js"]

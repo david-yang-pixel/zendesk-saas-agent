@@ -1,81 +1,26 @@
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
-from httpx import ASGITransport, AsyncClient
 import pytest
-from sqlalchemy import create_engine, insert, update
-from sqlalchemy.engine import Result
-from sqlalchemy.orm import Session
+from sqlalchemy import insert, update
 
 from casework_admin import api_v2
-from casework_admin.app import create_app
-from casework_persistence.models import Base, CaseJobRow, OutboxMessage, PublicDelivery, RunRecordRow, TicketState
-from casework_persistence.repositories import (
-    ConfigSnapshot,
-    EventRepository,
-    JobRepository,
-)
+from casework_persistence.models import CaseJobRow, OutboxMessage, PublicDelivery, TicketState
+from casework_persistence.repositories import EventRepository, JobRepository
 
-NOW = datetime(2026, 9, 1, tzinfo=UTC)
-FROZEN = ConfigSnapshot(
-    config_revision="cfg-1",
-    root_model_config_id="root",
-    child_model_config_ids=("logs",),
-    model_digest="sha256:model",
-    skill_digest="sha256:skills",
-    tool_digest="sha256:tools",
-)
-
-
-class _Gateway:
-    def __init__(self, session: Session) -> None:
-        self._session = session
-
-    async def execute(self, statement: Any) -> Result[Any]:
-        return self._session.execute(statement)
-
-
-class _Sessions:
-    def __init__(self, path: Path) -> None:
-        self._engine = create_engine(f"sqlite:///{path}")
-        Base.metadata.create_all(self._engine)
-
-    @asynccontextmanager
-    async def transaction(self) -> AsyncGenerator[_Gateway, None]:
-        with Session(self._engine, expire_on_commit=False) as session:
-            gateway = _Gateway(session)
-            try:
-                yield gateway
-            except Exception:
-                session.rollback()
-                raise
-            else:
-                session.commit()
-
+if TYPE_CHECKING:
+    from conftest import AdminDb
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["cancelled", "completed"])
 async def test_trace_detail_does_not_invent_a_reason_for_a_run_without_reply(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str,
+    admin_db: AdminDb, monkeypatch: pytest.MonkeyPatch, status: str,
 ) -> None:
-    sessions = _Sessions(tmp_path / "trace.sqlite")
     monkeypatch.setattr(api_v2, "_credential_value", lambda _name: "")
-    async with sessions.transaction() as gateway:
-        await EventRepository(gateway).record(
-            event_id="event-1", ticket_id=3726, occurred_at=NOW,
-            source="zendesk", customer_origin="customer",
-        )
-        await JobRepository(gateway).enqueue(
-            ticket_id=3726, event_id="event-1", config=FROZEN, job_id="job-1",
-        )
-        await gateway.execute(update(CaseJobRow).where(CaseJobRow.job_id == "job-1").values(status=status))
-    transport = ASGITransport(app=create_app(transaction_scope=sessions.transaction))
-    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+    await admin_db.seed_job(ticket_id=3726, job_id="job-1", status=status)
+    async with await admin_db.client() as client:
         trace = await client.get("/api/traces/3726", params={"job_id": "job-1"})
     assert trace.status_code == 200
     assert trace.json()["error"] is None
@@ -83,25 +28,18 @@ async def test_trace_detail_does_not_invent_a_reason_for_a_run_without_reply(
 
 @pytest.mark.asyncio
 async def test_trace_detail_shows_a_run_record_without_a_trace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    admin_db: AdminDb, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sessions = _Sessions(tmp_path / "trace.sqlite")
     monkeypatch.setattr(api_v2, "_credential_value", lambda _name: "")
     reason = "lease_expired_max_attempts_exceeded"
-    async with sessions.transaction() as gateway:
-        await EventRepository(gateway).record(
-            event_id="event-1", ticket_id=3726, occurred_at=NOW,
-            source="zendesk", customer_origin="customer",
-        )
-        await JobRepository(gateway).enqueue(ticket_id=3726, event_id="event-1", config=FROZEN, job_id="job-1")
-        await gateway.execute(update(CaseJobRow).where(CaseJobRow.job_id == "job-1").values(status="failed"))
-        await gateway.execute(insert(RunRecordRow).values(
-            session_id="pi-session-job-1", job_id="job-1", ticket_id=3726, generation=1,
-            status="failed", tool_call_records=[],
-            outcome={"status": "failed", "error": reason, "final_reply": "", "delivery": None},
-        ))
-    transport = ASGITransport(app=create_app(transaction_scope=sessions.transaction))
-    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+    await admin_db.seed_job(
+        ticket_id=3726, job_id="job-1", status="failed",
+        run={
+            "tool_call_records": [],
+            "outcome": {"status": "failed", "error": reason, "final_reply": "", "delivery": None},
+        },
+    )
+    async with await admin_db.client() as client:
         trace = await client.get("/api/traces/3726", params={"job_id": "job-1"})
     assert trace.status_code == 200
     assert trace.json()["steps"] == []
@@ -110,25 +48,17 @@ async def test_trace_detail_shows_a_run_record_without_a_trace(
 
 @pytest.mark.asyncio
 async def test_outbox_fallback_shows_status_without_an_invented_duration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    admin_db: AdminDb, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sessions = _Sessions(tmp_path / "outbox-trace.sqlite")
     monkeypatch.setattr(api_v2, "_credential_value", lambda _name: "")
-    async with sessions.transaction() as gateway:
-        await EventRepository(gateway).record(
-            event_id="event-1", ticket_id=3726, occurred_at=NOW,
-            source="zendesk", customer_origin="customer",
-        )
-        await JobRepository(gateway).enqueue(
-            ticket_id=3726, event_id="event-1", config=FROZEN, job_id="job-1",
-        )
+    await admin_db.seed_job(ticket_id=3726, job_id="job-1", status="queued")
+    async with admin_db.transaction() as gateway:
         await gateway.execute(insert(OutboxMessage).values(
             outbox_id="outbox-1", job_id="job-1", ticket_id=3726, generation=1,
-            snapshot_cursor="event-1", locale="en", body="Historical reply",
+            snapshot_cursor="event-job-1", locale="en", body="Historical reply",
             idempotency_key="job-1", status="sent",
         ))
-    transport = ASGITransport(app=create_app(transaction_scope=sessions.transaction))
-    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with await admin_db.client() as client:
         trace = await client.get("/api/traces/3726", params={"job_id": "job-1"})
     assert trace.status_code == 200
     delivery = trace.json()["delivery"]
@@ -138,13 +68,12 @@ async def test_outbox_fallback_shows_status_without_an_invented_duration(
 
 @pytest.mark.asyncio
 async def test_admin_routes_show_current_ticket_coverage_without_run_telemetry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    admin_db: AdminDb, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sessions = _Sessions(tmp_path / "admin-coverage.sqlite")
     latest_at = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=12)
     private_message = "Private follow-up from the event payload"
     monkeypatch.setattr(api_v2, "_credential_value", lambda _name: "")
-    async with sessions.transaction() as gateway:
+    async with admin_db.transaction() as gateway:
         events = EventRepository(gateway)
         jobs = JobRepository(gateway)
         for ticket_id, job_id in (
@@ -161,7 +90,7 @@ async def test_admin_routes_show_current_ticket_coverage_without_run_telemetry(
                 payload={"body": private_message},
             )
             await jobs.enqueue(
-                ticket_id=ticket_id, event_id=event_id, config=FROZEN,
+                ticket_id=ticket_id, event_id=event_id, config=admin_db.config,
                 job_id=job_id, session_id=f"session-{job_id}",
             )
             if job_id != "job-queued":
@@ -194,8 +123,7 @@ async def test_admin_routes_show_current_ticket_coverage_without_run_telemetry(
             )
         )
 
-    transport = ASGITransport(app=create_app(transaction_scope=sessions.transaction))
-    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with await admin_db.client() as client:
         traces = await client.get("/api/traces")
         assert traces.status_code == 200
         by_job = {item["job_id"]: item for item in traces.json()["items"]}

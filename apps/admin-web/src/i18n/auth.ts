@@ -1,0 +1,48 @@
+import type { AreaMessages } from './types'
+
+const messages: AreaMessages = {
+  'zh-CN': {
+    'auth.checking': '正在验证安全会话…',
+    'auth.sign_in_title': '登录控制台',
+    'auth.sign_in_desc': '输入管理员账号和密码。',
+    'auth.password_title': '请先更新初始密码',
+    'auth.password_desc': '新密码至少 12 个字符。修改完成后将退出当前会话，请使用新密码重新登录。',
+    'auth.username': '账号',
+    'auth.password': '密码',
+    'auth.current_password': '当前密码',
+    'auth.new_password': '新密码',
+    'auth.confirm_password': '再输入一次新密码',
+    'auth.submit_login': '登录',
+    'auth.submitting_login': '正在登录…',
+    'auth.submit_password': '更新密码',
+    'auth.submitting_password': '正在更新…',
+    'auth.signed_out': '已安全退出管理后台。',
+    'auth.password_updated': '密码已更新，请使用新密码重新登录。',
+    'auth.login_failed': '登录失败，请稍后重试。',
+    'auth.password_failed': '密码修改失败，请稍后重试。',
+    'auth.password_mismatch': '两次输入的新密码不一致。',
+  },
+  'en-US': {
+    'auth.checking': 'Verifying session…',
+    'auth.sign_in_title': 'Sign in to the console',
+    'auth.sign_in_desc': 'Enter the administrator username and password.',
+    'auth.password_title': 'Update the initial password',
+    'auth.password_desc': 'The new password needs at least 12 characters. You will be signed out afterwards and must sign in with the new password.',
+    'auth.username': 'Username',
+    'auth.password': 'Password',
+    'auth.current_password': 'Current password',
+    'auth.new_password': 'New password',
+    'auth.confirm_password': 'Enter the new password again',
+    'auth.submit_login': 'Sign in',
+    'auth.submitting_login': 'Signing in…',
+    'auth.submit_password': 'Update password',
+    'auth.submitting_password': 'Updating…',
+    'auth.signed_out': 'You have signed out of the console.',
+    'auth.password_updated': 'Password updated. Please sign in with the new password.',
+    'auth.login_failed': 'Sign-in failed. Please try again later.',
+    'auth.password_failed': 'Could not update the password. Please try again later.',
+    'auth.password_mismatch': 'The two new passwords do not match.',
+  },
+}
+
+export default messages

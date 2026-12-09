@@ -1,0 +1,53 @@
+import type { AreaMessages } from './types'
+
+// Keys use the `skills.` prefix (spec 6.3).
+const messages: AreaMessages = {
+  'zh-CN': {
+    'skills.description': '保存后，新开始的处理会用新内容。',
+    'skills.list_label': '技能列表',
+    'skills.editor_label': 'SKILL.md 内容',
+    'skills.edited': '已修改',
+    'skills.lines': '行',
+    'skills.restore': '恢复为代码里的版本',
+    'skills.restore_title': '恢复为代码里的版本',
+    'skills.restore_message': '恢复后，后台的修改会删除，Agent 改用代码仓库里的版本。',
+    'skills.restore_confirm': '恢复',
+    'skills.restored': '已恢复为代码里的版本',
+    'skills.repo_changed': '代码仓库里的版本在你修改之后更新过。现在 Agent 用的是后台修改的版本；如要用新版本，请先恢复，再重新修改。',
+    'skills.saved': '已保存',
+    'skills.save_failed': '保存失败，请稍后重试。',
+    'skills.restore_failed': '恢复失败，请稍后重试。',
+    'skills.conflict': '这个技能已被其他人修改，请重新加载后再改。',
+    'skills.reload': '重新加载',
+    'skills.reload_failed': '重新加载失败，请重试。',
+    'skills.loading': '加载中…',
+    'skills.load_failed': '读取技能失败，请重试。',
+    'skills.retry': '重试',
+    'skills.empty': '还没有技能',
+  },
+  'en-US': {
+    'skills.description': 'After you save, new runs use the new content.',
+    'skills.list_label': 'Skills',
+    'skills.editor_label': 'SKILL.md content',
+    'skills.edited': 'Edited',
+    'skills.lines': 'lines',
+    'skills.restore': 'Restore the repo version',
+    'skills.restore_title': 'Restore the repo version',
+    'skills.restore_message': 'Restoring deletes the edits made here, and the agent goes back to the version in the code repository.',
+    'skills.restore_confirm': 'Restore',
+    'skills.restored': 'Restored the repo version',
+    'skills.repo_changed': 'The version in the code repository was updated after your edit. The agent is using your edited version. To use the new one, restore first, then edit again.',
+    'skills.saved': 'Saved',
+    'skills.save_failed': 'Could not save. Please try again.',
+    'skills.restore_failed': 'Could not restore. Please try again.',
+    'skills.conflict': 'Someone else changed this skill. Reload it before editing again.',
+    'skills.reload': 'Reload',
+    'skills.reload_failed': 'Reloading failed. Please try again.',
+    'skills.loading': 'Loading…',
+    'skills.load_failed': 'Could not load the skills. Please try again.',
+    'skills.retry': 'Retry',
+    'skills.empty': 'No skills yet',
+  },
+}
+
+export default messages
