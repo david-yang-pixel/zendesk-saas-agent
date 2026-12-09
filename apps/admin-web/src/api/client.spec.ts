@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { adminApiBasePath, adminBasePath, createAdminApiClient, type AdminApiTransport } from './client'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { adminApiBasePath, adminBasePath, AdminApiHttpError, createAdminApiClient, type AdminApiTransport } from './client'
 
 function transportFor(payloads: Record<string, unknown>): AdminApiTransport & { calls: Array<{ path: string; init?: RequestInit }> } {
   const calls: Array<{ path: string; init?: RequestInit }> = []
@@ -139,5 +139,45 @@ describe('Admin API client', () => {
 
     expect(transport.calls[0]?.path).toBe('/api/skills/core/edit')
     expect(transport.calls[0]?.init?.method).toBe('DELETE')
+  })
+
+  describe('error responses', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals()
+    })
+
+    async function failure(status: number, body: unknown, statusText = 'Unprocessable Entity'): Promise<AdminApiHttpError> {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(body), { status, statusText })))
+      try {
+        await createAdminApiClient().getControlMode()
+      } catch (error) {
+        return error as AdminApiHttpError
+      }
+      throw new Error('The request was expected to fail')
+    }
+
+    it('keeps a string detail as it is', async () => {
+      const error = await failure(409, { detail: 'Job is not queued or failed' }, 'Conflict')
+      expect(error).toBeInstanceOf(AdminApiHttpError)
+      expect(error.status).toBe(409)
+      expect(error.message).toBe('Job is not queued or failed')
+    })
+
+    it('builds the message from the msg of each item of a FastAPI 422 detail', async () => {
+      const error = await failure(422, {
+        detail: [
+          { loc: ['body', 'base_url'], msg: 'Field required', type: 'missing' },
+          { loc: ['body', 'model'], msg: 'String should have at least 1 character', type: 'string_too_short' },
+        ],
+      })
+      expect(error.status).toBe(422)
+      expect(error.message).toBe('Field required；String should have at least 1 character')
+      expect(error.message).not.toContain('[object Object]')
+    })
+
+    it('falls back to the status text when no item has a readable msg', async () => {
+      expect((await failure(422, { detail: [{ loc: ['body'] }, 5] })).message).toBe('Unprocessable Entity')
+      expect((await failure(500, { detail: [] }, 'Server Error')).message).toBe('Server Error')
+    })
   })
 })
