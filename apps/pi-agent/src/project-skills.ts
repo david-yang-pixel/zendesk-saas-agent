@@ -43,9 +43,18 @@ function adoptedSkillEdit(
     return ignore(`cannot read it (${(error as Error).message})`);
   }
   if (!stat.isFile()) return ignore('it is not a regular file');
-  const canonicalPath = fs.realpathSync(editPath);
-  if (!withinDirectory(canonicalPath, editsRoot)) return ignore('it resolves outside the edits directory');
-  const fields = skillFrontmatter(fs.readFileSync(canonicalPath, 'utf8'));
+  // The admin console writes this volume while the agent runs: a file removed
+  // or unreadable after lstat must cost only this edit, never the Skill list.
+  let canonicalPath: string;
+  let content: string;
+  try {
+    canonicalPath = fs.realpathSync(editPath);
+    if (!withinDirectory(canonicalPath, editsRoot)) return ignore('it resolves outside the edits directory');
+    content = fs.readFileSync(canonicalPath, 'utf8');
+  } catch (error) {
+    return ignore(`cannot read it (${(error as Error).message})`);
+  }
+  const fields = skillFrontmatter(content);
   if (!fields) return ignore('it needs both name and description');
   if (fields.name !== repoName) return ignore(`it renames the Skill to ${fields.name}`);
   return { filePath: canonicalPath, description: fields.description };
@@ -113,7 +122,8 @@ export function inlineSkillBody(skill: Skill): string {
  */
 export function createProjectSkillReadTool(skills: readonly Skill[]): CustomTool {
   const allowedDirectories = skills.map(skill => fs.realpathSync(skill.baseDir));
-  const allowedFiles = new Set(skills.map(skill => fs.realpathSync(skill.filePath)));
+  // getProjectSkills already stores canonical paths; resolving again could throw for an edit removed since.
+  const allowedFiles = new Set(skills.map(skill => skill.filePath));
   const checkedPath = async (filePath: string): Promise<string> => {
     const canonicalPath = await fs.promises.realpath(filePath);
     if (path.extname(canonicalPath).toLowerCase() !== '.md' ||

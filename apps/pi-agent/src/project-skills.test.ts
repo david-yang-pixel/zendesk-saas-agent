@@ -157,6 +157,24 @@ describe('Pi project Skill loading', () => {
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('Ignoring edited a: '));
     });
 
+    it.skipIf(process.getuid?.() === 0)('keeps the repo Skill when the edit cannot be read', () => {
+      const { root, repoSkill, editsDir, writeEdit } = skillWithEditsDirectory();
+      writeEdit('---\nname: a\ndescription: Edited version.\n---\n# Edited\n');
+      const editPath = path.join(editsDir, 'a', 'SKILL.md');
+      fs.chmodSync(editPath, 0o000);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      try {
+        const skills = getProjectSkills(root, editsDir);
+
+        expect(skills).toHaveLength(1);
+        expect(skills[0].filePath).toBe(fs.realpathSync(path.join(repoSkill, 'SKILL.md')));
+        expect(warn).toHaveBeenCalledWith(expect.stringMatching(/^\[Skills\] Ignoring edited a: cannot read it/));
+      } finally {
+        fs.chmodSync(editPath, 0o644);
+      }
+    });
+
     it('lets the read tool open the edited file and repo references but not other files in the edits dir', async () => {
       const { root, repoSkill, editsDir, writeEdit } = skillWithEditsDirectory();
       writeEdit('---\nname: a\ndescription: Edited version.\n---\n# Edited\n');
