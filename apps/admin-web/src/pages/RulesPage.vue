@@ -97,18 +97,18 @@ async function save() {
   saveError.value = ''
   conflict.value = false
   try {
-    // Start from the latest shared config (it may carry a newer run / pause state),
-    // and replace only the four fields this page shows.
-    const saved = await store.save({
-      ...current.config,
+    // Replace only the four fields this page shows, on top of the latest saved
+    // config — which may carry a run / pause change that is still being saved.
+    const saved = await store.save((latest) => ({
+      ...latest,
       rules: {
-        ...current.config.rules,
+        ...latest.rules,
         saasTag: sent.saasTag,
         assignee: sent.assignee,
         statuses: sent.statuses,
         humanAliases: sent.humanAliases,
       },
-    })
+    }))
     // Show what the server stored, unless the user has already moved on.
     if (draft.value && sameFields(normalized(draft.value), sent)) draft.value = fieldsOf(saved.config.rules)
     toast.show(t('rules.saved'))

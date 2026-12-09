@@ -33,7 +33,7 @@ export function useAdminConfig(api: AdminApiClient): {
   snapshot: Readonly<Ref<AdminConfigSnapshot | null>>
   loadError: Readonly<Ref<string>>
   load(): Promise<void>
-  save(config: AdminConfig): Promise<AdminConfigSnapshot>
+  save(edit: (latest: AdminConfig) => AdminConfig): Promise<AdminConfigSnapshot>
   setDesiredState(state: AgentDesiredState): Promise<void>
 } {
   async function load(): Promise<void> {
@@ -62,8 +62,12 @@ export function useAdminConfig(api: AdminApiClient): {
     })
   }
 
-  function save(config: AdminConfig): Promise<AdminConfigSnapshot> {
-    return commit(() => config)
+  /**
+   * Applies `edit` to the latest saved config when this save's turn comes, so a
+   * run / pause change still in flight is kept instead of being written back.
+   */
+  function save(edit: (latest: AdminConfig) => AdminConfig): Promise<AdminConfigSnapshot> {
+    return commit((current) => edit(current.config))
   }
 
   /** Saves the last saved config with only `desiredState` changed, never an unsaved draft. */

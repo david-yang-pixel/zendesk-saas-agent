@@ -75,9 +75,9 @@ describe('useAdminConfig', () => {
     await store.load()
     await store.setDesiredState('running')
 
-    const draft = { ...base.config, desiredState: 'running' as const, maxToolRounds: 7 }
-    const saved = await store.save(draft)
+    const saved = await store.save((latest) => ({ ...latest, maxToolRounds: 7 }))
 
+    const draft = { ...base.config, desiredState: 'running' as const, maxToolRounds: 7 }
     expect(saveConfig).toHaveBeenLastCalledWith({ expectedRevision: 'rev-2', config: draft })
     expect(saved.revision).toBe('rev-3')
     expect(store.snapshot.value?.revision).toBe('rev-3')
@@ -89,7 +89,7 @@ describe('useAdminConfig', () => {
     const store = useAdminConfig(fakeApi({ saveConfig: vi.fn(async () => { throw conflict }) }))
     await store.load()
     const before = store.snapshot.value
-    await expect(store.save(before!.config)).rejects.toBe(conflict)
+    await expect(store.save((latest) => latest)).rejects.toBe(conflict)
     expect(store.snapshot.value).toBe(before)
   })
 
@@ -112,7 +112,7 @@ describe('useAdminConfig', () => {
     const store = useAdminConfig(fakeApi({ saveConfig }))
     await store.load()
 
-    const rulesSave = store.save({ ...base.config, maxToolRounds: 9 })
+    const rulesSave = store.save((latest) => ({ ...latest, maxToolRounds: 9 }))
     const toggle = store.setDesiredState('running')
     first.resolve()
     await Promise.all([rulesSave, toggle])
@@ -121,6 +121,29 @@ describe('useAdminConfig', () => {
     expect(saveConfig.mock.calls[1][0].expectedRevision).toBe('rev-2')
     // the toggle applies to what the rules save stored, so nothing is lost
     expect(saveConfig.mock.calls[1][0].config).toMatchObject({ maxToolRounds: 9, desiredState: 'running' })
+  })
+
+  it('a save issued while a run / pause change is in flight keeps that change', async () => {
+    const base = await fakeApi().getConfig()
+    const first = deferred<void>()
+    let revision = 1
+    const saveConfig = vi.fn(async ({ config }) => {
+      if (revision === 1) await first.promise
+      return { ...base, revision: `rev-${++revision}`, config }
+    })
+    const store = useAdminConfig(fakeApi({ saveConfig }))
+    await store.load()
+
+    const toggle = store.setDesiredState('running')
+    const rulesSave = store.save((latest) => ({ ...latest, maxToolRounds: 9 }))
+    first.resolve()
+    await Promise.all([toggle, rulesSave])
+
+    expect(saveConfig.mock.calls[1][0]).toMatchObject({
+      expectedRevision: 'rev-2',
+      config: { desiredState: 'running', maxToolRounds: 9 },
+    })
+    expect(store.snapshot.value?.config.desiredState).toBe('running')
   })
 
   it('a slow load that started before a save does not overwrite the saved snapshot', async () => {

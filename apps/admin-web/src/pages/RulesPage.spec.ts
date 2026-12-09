@@ -258,6 +258,30 @@ describe('RulesPage', () => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
+  it('a save clicked while a run / pause change is still in flight keeps that change', async () => {
+    let releaseToggle!: () => void
+    const toggleHeld = new Promise<void>((resolve) => { releaseToggle = resolve })
+    const saveConfig = vi.fn(async ({ expectedRevision, config }: { expectedRevision: string; config: AdminConfig }) => {
+      if (saveConfig.mock.calls.length === 1) await toggleHeld
+      return { ...loadedSnapshot(), revision: `${expectedRevision}+`, config }
+    })
+    const api = apiWith({ saveConfig })
+    const wrapper = await mountPage(api)
+
+    await tagInput(wrapper).setValue('draft_tag')
+    const toggle = useAdminConfig(api).setDesiredState('running')
+    await saveButton(wrapper).trigger('click')
+    releaseToggle()
+    await toggle
+    await flushPromises()
+
+    expect(saveConfig).toHaveBeenCalledTimes(2)
+    const second = saveConfig.mock.calls[1]![0]
+    expect(second.expectedRevision).toBe('rev-1+')
+    expect(second.config.desiredState).toBe('running')
+    expect(second.config.rules.saasTag).toBe('draft_tag')
+  })
+
   it('shows a failed load with a retry that loads again', async () => {
     const getConfig = vi.fn()
       .mockRejectedValueOnce(new Error('cannot reach server'))
