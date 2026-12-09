@@ -94,6 +94,12 @@ describe('StepTree', () => {
     expect(rows.some((row) => row.startsWith('orphan'))).toBe(true)
   })
 
+  it('says the tool name was not recorded instead of showing a blank or an invented name', () => {
+    const detail = traceDetail({ steps: [toolStep({ toolName: null, display_name: null, round: null, call_id: null })], rounds: null })
+    const rows = rowText(mountTree(detail))
+    expect(rows.some((row) => row.startsWith('未记录工具名'))).toBe(true)
+  })
+
   it('shows a draft reply as 仅内部备注', () => {
     const rows = rowText(mountTree(traceDetail({ reply_kind: 'internal_draft' })))
     expect(rows).toContain('答复 仅内部备注')

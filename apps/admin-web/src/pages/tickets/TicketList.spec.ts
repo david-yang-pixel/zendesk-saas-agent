@@ -99,6 +99,13 @@ describe('TicketList controls and states', () => {
     expect(wrapper.emitted('update:days')).toEqual([[null], [30]])
   })
 
+  it('labels the one-day range as a rolling 24 hours, not as today', () => {
+    const wrapper = mountList([])
+    const options = wrapper.findAll('select[data-filter="days"] option').map((option) => [option.attributes('value'), option.text()])
+    expect(options[0]).toEqual(['1', '最近 24 小时'])
+    expect(wrapper.get('select[data-filter="days"]').text()).not.toContain('今天')
+  })
+
   it('shows the current filters', () => {
     const wrapper = mountList([], { status: 'completed', days: null, query: 'xyz' })
     expect((wrapper.get('select[data-filter="status"]').element as HTMLSelectElement).value).toBe('completed')

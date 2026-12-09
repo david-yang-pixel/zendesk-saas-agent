@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from casework_admin.trace_steps import normalize_steps, parse_rounds
+from casework_admin.trace_steps import guess_service, normalize_steps, parse_rounds
 
 
 def _round(number: int, *calls: tuple[str, str, str, int | None], duration: int | None = 1000) -> dict[str, Any]:
@@ -88,6 +88,20 @@ def test_last_answer_is_dropped_only_when_it_matches_the_reply() -> None:
     kept = normalize_steps(records, None, "Different")
     assert [s["text"] for s in kept] == ["first", " Hi \n"]
     assert normalize_steps([{"type": "answer", "text": "Hi"}, {"type": "answer", "text": "more"}], None, "Hi")[0]["text"] == "Hi"
+
+
+def test_a_tool_record_without_a_name_has_no_tool_name_instead_of_an_invented_one() -> None:
+    nameless = {"type": "tool_call", "toolCallId": "call-a", "arguments": {}, "result": "ok"}
+    blank = {"type": "tool_call", "toolCallId": "call-b", "toolName": "", "arguments": {}, "result": "ok"}
+    steps = normalize_steps([nameless, blank], None, "")
+    assert [s["toolName"] for s in steps] == [None, None]
+    assert [s["service"] for s in steps] == ["mcp", "mcp"]
+
+
+def test_guess_service_accepts_a_missing_name() -> None:
+    assert guess_service(None) == "mcp"
+    assert guess_service("") == "mcp"
+    assert guess_service("db_gateway_query") == "db-gateway"
 
 
 def _answer(*sections: tuple[str, str]) -> dict[str, Any]:

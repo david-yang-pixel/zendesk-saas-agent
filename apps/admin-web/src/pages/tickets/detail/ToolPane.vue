@@ -31,7 +31,8 @@ function cell(value: unknown): string {
   return typeof value === 'string' ? value : stringify(value, false)
 }
 
-const name = computed(() => props.step.display_name || props.step.toolName)
+// null when the run did not record a name; the title then says so (not in monospace: it is not a name).
+const name = computed(() => props.step.display_name || props.step.toolName || null)
 const status = computed(() => toolStatusView(props.step.status ?? null, t))
 const failed = computed(() => props.step.status === 'failed')
 
@@ -68,7 +69,7 @@ const others = computed(() =>
 
 <template>
   <div class="dt-head">
-    <div class="dt-title"><AppIcon name="wrench" :size="16" /><span class="mono">{{ name }}</span></div>
+    <div class="dt-title"><AppIcon name="wrench" :size="16" /><span v-if="name" class="mono">{{ name }}</span><span v-else>{{ t('tickets.tool.name_missing') }}</span></div>
     <div class="dt-sub">
       <template v-for="(part, index) in subtitle" :key="index">
         <span v-if="index > 0">·</span>

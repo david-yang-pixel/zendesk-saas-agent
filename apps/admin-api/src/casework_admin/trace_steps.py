@@ -7,8 +7,8 @@ import math
 import re
 from typing import Any
 
-def guess_service(tool_name: str) -> str:
-    name = tool_name.lower()
+def guess_service(tool_name: str | None) -> str:
+    name = (tool_name or "").lower()
     if "db" in name or "sql" in name:
         return "db-gateway"
     if "signoz" in name or "log" in name or "trace" in name or name == "sz_run":
@@ -127,7 +127,8 @@ def parse_rounds(raw: object) -> list[dict[str, Any]] | None:
 
 
 def _tool_step(record: dict[str, Any], calls: dict[str, tuple[int, dict[str, Any]]]) -> dict[str, Any]:
-    name = record.get("tool_name") or record.get("toolName") or "mcp_tool"
+    # A record without a name stays nameless: the UI says so rather than showing an invented one.
+    name = _text(record.get("tool_name")) or _text(record.get("toolName"))
     arguments = record.get("arguments") or record.get("args") or {}
     raw_result = record.get("summary") or record.get("result") or ""
 
@@ -149,7 +150,7 @@ def _tool_step(record: dict[str, Any], calls: dict[str, tuple[int, dict[str, Any
         "type": "tool_call",
         "toolName": name,
         "display_name": telemetry.get("tool_name"),
-        "service": record.get("service") or guess_service(str(name)),
+        "service": record.get("service") or guess_service(name),
         "arguments": arguments,
         "result": parse_tool_result(raw_result),
         "status": telemetry.get("status") or _text(record.get("status")),
