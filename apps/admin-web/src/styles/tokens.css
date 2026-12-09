@@ -1,0 +1,62 @@
+/* Design tokens. Colours only come from here; green / amber / red / blue mean status only. */
+:root {
+  --bg: #ffffff;
+  --panel: #fafafa;
+  --line: #e7e7e7;
+  --line-soft: #f0f0f0;
+  --text: #171717;
+  --text-2: #525252;
+  --muted: #8a8a8a;
+  --hover: #f5f5f5;
+  --sel: #efefef;
+  --code: #f7f7f7;
+  --code-text: #262626;
+  --code-key: #6b6b6b;
+  --green: #15803d;
+  --red: #dc2626;
+  --amber: #b45309;
+  --blue: #2563eb;
+  --idle: #b5b5b5;
+  --off-bg: #e5e5e5;
+  --off-fg: #a3a3a3;
+  --faint: #c4c4c4;
+  --avatar: #d4d4d4;
+  --on-strong: #ffffff;
+  --on-red: #ffffff;
+  --scrim: rgba(23, 23, 23, 0.4);
+  --shadow-pop: 0 8px 28px rgba(0, 0, 0, 0.14);
+  --green-soft: color-mix(in srgb, var(--green) 8%, var(--bg));
+  --red-soft: color-mix(in srgb, var(--red) 8%, var(--bg));
+  --amber-soft: color-mix(in srgb, var(--amber) 9%, var(--bg));
+  --blue-soft: color-mix(in srgb, var(--blue) 8%, var(--bg));
+  --font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+  --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  --bg: #141414;
+  --panel: #1b1b1b;
+  --line: #2f2f2f;
+  --line-soft: #262626;
+  --text: #ededed;
+  --text-2: #b4b4b4;
+  --muted: #8f8f8f;
+  --hover: #212121;
+  --sel: #2b2b2b;
+  --code: #1a1a1a;
+  --code-text: #e2e2e2;
+  --code-key: #a3a3a3;
+  --green: #4ade80;
+  --red: #f87171;
+  --amber: #fbbf24;
+  --blue: #60a5fa;
+  --idle: #6b6b6b;
+  --off-bg: #2a2a2a;
+  --off-fg: #6b6b6b;
+  --faint: #525252;
+  --avatar: #3a3a3a;
+  --on-strong: #141414;
+  --on-red: #141414;
+  --scrim: rgba(0, 0, 0, 0.6);
+  --shadow-pop: 0 8px 28px rgba(0, 0, 0, 0.5);
+}

@@ -6,6 +6,6 @@ const { t } = useI18n()
 
 <template>
   <section data-page="tools">
-    <h1>{{ t('nav.tools') }}</h1>
+    <h1>{{ t('shell.nav.tools') }}</h1>
   </section>
 </template>
