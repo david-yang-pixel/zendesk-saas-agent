@@ -298,6 +298,35 @@ describe('RulesPage', () => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
+  it('reads the config again on mount even when the store already has one, so the first save does not 409', async () => {
+    // The sidebar loaded this a while ago; a deploy has written a newer revision since.
+    const older = loadedSnapshot()
+    older.revision = 'rev-0'
+    older.config.rules.saasTag = 'older_tag'
+    await useAdminConfig(fakeApi({ getConfig: vi.fn(async () => older) })).load()
+
+    const api = apiWith()
+    const wrapper = await mountPage(api)
+    expect(api.getConfig).toHaveBeenCalledTimes(1)
+    expect(tagInput(wrapper).element.value).toBe('dify_saas')
+
+    await tagInput(wrapper).setValue('edited')
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(api.saveConfig).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.saveConfig).mock.calls[0]![0].expectedRevision).toBe('rev-1')
+  })
+
+  it('when that re-read fails it shows the failure instead of the older rules', async () => {
+    const older = loadedSnapshot()
+    older.config.rules.saasTag = 'older_tag'
+    await useAdminConfig(fakeApi({ getConfig: vi.fn(async () => older) })).load()
+
+    const wrapper = await mountPage(apiWith({ getConfig: vi.fn(async () => { throw new Error('cannot reach server') }) }))
+    expect(wrapper.get('[role="alert"]').text()).toContain('cannot reach server')
+    expect(wrapper.find('[data-field="tag"]').exists()).toBe(false)
+  })
+
   it('warns before the tab closes only while there are unsaved edits', async () => {
     const wrapper = await mountPage(apiWith())
     const clean = new Event('beforeunload', { cancelable: true })
