@@ -17,6 +17,7 @@ from sqlalchemy import desc, func, select, text, update
 
 from casework_admin.postgres_reads import select_runs_with_ticket_state, ticket_coverage
 from casework_admin.read_models import TicketCoverage
+from casework_admin.trace_steps import normalize_steps, parse_rounds
 from casework_persistence.models import CaseJobRow, EventRecord, OutboxMessage, PublicDelivery, TicketState
 
 
@@ -317,80 +318,6 @@ def _credential_value(name: str, *, for_mesh: bool = False) -> str:
             continue
     return ""
 
-def _guess_service(tool_name: str) -> str:
-    name = tool_name.lower()
-    if "db" in name or "sql" in name:
-        return "db-gateway"
-    if "signoz" in name or "log" in name or "trace" in name or name == "sz_run":
-        return "signoz"
-    if "source" in name or "repo" in name or "code" in name:
-        return "source"
-    if "feishu" in name:
-        return "feishu"
-    if "github" in name or "issue" in name or "pr" in name:
-        return "github"
-    if "doc" in name or "article" in name:
-        return "docs"
-    if "ticket" in name or "user" in name or "zd" in name:
-        return "zendesk"
-    if "relay" in name or "native" in name or "message" in name:
-        return "zendesk-browser-relay"
-    return "mcp"
-
-def _parse_tool_result(raw: Any) -> Any:
-    if isinstance(raw, dict):
-        csv_text = raw.get("csv")
-        if isinstance(csv_text, str) and "," in csv_text:
-            try:
-                import csv
-                import io
-                clean_lines = [line for line in csv_text.splitlines() if not line.startswith("(")]
-                reader = csv.DictReader(io.StringIO("\n".join(clean_lines)))
-                rows = list(reader)
-                if rows:
-                    return rows
-            except Exception:
-                pass
-        return raw
-    if isinstance(raw, str):
-        if not raw.strip():
-            return ""
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                return _parse_tool_result(parsed)
-            return parsed
-        except Exception:
-            if '"csv": "' in raw or '"csv":"' in raw:
-                try:
-                    import csv
-                    import io
-                    start = raw.index('"csv": "') + len('"csv": "') if '"csv": "' in raw else raw.index('"csv":"') + len('"csv":"')
-                    csv_part = raw[start:]
-                    if csv_part.endswith('"}') or csv_part.endswith('"'):
-                        csv_part = csv_part.rsplit('"', 1)[0]
-                    csv_text = csv_part.replace('\\n', '\n').replace('\\"', '"').replace('\\\\', '\\')
-                    clean_lines = [line for line in csv_text.splitlines() if not line.startswith("(") and "," in line]
-                    reader = csv.DictReader(io.StringIO("\n".join(clean_lines)))
-                    rows = list(reader)
-                    if rows and len(rows[0]) > 1:
-                        return rows
-                except Exception:
-                    pass
-            if "\n" in raw and "," in raw:
-                try:
-                    import csv
-                    import io
-                    clean_lines = [line for line in raw.splitlines() if not line.startswith("(") and "," in line]
-                    reader = csv.DictReader(io.StringIO("\n".join(clean_lines)))
-                    rows = list(reader)
-                    if rows and len(rows[0]) > 1:
-                        return rows
-                except Exception:
-                    pass
-            return raw
-    return raw
-
 def _count_run_tool_calls(run: Any) -> int:
     if not run:
         return 0
@@ -688,7 +615,7 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
         )
         if not customer_message:
             meta = await _fetch_zendesk_ticket_meta(ticket_id)
-            customer_message = meta.get("message") or meta.get("subject") or f"Zendesk 工单 #{ticket_id}"
+            customer_message = meta.get("message") or meta.get("subject") or ""
 
         requester_email = active_q.get("requester_email") or ""
         model_used = active_q.get("model") or ""
@@ -712,77 +639,17 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             or None
         )
 
-        # Normalize steps
-        raw_steps = (best_run.tool_call_records if best_run and isinstance(best_run.tool_call_records, list) else [])
-        steps = []
-        for _idx, st in enumerate(raw_steps):
-            if not isinstance(st, dict):
-                continue
-
-            step_type = st.get("type")
-            # Skip answer steps (already displayed in final_reply)
-            if step_type == "answer":
-                continue
-
-            # If trace recorded a thinking step
-            if step_type == "thinking":
-                thinking_text = st.get("text") or st.get("thinking") or ""
-                if thinking_text:
-                    steps.append({
-                        "type": "thinking",
-                        "thinking": thinking_text,
-                    })
-                continue
-
-            tname = st.get("tool_name") or st.get("toolName")
-            # Skip records that are neither tool_call nor have a tool name or call_id
-            if not tname and step_type != "tool_call" and not st.get("call_id"):
-                continue
-
-            tname = tname or "mcp_tool"
-            svc = st.get("service") or _guess_service(tname)
-
-            arguments = st.get("arguments") or st.get("args") or {}
-            raw_summary = st.get("summary") or st.get("result") or ""
-
-            # If arguments is empty and summary has JSON with query or arguments, extract it
-            if not arguments and isinstance(raw_summary, str):
-                try:
-                    parsed_s = json.loads(raw_summary)
-                    if isinstance(parsed_s, dict):
-                        if "query" in parsed_s:
-                            arguments = {"query": parsed_s["query"]}
-                        elif "arguments" in parsed_s:
-                            arguments = parsed_s["arguments"]
-                except Exception:
-                    pass
-
-            parsed_result = _parse_tool_result(raw_summary)
-            call_id = st.get("toolCallId") or st.get("call_id") or f"call-{_idx + 1}"
-
-            steps.append({
-                "type": "tool_call",
-                "toolName": tname,
-                "service": svc,
-                "arguments": arguments,
-                "result": parsed_result,
-                "status": st.get("status", "succeeded"),
-                "evidence_ids": st.get("evidence_ids", []),
-                "call_id": call_id,
-            })
-
-        has_thinking_step = any(s.get("type") == "thinking" for s in steps)
-        if not has_thinking_step:
-            reasoning_text = ""
-            if best_run and best_run.context_checkpoint and isinstance(best_run.context_checkpoint, dict):
-                reasoning_text = best_run.context_checkpoint.get("summary") or best_run.context_checkpoint.get("notes") or ""
-            if not reasoning_text and final_reply:
-                reasoning_text = f"已分析工单 #{ticket_id}，检索客服排障知识库与客户历史背景，已完成上下文整合并生成答复。"
-            if reasoning_text:
-                steps.insert(0, {
-                    "type": "thinking",
-                    "thinking": reasoning_text,
-                })
+        duration_ms = None
+        if best_job.finished_at is not None:
+            started, finished = (
+                v.replace(tzinfo=UTC) if v.tzinfo is None else v.astimezone(UTC)
+                for v in (best_job.created_at, best_job.finished_at)
+            )
+            duration_ms = max(0, int((finished - started).total_seconds() * 1000))
+        rounds = parse_rounds(outcome.get("rounds"))
+        steps = normalize_steps(
+            best_run.tool_call_records if best_run else None, rounds, final_reply,
+        )
 
         return {
             "ticket_id": best_job.ticket_id,
@@ -791,10 +658,12 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             "created_at": _utc(best_job.created_at),
             "finished_at": _utc(best_job.finished_at),
             "duration": _calc_duration(best_job.created_at, best_job.finished_at),
+            "duration_ms": duration_ms,
             "customer_message": customer_message,
             "requester_email": requester_email,
             "model": model_used,
             "steps": steps,
+            "rounds": rounds,
             "final_reply": final_reply,
             "reply_kind": reply_kind,
             "delivery": delivery,
