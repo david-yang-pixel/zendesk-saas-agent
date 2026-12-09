@@ -746,6 +746,100 @@ def test_configure_runtime_preserves_running_state_by_default(
     assert config["rules"]["saas_assignee"] == "40685275477140"
 
 
+def _configure_with_existing_rules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    existing_rules: dict[str, object],
+) -> dict[str, Any]:
+    tool_names = tmp_path / "tool-names.json"
+    tool_names.write_text("[]")
+    saved: dict[str, object] = {}
+
+    def _request(
+        _url: str,
+        *,
+        internal_token: str,
+        method: str = "GET",
+        payload: object | None = None,
+    ) -> dict[str, Any]:
+        assert internal_token == "internal-token"
+        if method == "GET":
+            return {
+                "revision": "revision-1",
+                "config": {"rules": existing_rules, "subagent_slots": []},
+            }
+        assert isinstance(payload, dict)
+        saved.update(cast(dict[str, object], payload))
+        return {"revision": "revision-2"}
+
+    monkeypatch.setattr(configure_runtime, "_request", _request)
+
+    configure_runtime.configure(
+        base_url="http://127.0.0.1:18104",
+        activate=None,
+        tool_names_path=tool_names,
+        internal_token="internal-token",
+    )
+
+    config = cast(dict[str, Any], saved["config"])
+    return cast(dict[str, Any], config["rules"])
+
+
+def test_configure_runtime_preserves_operator_rules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rules = _configure_with_existing_rules(
+        tmp_path,
+        monkeypatch,
+        {
+            "saas_tag": "vip",
+            "statuses": ["open"],
+            "human_aliases": ["agent please"],
+        },
+    )
+
+    assert rules["saas_tag"] == "vip"
+    assert rules["statuses"] == ["open"]
+    assert rules["human_aliases"] == ["agent please"]
+
+
+def test_configure_runtime_keeps_an_empty_human_alias_list(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rules = _configure_with_existing_rules(
+        tmp_path, monkeypatch, {"human_aliases": []}
+    )
+
+    assert rules["human_aliases"] == []
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid", "default"),
+    [
+        ("statuses", [], ["new", "open"]),
+        ("statuses", ["open", "solved"], ["new", "open"]),
+        ("statuses", "open", ["new", "open"]),
+        ("saas_tag", "", "saas"),
+        ("saas_tag", 5, "saas"),
+        ("human_aliases", "x", ["human", "人工", "真人"]),
+        ("human_aliases", ["human", ""], ["human", "人工", "真人"]),
+        ("human_aliases", ["human", 3], ["human", "人工", "真人"]),
+    ],
+)
+def test_configure_runtime_replaces_invalid_rules(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    invalid: object,
+    default: object,
+) -> None:
+    rules = _configure_with_existing_rules(tmp_path, monkeypatch, {field: invalid})
+
+    assert rules[field] == default
+
+
 def test_successful_deploy_tags_the_deployed_commit() -> None:
     root = Path(__file__).resolve().parents[3]
     workflow = (root / ".github/workflows/docker-image.yml").read_text()
