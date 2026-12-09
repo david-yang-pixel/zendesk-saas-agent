@@ -16,8 +16,6 @@ const api: AdminApiClient = injectedApi
 const { t } = useI18n()
 const toast = useToast()
 
-const PROVIDERS = ['openai', 'azure', 'anthropic', 'custom']
-
 function fill(text: string, values: Record<string, string | number>): string {
   return text.replace(/\{(\w+)\}/g, (match, name: string) => (name in values ? String(values[name]) : match))
 }
@@ -73,11 +71,6 @@ const effortHint = computed(() => {
 const effortOptions = computed(() =>
   (detectedLevels.value ?? []).map((value) => ({ value, label: t(`model.effort.level.${value}`, value) })),
 )
-
-const providerOptions = computed(() => {
-  const values = PROVIDERS.includes(provider.value) ? PROVIDERS : [...PROVIDERS, provider.value]
-  return values.map((value) => ({ value, label: t(`model.provider.${value}`, value) }))
-})
 
 const keyPlaceholder = computed(() => {
   if (!hasKey.value) return t('model.key.placeholder')
@@ -277,14 +270,11 @@ onMounted(loadSettings)
 
       <div v-if="loaded" class="form">
         <h2>{{ t('model.service.title') }}</h2>
-        <div class="field">
-          <label for="model-provider">{{ t('model.provider.label') }}</label>
-          <div class="fi sel">
-            <select id="model-provider" v-model="provider">
-              <option v-for="option in providerOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-            </select>
-            <AppIcon name="down" :size="14" />
-          </div>
+        <!-- The agent always talks to the Responses API and never reads `provider`, so this is
+             a statement, not a choice. The loaded value is still sent back unchanged on save. -->
+        <div class="field" data-field="provider">
+          <label id="model-provider-label">{{ t('model.provider.label') }}</label>
+          <div class="fi fi-static" aria-labelledby="model-provider-label">{{ t('model.provider.value') }}</div>
         </div>
         <div class="field">
           <label for="model-base-url">{{ t('model.base_url.label') }}</label>
@@ -360,17 +350,7 @@ onMounted(loadSettings)
 .model-page { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .model-scroll { flex: 1; min-height: 0; overflow-y: auto; }
 .model-notices { width: 620px; max-width: 100%; padding: 16px 28px 0; display: flex; flex-direction: column; gap: 8px; }
-.fi > select {
-  flex: 1;
-  min-width: 0;
-  height: 32px;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  appearance: none;
-  cursor: pointer;
-}
-.fi > select option { background: var(--bg); color: var(--text); }
+.fi-static { color: var(--text-2); }
 .fi .app-icon { color: var(--muted); }
 .fi-r { cursor: pointer; }
 .model-test { flex-wrap: wrap; margin-bottom: 8px; }

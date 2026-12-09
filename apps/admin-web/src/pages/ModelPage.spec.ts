@@ -85,6 +85,27 @@ describe('ModelPage', () => {
     expect(levelLabels(empty.wrapper)).toEqual([])
   })
 
+  it('shows the interface type as read-only text, not a control', async () => {
+    const { wrapper } = await mountPage()
+    expect(wrapper.find('select').exists()).toBe(false)
+    const field = wrapper.get('[data-field="provider"]')
+    expect(field.text()).toContain('接口类型')
+    expect(field.text()).toContain('OpenAI 兼容接口（Responses API）')
+    expect(field.find('select, input, button').exists()).toBe(false)
+  })
+
+  it('still sends the loaded provider unchanged, whatever it is', async () => {
+    const { api, wrapper } = await mountPage({
+      getModelSettings: vi.fn(async () => ({ ...SAVED, provider: 'azure' })),
+    })
+    expect(wrapper.find('select').exists()).toBe(false)
+    expect(wrapper.get('[data-field="provider"]').text()).toContain('OpenAI 兼容接口（Responses API）')
+    await wrapper.findAll('[role="radio"]')[2].trigger('click')
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+    expect((api.saveModelSettings as ReturnType<typeof vi.fn>).mock.calls[0][0].provider).toBe('azure')
+  })
+
   it('keeps the save button disabled until something changes, and shows the unsaved note', async () => {
     const { wrapper } = await mountPage()
     expect(saveButton(wrapper).attributes('disabled')).toBeDefined()
