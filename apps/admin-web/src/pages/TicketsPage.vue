@@ -181,9 +181,10 @@ function clearSelection() {
   showDetail.value = false
 }
 
-// After an action: refresh the list and the run that is open now, which is not necessarily
-// the one the action was for.
-function afterAction() {
+// The refresh button and every action: refresh the list and the run that is open now, which is
+// not necessarily the one an action was for. The run always reloads, because another admin can
+// change it without changing its status (an escalation only changes the takeover).
+function refreshBoth() {
   void loadList(false)
   if (selected.value) void loadDetail(selected.value, true)
 }
@@ -238,7 +239,7 @@ const showMain = computed(() => !below1024.value || showDetail.value)
       @update:status="onStatus"
       @update:days="onDays"
       @select="selectItem($event, true)"
-      @refresh="loadList(false)"
+      @refresh="refreshBoth"
       @retry="loadList(true)"
     />
 
@@ -249,7 +250,7 @@ const showMain = computed(() => !below1024.value || showDetail.value)
         </button>
       </div>
 
-      <TicketHeader v-if="detail" v-show="detailState === 'ready'" :detail="detail" @changed="afterAction" />
+      <TicketHeader v-if="detail" v-show="detailState === 'ready'" :detail="detail" @changed="refreshBoth" />
 
       <EmptyState v-if="!selected" :title="t('tickets.page.empty')" />
       <Notice v-else-if="detailState === 'error'" tone="error" class="state">
@@ -263,7 +264,7 @@ const showMain = computed(() => !below1024.value || showDetail.value)
           <StepTree :nodes="nodes" :detail="detail" :selected-key="currentNode.key" @select="selectedKey = $event" />
         </div>
         <div class="detail">
-          <StepDetail :detail="detail" :node="currentNode" @changed="afterAction" />
+          <StepDetail :detail="detail" :node="currentNode" @changed="refreshBoth" />
         </div>
       </div>
       <p v-else class="muted state">{{ t('tickets.page.loading') }}</p>
