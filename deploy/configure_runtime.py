@@ -129,6 +129,34 @@ def configure(
         else configured_group_id
     )
 
+    # The operator edits these in Admin; a deploy only fills in what is missing
+    # or invalid.
+    previous_tag = existing_rules.get("saas_tag")
+    saas_tag = (
+        previous_tag if isinstance(previous_tag, str) and previous_tag else "saas"
+    )
+    previous_statuses = existing_rules.get("statuses")
+    statuses = (
+        previous_statuses
+        if isinstance(previous_statuses, list)
+        and previous_statuses
+        and all(
+            status in {"new", "open"}
+            for status in cast(list[object], previous_statuses)
+        )
+        else ["new", "open"]
+    )
+    previous_aliases = existing_rules.get("human_aliases")
+    human_aliases = (
+        previous_aliases
+        if isinstance(previous_aliases, list)
+        and all(
+            isinstance(alias, str) and alias
+            for alias in cast(list[object], previous_aliases)
+        )
+        else ["human", "人工", "真人"]
+    )
+
     config.update(
         {
             "desired_state": desired_state,
@@ -140,12 +168,12 @@ def configure(
             # synthesize an inherited child binding during bootstrap.
             "subagent_slots": config.get("subagent_slots", []),
             "rules": {
-                "saas_tag": "saas",
+                "saas_tag": saas_tag,
                 # The persisted key is retained for API compatibility. Its
                 # value is the Zendesk SaaS group ID, never a user assignee ID.
                 "saas_assignee": saas_group_id,
-                "statuses": ["new", "open"],
-                "human_aliases": ["human", "人工", "真人"],
+                "statuses": statuses,
+                "human_aliases": human_aliases,
                 "reply_enabled": reply_enabled,
                 "default_locale": "en",
                 "footers": FOOTERS,
