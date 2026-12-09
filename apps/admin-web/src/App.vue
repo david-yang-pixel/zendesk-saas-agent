@@ -3,64 +3,43 @@ import { computed, inject, onMounted, provide, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppIcon from './components/AppIcon.vue'
 import AdminAccess from './components/AdminAccess.vue'
+import AppSidebar from './components/shell/AppSidebar.vue'
+import PausedBanner from './components/shell/PausedBanner.vue'
+import ToastHost from './components/ToastHost.vue'
 import { ADMIN_API_KEY, createAdminApiClient, type AdminSession } from './api/client'
 import { useI18n } from './composables/useI18n'
-import { useTheme } from './composables/useTheme'
+import { SIDEBAR_DEFAULT, SIDEBAR_ICON, useSidebarWidth } from './composables/useSidebarWidth'
+import { useViewport } from './composables/useViewport'
 
 const props = withDefaults(defineProps<{ skipAuthentication?: boolean }>(), { skipAuthentication: false })
 const route = useRoute()
-const { locale, setLocale, t } = useI18n()
-const { isDark, toggleTheme } = useTheme()
-
-const localizedNavItems = computed(() => [
-  { label: t('shell.nav.tickets'), path: '/tickets', icon: 'inbox' as const },
-  { label: t('shell.nav.model'), path: '/model', icon: 'cpu' as const },
-  { label: t('shell.nav.skills'), path: '/skills', icon: 'book' as const },
-  { label: t('shell.nav.rules'), path: '/rules', icon: 'shield' as const },
-  { label: t('shell.nav.tools'), path: '/tools', icon: 'plug' as const },
-])
-
-const currentLabel = computed(
-  () => localizedNavItems.value.find((item) => item.path === route.path)?.label ?? t('shell.nav.tickets'),
-)
-
-function getStoredSidebarCollapsed(): boolean {
-  try {
-    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
-      return localStorage.getItem('zd_sidebar_collapsed') === 'true'
-    }
-  } catch {
-    // ignore
-  }
-  return false
-}
-
-const isCollapsed = ref(getStoredSidebarCollapsed())
-const mobileMenuOpen = ref(false)
-
-function toggleSidebar() {
-  isCollapsed.value = !isCollapsed.value
-  try {
-    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
-      localStorage.setItem('zd_sidebar_collapsed', String(isCollapsed.value))
-    }
-  } catch {
-    // ignore
-  }
-}
-
-watch(
-  () => route.path,
-  () => {
-    mobileMenuOpen.value = false
-  },
-)
+const { t } = useI18n()
 
 const api = inject(ADMIN_API_KEY, createAdminApiClient())
 provide(ADMIN_API_KEY, api)
 const authState = ref<'loading' | 'signed-out' | 'signed-in'>('loading')
 const session = ref<AdminSession | null>(null)
 const authNotice = ref('')
+
+// Sidebar (spec 5.2). Below 1280px it is forced into the icon rail without touching the
+// stored width; below 820px it becomes a drawer and cannot be dragged.
+const { width, collapsed, dragging, onPointerDown, toggle } = useSidebarWidth()
+const { below1280, below820 } = useViewport()
+const iconRail = computed(() => !below820.value && (below1280.value || collapsed.value))
+const sidebarPx = computed(() => (iconRail.value ? SIDEBAR_ICON : below820.value ? SIDEBAR_DEFAULT : width.value))
+const resizable = computed(() => !below1280.value)
+const drawerOpen = ref(false)
+const sidebar = ref<InstanceType<typeof AppSidebar> | null>(null)
+
+watch(
+  () => route.path,
+  () => {
+    drawerOpen.value = false
+  },
+)
+watch(below820, (narrow) => {
+  if (!narrow) drawerOpen.value = false
+})
 
 function authenticated(value: AdminSession) {
   session.value = value
@@ -74,14 +53,14 @@ async function signOut() {
   } finally {
     session.value = null
     authState.value = 'signed-out'
-    authNotice.value = '已安全退出管理后台。'
+    authNotice.value = t('auth.signed_out')
   }
 }
 
 function passwordChanged() {
   session.value = null
   authState.value = 'signed-out'
-  authNotice.value = '密码已更新，请使用新密码重新登录。'
+  authNotice.value = t('auth.password_updated')
 }
 
 onMounted(async () => {
@@ -99,10 +78,8 @@ onMounted(async () => {
 
 <template>
   <main v-if="authState === 'loading'" class="auth-checking" aria-busy="true" :aria-label="t('auth.checking')">
-    <div class="auth-checking__card">
-      <AppIcon name="refresh" :size="15" class="spinning" />
-      <span>{{ t('auth.checking') }}</span>
-    </div>
+    <AppIcon name="refresh" :size="15" class="spinning" />
+    <span>{{ t('auth.checking') }}</span>
   </main>
 
   <AdminAccess
@@ -114,173 +91,55 @@ onMounted(async () => {
     @password-changed="passwordChanged"
   />
 
-  <div v-else class="studio-shell">
-    <div
-      v-if="mobileMenuOpen"
-      class="rail-backdrop"
-      aria-hidden="true"
-      @click="mobileMenuOpen = false"
+  <div v-else :class="['app', { dragging }]">
+    <div v-if="drawerOpen" class="drawer-backdrop" data-drawer-backdrop aria-hidden="true" @click="drawerOpen = false" />
+
+    <AppSidebar
+      ref="sidebar"
+      :username="session?.username ?? ''"
+      :width="sidebarPx"
+      :icon-rail="iconRail"
+      :drawer="below820"
+      :drawer-open="drawerOpen"
+      :resizable="resizable"
+      @resize-start="onPointerDown"
+      @toggle="toggle"
+      @sign-out="signOut"
     />
 
-    <!-- Soft Framed Side Navigation Rail -->
-    <aside :class="['side-rail', { collapsed: isCollapsed, 'mobile-open': mobileMenuOpen }]">
-      <div class="rail-brand">
-        <div class="rail-brand__left">
-          <button
-            type="button"
-            class="brand-mark"
-            :title="isCollapsed ? t('shell.nav.expand') : t('shell.brand.name')"
-            :aria-label="isCollapsed ? t('shell.nav.expand') : t('shell.brand.name')"
-            @click="toggleSidebar"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path d="M5 7h14L5 17h14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
-              <circle cx="19" cy="7" r="2" fill="#A5B4FC" />
-            </svg>
-          </button>
-          <div v-show="!isCollapsed" class="rail-brand__copy">
-            <span class="rail-brand__name">{{ t('shell.brand.name') }}</span>
-            <span class="rail-brand__sub">{{ t('shell.workspace.title') }}</span>
-          </div>
-        </div>
-      </div>
-
-      <nav class="rail-nav" aria-label="主导航">
-        <RouterLink
-          v-for="item in localizedNavItems"
-          :key="item.path"
-          :to="item.path"
-          class="rail-nav__item"
-          :data-nav="item.path.slice(1)"
-          :title="isCollapsed ? item.label : undefined"
-        >
-          <span class="rail-nav__icon"><AppIcon :name="item.icon" :size="16" /></span>
-          <span class="rail-nav__label">{{ item.label }}</span>
-        </RouterLink>
-      </nav>
-
-      <div class="rail-spacer" />
-
-      <!-- Compact Preferences & Account Dock -->
-      <div class="rail-bottom">
-        <div v-show="!isCollapsed" class="rail-env-row">
-          <span class="env-badge">
-            <span class="env-badge__dot" aria-hidden="true" />
-            <span>{{ t('shell.workspace.env') }}</span>
-          </span>
-        </div>
-
-        <div class="rail-prefs">
-          <div v-show="!isCollapsed" class="segmented-pill" role="group" aria-label="Language Selector">
-            <button
-              type="button"
-              :class="['segmented-pill__btn', { active: locale === 'zh-CN' }]"
-              title="切换至简体中文"
-              @click="setLocale('zh-CN')"
-            >
-              {{ t('shell.lang.zh') }}
-            </button>
-            <button
-              type="button"
-              :class="['segmented-pill__btn', { active: locale === 'en-US' }]"
-              title="Switch to English"
-              @click="setLocale('en-US')"
-            >
-              {{ t('shell.lang.en') }}
-            </button>
-          </div>
-
-          <button
-            type="button"
-            class="theme-btn"
-            :title="isDark ? t('shell.theme.light') : t('shell.theme.dark')"
-            aria-label="Toggle Theme"
-            @click="toggleTheme"
-          >
-            <AppIcon :name="isDark ? 'sun' : 'moon'" :size="15" />
-          </button>
-        </div>
-
-        <button
-          type="button"
-          class="rail-collapse-btn"
-          :title="isCollapsed ? t('shell.nav.expand') : t('shell.nav.collapse')"
-          :aria-label="isCollapsed ? t('shell.nav.expand') : t('shell.nav.collapse')"
-          @click="toggleSidebar"
-        >
-          <AppIcon name="layout" :size="15" />
-          <span v-show="!isCollapsed">{{ t('shell.nav.collapse') }}</span>
+    <div class="content">
+      <header v-if="below820" class="mobile-bar">
+        <button type="button" class="btn icon" data-menu-button :aria-label="t('shell.nav.open_menu')" @click="drawerOpen = !drawerOpen">
+          <AppIcon name="menu" :size="16" />
         </button>
-
-        <div class="rail-account">
-          <div class="rail-avatar" :title="session?.username">{{ session?.username?.slice(0, 1).toUpperCase() }}</div>
-          <div v-show="!isCollapsed" class="rail-user-copy">
-            <strong>{{ session?.username }}</strong>
-            <span>{{ t('shell.user.admin') }}</span>
-          </div>
-          <button
-            type="button"
-            class="icon-btn"
-            :aria-label="t('shell.user.logout')"
-            :title="t('shell.user.logout')"
-            @click="signOut"
-          >
-            <AppIcon name="logout" :size="15" />
-          </button>
-        </div>
-      </div>
-    </aside>
-
-    <!-- Full-Height Framed Floating Studio Canvas (No Redundant Topbar!) -->
-    <div class="studio-frame">
-      <header class="mobile-bar">
-        <div class="mobile-bar__left">
-          <button
-            type="button"
-            class="icon-btn"
-            aria-label="打开导航菜单"
-            @click="mobileMenuOpen = !mobileMenuOpen"
-          >
-            <AppIcon name="menu" :size="17" />
-          </button>
-          <span>{{ currentLabel }}</span>
-        </div>
-        <button
-          type="button"
-          class="theme-btn"
-          :title="isDark ? t('shell.theme.light') : t('shell.theme.dark')"
-          aria-label="Toggle Theme"
-          @click="toggleTheme"
-        >
-          <AppIcon :name="isDark ? 'sun' : 'moon'" :size="15" />
-        </button>
+        <span class="mobile-title">{{ t('shell.brand.name') }}</span>
       </header>
-
-      <div class="workspace-viewport">
+      <PausedBanner @resume="sidebar?.requestRunState('running')" />
+      <div class="view">
         <RouterView />
       </div>
     </div>
+
+    <ToastHost />
   </div>
 </template>
 
 <style scoped>
 .auth-checking {
   min-height: 100vh;
-  display: grid;
-  place-items: center;
-  background: var(--bg-canvas);
-  color: var(--ink-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 12.5px;
 }
 
-.auth-checking__card {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 16px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  box-shadow: var(--shadow-xs);
-  font-size: 13px;
-}
+.app.dragging { cursor: col-resize; user-select: none; }
+.content { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.view { flex: 1; min-width: 0; min-height: 0; display: flex; }
+
+.mobile-bar { flex: none; display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.mobile-title { font-weight: 600; font-size: 14px; }
+.drawer-backdrop { position: fixed; inset: 0; z-index: 80; background: var(--scrim); }
 </style>
