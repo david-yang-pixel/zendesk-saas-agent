@@ -21,10 +21,19 @@ function enqueue<T>(task: () => Promise<T>): Promise<T> {
   return run
 }
 
-/** Tests only. */
-export function resetAdminConfigStore(): void {
+/**
+ * Forgets everything the store holds (sign-out, password change): the next session
+ * must not see the previous one's run state. A load still in flight is dropped too.
+ */
+export function clearAdminConfig(): void {
+  epoch += 1
   snapshot.value = null
   loadError.value = ''
+}
+
+/** Tests only. */
+export function resetAdminConfigStore(): void {
+  clearAdminConfig()
   epoch = 0
   queue = Promise.resolve()
 }

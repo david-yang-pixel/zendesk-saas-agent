@@ -112,13 +112,22 @@ describe('ToolsPage', () => {
     expect(raw.get('pre.code').text()).toContain('"required": [')
   })
 
-  it('does not throw on a tool whose schema is not an object', async () => {
+  it('does not throw on a tool whose schema cannot be read, and does not claim it takes no parameters', async () => {
     const odd = service({
       tools: [{ name: 'weird', inputSchema: { properties: ['x'] } as unknown as McpService['tools'][0]['inputSchema'] }],
     })
     const { wrapper } = await mountPage([odd])
     expect(wrapper.get('.dt-title').text()).toContain('weird')
+    expect(wrapper.text()).toContain('参数格式无法识别，见下方原始定义。')
+    expect(wrapper.text()).not.toContain('不需要参数')
+    expect(wrapper.get('.detail details pre.code').text()).toContain('"properties"')
+  })
+
+  it('says 不需要参数 for a schema that declares no properties', async () => {
+    const empty = service({ tools: [{ name: 'ping', inputSchema: { properties: {} } }] })
+    const { wrapper } = await mountPage([empty])
     expect(wrapper.text()).toContain('不需要参数')
+    expect(wrapper.text()).not.toContain('参数格式无法识别')
   })
 
   it('clears the tree when loading fails, and 重试 asks again', async () => {

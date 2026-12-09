@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -99,17 +100,17 @@ async def test_escalate_records_takeover_event_and_handoff(admin_db: AdminDb) ->
     assert response.json() == {"ok": True, "ticket_id": 3726, "message": "Job escalated to human successfully"}
     state = await _ticket_state(admin_db, 3726)
     assert state is not None and state.human_cancelled_at is not None
+    handoff, = await _handoffs(admin_db, 3726)
+    assert re.fullmatch(r"handoff:operator:job-1:[0-9a-f]{8}", handoff.handoff_id)
     async with admin_db.transaction() as gateway:
         event = (await gateway.execute(select(EventRecord).where(
-            EventRecord.event_id == "handoff:operator:job-1"
+            EventRecord.event_id == handoff.handoff_id
         ))).scalar_one()
     assert event.ticket_id == 3726
     assert event.source == "admin"
     assert event.customer_origin == "internal"
     assert event.event_type == "human.handoff_requested_by_operator"
     assert event.payload == {"job_id": "job-1", "actor": "local-admin"}
-    handoff, = await _handoffs(admin_db, 3726)
-    assert handoff.handoff_id == "handoff:operator:job-1"
     assert handoff.acknowledge is False
     assert handoff.customer_message is None
     assert handoff.status == "pending"
@@ -156,9 +157,30 @@ async def test_escalate_twice_records_one_handoff(admin_db: AdminDb) -> None:
         events = (await gateway.execute(select(EventRecord.event_id).where(
             EventRecord.event_type == "human.handoff_requested_by_operator"
         ))).scalars().all()
-    assert events == ["handoff:operator:job-1"]
+    assert len(events) == 1
+    assert re.fullmatch(r"handoff:operator:job-1:[0-9a-f]{8}", events[0])
     # The repeat call writes nothing, including to the second job.
     assert (await _job(admin_db, "job-2")).status == "failed"
+
+
+@pytest.mark.asyncio
+async def test_escalate_again_after_the_takeover_was_lifted_adds_a_second_handoff(admin_db: AdminDb) -> None:
+    await admin_db.seed_job(ticket_id=3726, job_id="job-1", status="completed", created_at=CREATED)
+    async with await admin_db.client() as client:
+        first = await client.post("/api/traces/job-1/escalate")
+        async with admin_db.transaction() as gateway:
+            await gateway.execute(update(TicketState).where(TicketState.ticket_id == 3726).values(human_cancelled_at=None))
+        second = await client.post("/api/traces/job-1/escalate")
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()["message"] == "Job escalated to human successfully"
+    handoffs = await _handoffs(admin_db, 3726)
+    assert len(handoffs) == 2
+    ids = {handoff.handoff_id for handoff in handoffs}
+    assert len(ids) == 2
+    assert all(re.fullmatch(r"handoff:operator:job-1:[0-9a-f]{8}", handoff_id) for handoff_id in ids)
+    state = await _ticket_state(admin_db, 3726)
+    assert state is not None and state.human_cancelled_at is not None
 
 
 @pytest.mark.asyncio

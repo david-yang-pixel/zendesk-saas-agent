@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { paramsFromSchema } from './schema-params'
+import { paramsFromSchema, schemaParamsState } from './schema-params'
 
 describe('paramsFromSchema', () => {
   it('lists parameters and marks the required ones', () => {
@@ -41,5 +41,26 @@ describe('paramsFromSchema', () => {
     ])
     expect(paramsFromSchema({ properties: [1, 2] } as unknown as Parameters<typeof paramsFromSchema>[0])).toEqual([])
     expect(paramsFromSchema('nope' as unknown as Parameters<typeof paramsFromSchema>[0])).toEqual([])
+  })
+})
+
+describe('schemaParamsState', () => {
+  it('is none when there is no schema, or its properties are absent or empty', () => {
+    expect(schemaParamsState(undefined)).toBe('none')
+    expect(schemaParamsState(null as never)).toBe('none')
+    expect(schemaParamsState({})).toBe('none')
+    expect(schemaParamsState({ required: ['x'] })).toBe('none')
+    expect(schemaParamsState({ properties: {} })).toBe('none')
+  })
+
+  it('is list when there are properties to show', () => {
+    expect(schemaParamsState({ properties: { id: {} } })).toBe('list')
+    expect(schemaParamsState({ properties: { id: 'not a record' } } as never)).toBe('list')
+  })
+
+  it('is unreadable when a schema is there but its parameters cannot be read', () => {
+    for (const schema of ['object', 5, true, ['x'], { properties: ['x'] }, { properties: 'x' }, { properties: 3 }, { properties: null }]) {
+      expect(schemaParamsState(schema as never)).toBe('unreadable')
+    }
   })
 })

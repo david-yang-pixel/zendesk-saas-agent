@@ -29,6 +29,16 @@ export class AdminApiHttpError extends Error {
   }
 }
 
+/** FastAPI's `detail` is a string, or for a 422 a list of `{ loc, msg, type }` items. */
+function errorDetail(detail: unknown): string {
+  if (typeof detail === 'string') return detail
+  if (!Array.isArray(detail)) return ''
+  return detail
+    .map((item) => (typeof item === 'object' && item !== null && typeof (item as { msg?: unknown }).msg === 'string' ? (item as { msg: string }).msg : ''))
+    .filter(Boolean)
+    .join('；')
+}
+
 class FetchAdminApiTransport implements AdminApiTransport {
   private csrfToken: string | null = null
 
@@ -53,8 +63,8 @@ class FetchAdminApiTransport implements AdminApiTransport {
     if (!response.ok) {
       let message = response.statusText || 'Admin API request failed'
       try {
-        const body = (await response.json()) as { detail?: string }
-        if (body.detail) message = body.detail
+        const body = (await response.json()) as { detail?: unknown }
+        message = errorDetail(body.detail) || message
       } catch {
         // Keep the HTTP status message when the error body is not JSON.
       }

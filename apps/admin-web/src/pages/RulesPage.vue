@@ -53,11 +53,12 @@ function sameFields(a: RuleFields, b: RuleFields): boolean {
     && a.humanAliases.join('\n') === b.humanAliases.join('\n')
 }
 
-// The draft starts from the shared config once it is there, and is never replaced behind
-// the user's back: a run / pause change swaps the shared snapshot but not the draft.
+// The draft starts from the shared config once this page has read it (not from an older
+// snapshot the sidebar loaded earlier), and is never replaced behind the user's back: a run /
+// pause change swaps the shared snapshot but not the draft.
 watch(snapshot, (current) => {
   if (current && !draft.value) draft.value = fieldsOf(current.config.rules)
-}, { immediate: true })
+})
 
 const dirty = computed(() => {
   const current = snapshot.value
@@ -75,8 +76,10 @@ const invalid = computed(() => {
 
 useUnsavedGuard(() => dirty.value, t('common.leave_unsaved'))
 
+// Always read it again: a deploy writes a new revision, and saving against the sidebar's older
+// snapshot would be refused with a 409. If the read fails, no draft is made (and the failure shows).
 onMounted(() => {
-  if (!snapshot.value) void store.load()
+  void store.load()
 })
 
 function toggleStatus(status: string, on: boolean) {

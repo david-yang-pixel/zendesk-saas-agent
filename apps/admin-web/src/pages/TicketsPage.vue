@@ -99,6 +99,11 @@ function reconcileSelection(follow: boolean) {
   const fresh = current ? items.value.find((item) => item.job_id === current.job_id) : undefined
   if (fresh) {
     selected.value = fresh
+    // The row moved on (another admin or the agent changed the run): the open detail is stale.
+    const open = detail.value
+    if (open && open.job_id === fresh.job_id && detailState.value === 'ready' && !detailLoading && open.status !== fresh.status) {
+      void loadDetail(fresh, true)
+    }
     return
   }
   if (current !== null && !follow) return
@@ -134,11 +139,14 @@ const detail = ref<TraceDetail | null>(null)
 const detailState = ref<'idle' | 'loading' | 'error' | 'ready'>('idle')
 const detailError = ref('')
 let detailRequest = 0
+// True while the latest detail request is still out, so a list reload does not start a second one.
+let detailLoading = false
 // Below 1024px the list and the run take turns.
 const showDetail = ref(false)
 
 async function loadDetail(item: TraceListItem, reload: boolean) {
   const request = ++detailRequest
+  detailLoading = true
   // A reload after an action swaps the run in place instead of flashing the loading state.
   if (!reload || detailState.value !== 'ready') detailState.value = 'loading'
   try {
@@ -150,6 +158,8 @@ async function loadDetail(item: TraceListItem, reload: boolean) {
     if (request !== detailRequest) return
     detailError.value = errorText(error)
     detailState.value = 'error'
+  } finally {
+    if (request === detailRequest) detailLoading = false
   }
 }
 
@@ -164,6 +174,7 @@ function selectItem(item: TraceListItem, byUser: boolean) {
 
 function clearSelection() {
   detailRequest++
+  detailLoading = false
   selected.value = null
   detail.value = null
   detailState.value = 'idle'

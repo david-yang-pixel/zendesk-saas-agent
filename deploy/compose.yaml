@@ -68,6 +68,8 @@ services:
       FEISHU_WEBHOOK_URL: ${FEISHU_WEBHOOK_URL:-}
     ports:
       - "8102:8102"
+    volumes:
+      - casework-skill-edits:/app/skill-edits:ro
     depends_on:
       migration:
         condition: service_completed_successfully
@@ -85,9 +87,11 @@ services:
       - "8104:8104"
     volumes:
       - ${CASEWORK_CREDENTIAL_DIR:-./credentials}:/run/casework-credentials
+      - casework-skill-edits:/app/skill-edits
     depends_on:
       migration:
         condition: service_completed_successfully
 
 volumes:
   casework-postgres:
+  casework-skill-edits:

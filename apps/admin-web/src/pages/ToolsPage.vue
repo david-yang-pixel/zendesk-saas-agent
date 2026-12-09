@@ -7,7 +7,8 @@ import CopyButton from '../components/CopyButton.vue'
 import Notice from '../components/Notice.vue'
 import PageHeader from '../components/PageHeader.vue'
 import { useI18n } from '../composables/useI18n'
-import { paramsFromSchema } from '../lib/schema-params'
+import { fill } from '../lib/interpolate'
+import { paramsFromSchema, schemaParamsState } from '../lib/schema-params'
 
 interface ServiceView {
   service: McpService
@@ -29,10 +30,6 @@ const loaded = ref(false)
 const errorText = ref<string | null>(null)
 const selection = ref<Selection | null>(null)
 let requestSeq = 0
-
-function fill(text: string, values: Record<string, string | number>): string {
-  return text.replace(/\{(\w+)\}/g, (whole, key: string) => (key in values ? String(values[key]) : whole))
-}
 
 function defaultSelection(list: ServiceView[]): Selection | null {
   const first = list[0]
@@ -91,6 +88,7 @@ const selectedTool = computed(() => {
   return name === null || name === undefined ? undefined : selectedView.value?.tools.find((tool) => tool.name === name)
 })
 const params = computed(() => paramsFromSchema(selectedTool.value?.inputSchema))
+const paramsState = computed(() => schemaParamsState(selectedTool.value?.inputSchema))
 const rawSchema = computed(() => {
   const schema = selectedTool.value?.inputSchema
   if (schema === undefined || schema === null) return ''
@@ -205,7 +203,7 @@ function showsError(service: McpService): boolean {
             </div>
             <div class="sec">
               <div class="sec-h">{{ t('tools.section.params') }}</div>
-              <table v-if="params.length" class="grid">
+              <table v-if="paramsState === 'list'" class="grid">
                 <thead>
                   <tr>
                     <th class="c-name">{{ t('tools.col.param') }}</th>
@@ -223,6 +221,7 @@ function showsError(service: McpService): boolean {
                   </tr>
                 </tbody>
               </table>
+              <p v-else-if="paramsState === 'unreadable'" class="muted">{{ t('tools.params_unreadable') }}</p>
               <p v-else class="muted">{{ t('tools.no_params') }}</p>
               <details v-if="rawSchema" class="raw">
                 <summary>{{ t('tools.raw_schema') }}</summary>

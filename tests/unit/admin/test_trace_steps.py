@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from casework_admin.trace_steps import normalize_steps, parse_rounds
+from casework_admin.trace_steps import guess_service, normalize_steps, parse_rounds
 
 
 def _round(number: int, *calls: tuple[str, str, str, int | None], duration: int | None = 1000) -> dict[str, Any]:
@@ -88,6 +88,64 @@ def test_last_answer_is_dropped_only_when_it_matches_the_reply() -> None:
     kept = normalize_steps(records, None, "Different")
     assert [s["text"] for s in kept] == ["first", " Hi \n"]
     assert normalize_steps([{"type": "answer", "text": "Hi"}, {"type": "answer", "text": "more"}], None, "Hi")[0]["text"] == "Hi"
+
+
+def test_a_tool_record_without_a_name_has_no_tool_name_instead_of_an_invented_one() -> None:
+    nameless = {"type": "tool_call", "toolCallId": "call-a", "arguments": {}, "result": "ok"}
+    blank = {"type": "tool_call", "toolCallId": "call-b", "toolName": "", "arguments": {}, "result": "ok"}
+    steps = normalize_steps([nameless, blank], None, "")
+    assert [s["toolName"] for s in steps] == [None, None]
+    assert [s["service"] for s in steps] == ["mcp", "mcp"]
+
+
+def test_guess_service_accepts_a_missing_name() -> None:
+    assert guess_service(None) == "mcp"
+    assert guess_service("") == "mcp"
+    assert guess_service("db_gateway_query") == "db-gateway"
+
+
+def _answer(*sections: tuple[str, str]) -> dict[str, Any]:
+    return {"type": "answer", "text": "\n\n".join(f"=== {name} ===\n{body}" for name, body in sections)}
+
+
+def test_last_answer_loses_its_customer_reply_section_but_keeps_the_internal_note() -> None:
+    record = _answer(("INTERNAL NOTE", "Checked the plan."), ("CUSTOMER REPLY", "Hello!\n\n— Footer"))
+    steps = normalize_steps([_tool("call-a"), record], None, "Hello!\n\n— Footer")
+    assert [s["type"] for s in steps] == ["tool_call", "text"]
+    assert steps[1]["text"] == "=== INTERNAL NOTE ===\nChecked the plan."
+
+
+def test_last_answer_that_is_only_a_customer_reply_section_is_dropped() -> None:
+    steps = normalize_steps([_tool("call-a"), _answer(("CUSTOMER REPLY", "Hello!"))], None, "Hello! plus a footer")
+    assert [s["type"] for s in steps] == ["tool_call"]
+
+
+def test_last_answer_keeps_the_note_and_operator_sections_before_the_customer_reply() -> None:
+    record = _answer(
+        ("INTERNAL NOTE", "Root cause found."), ("OPERATOR ANSWER", "Escalate to billing."), ("CUSTOMER REPLY", "Hi"),
+    )
+    steps = normalize_steps([record], None, "Hi\n\nfooter")
+    assert [s["text"] for s in steps] == [
+        "=== INTERNAL NOTE ===\nRoot cause found.\n\n=== OPERATOR ANSWER ===\nEscalate to billing.",
+    ]
+
+
+def test_customer_reply_section_in_the_middle_only_removes_that_section() -> None:
+    record = _answer(("CUSTOMER REPLY", "Hi"), ("INTERNAL NOTE", "After."))
+    steps = normalize_steps([record], None, "Hi\n\nfooter")
+    assert [s["text"] for s in steps] == ["=== INTERNAL NOTE ===\nAfter."]
+
+
+def test_an_earlier_answer_with_the_marker_is_untouched() -> None:
+    earlier = _answer(("INTERNAL NOTE", "Early."), ("CUSTOMER REPLY", "Draft"))
+    last = _answer(("CUSTOMER REPLY", "Final"))
+    steps = normalize_steps([earlier, last], None, "Final\n\nfooter")
+    assert [s["text"] for s in steps] == [earlier["text"]]
+
+
+def test_a_last_answer_without_the_marker_is_kept_as_it_was() -> None:
+    steps = normalize_steps([{"type": "answer", "text": "plain text"}], None, "something else")
+    assert [s["text"] for s in steps] == ["plain text"]
 
 
 def test_non_string_reply_keeps_every_answer() -> None:

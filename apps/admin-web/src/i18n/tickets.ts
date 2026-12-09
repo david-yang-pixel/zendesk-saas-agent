@@ -50,6 +50,7 @@ const messages: AreaMessages = {
     'tickets.text.round': '第 {n} 轮',
 
     // Tool pane
+    'tickets.tool.name_missing': '未记录工具名',
     'tickets.tool.from_service': '来自 {service}',
     'tickets.tool.input': '输入',
     'tickets.tool.pretty': '格式化',
@@ -111,7 +112,7 @@ const messages: AreaMessages = {
     'tickets.list.status': '状态',
     'tickets.list.status_all': '全部',
     'tickets.list.days': '时间',
-    'tickets.list.days_1': '今天',
+    'tickets.list.days_1': '最近 24 小时',
     'tickets.list.days_7': '最近 7 天',
     'tickets.list.days_30': '最近 30 天',
     'tickets.list.days_all': '全部',
@@ -190,6 +191,7 @@ const messages: AreaMessages = {
 
     'tickets.text.round': 'Round {n}',
 
+    'tickets.tool.name_missing': 'Tool name not recorded',
     'tickets.tool.from_service': 'From {service}',
     'tickets.tool.input': 'Input',
     'tickets.tool.pretty': 'Formatted',
@@ -247,7 +249,7 @@ const messages: AreaMessages = {
     'tickets.list.status': 'Status',
     'tickets.list.status_all': 'All',
     'tickets.list.days': 'Time',
-    'tickets.list.days_1': 'Today',
+    'tickets.list.days_1': 'Last 24 hours',
     'tickets.list.days_7': 'Last 7 days',
     'tickets.list.days_30': 'Last 30 days',
     'tickets.list.days_all': 'All time',

@@ -1,6 +1,6 @@
 import { AdminApiHttpError } from '../api/client'
 import { fakeApi } from '../test/fake-api'
-import { resetAdminConfigStore, useAdminConfig } from './useAdminConfig'
+import { clearAdminConfig, resetAdminConfigStore, useAdminConfig } from './useAdminConfig'
 
 beforeEach(() => resetAdminConfigStore())
 
@@ -11,6 +11,23 @@ function deferred<T>() {
 }
 
 describe('useAdminConfig', () => {
+  it('clearAdminConfig() forgets the snapshot and the load error, and drops a load still in flight', async () => {
+    const late = deferred<Awaited<ReturnType<ReturnType<typeof fakeApi>['getConfig']>>>()
+    const api = fakeApi()
+    const store = useAdminConfig(api)
+    await store.load()
+    expect(store.snapshot.value).not.toBeNull()
+
+    const inFlight = useAdminConfig(fakeApi({ getConfig: vi.fn(() => late.promise) })).load()
+    clearAdminConfig()
+    expect(store.snapshot.value).toBeNull()
+    expect(store.loadError.value).toBe('')
+
+    late.resolve(await fakeApi().getConfig())
+    await inFlight
+    expect(store.snapshot.value).toBeNull()
+  })
+
   it('load() fills the shared snapshot', async () => {
     const api = fakeApi()
     const store = useAdminConfig(api)

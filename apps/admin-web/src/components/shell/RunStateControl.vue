@@ -11,7 +11,7 @@ import ConfirmDialog from '../ConfirmDialog.vue'
 withDefaults(defineProps<{ compact?: boolean }>(), { compact: false })
 
 const api = inject(ADMIN_API_KEY, () => createAdminApiClient(), true)
-const { snapshot, load, setDesiredState } = useAdminConfig(api)
+const { snapshot, loadError, load, setDesiredState } = useAdminConfig(api)
 const { t } = useI18n()
 const toast = useToast()
 
@@ -21,8 +21,11 @@ const loading = ref(false)
 const pending = ref<AgentDesiredState | null>(null)
 const busy = ref(false)
 
-// null means "do not know": never fall back to running (spec 5.3).
-const current = computed<AgentDesiredState | null>(() => snapshot.value?.config.desiredState ?? null)
+// null means "do not know": never fall back to running (spec 5.3). That includes the
+// moment the latest read failed: an older snapshot may no longer be what the server has.
+const current = computed<AgentDesiredState | null>(() =>
+  loadError.value ? null : (snapshot.value?.config.desiredState ?? null),
+)
 
 const label = computed(() => {
   if (current.value === 'running') return t('shell.run.running')
@@ -77,7 +80,8 @@ async function confirm() {
     toast.show(t(target === 'paused' ? 'shell.run.toast_paused' : 'shell.run.toast_resumed'))
   } catch (error) {
     if (error instanceof AdminApiHttpError && error.status === 409) {
-      toast.show(t('shell.run.conflict'), 'fail')
+      // setDesiredState re-reads before rethrowing; only claim that when the read worked.
+      toast.show(loadError.value ? t('shell.run.conflict_unread') + loadError.value : t('shell.run.conflict'), 'fail')
     } else {
       toast.show(t('shell.run.failed') + (error instanceof Error ? error.message : String(error)), 'fail')
     }
@@ -96,6 +100,8 @@ function onPointerDownOutside(event: Event) {
 
 watch(open, (isOpen) => {
   if (isOpen) {
+    // A deploy writes a new revision: show the menu from what the server has now.
+    void refresh()
     window.addEventListener('keydown', onKeydown)
     document.addEventListener('pointerdown', onPointerDownOutside)
   } else {

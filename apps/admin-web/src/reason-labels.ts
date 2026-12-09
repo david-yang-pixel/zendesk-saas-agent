@@ -105,6 +105,14 @@ const labels = new Map<string, Record<Locale, string>>([
     'zh-CN': '回复发出后仍有客户消息待答复',
     'en-US': 'Customer messages still need a reply after delivery',
   }],
+  ['skipped_by_operator', {
+    'zh-CN': '管理员跳过',
+    'en-US': 'Skipped by an admin',
+  }],
+  ['escalated_by_operator', {
+    'zh-CN': '管理员转人工',
+    'en-US': 'Handed to a human by an admin',
+  }],
   ['human', {
     'zh-CN': '客户要求转人工',
     'en-US': 'The customer asked to speak to a person',

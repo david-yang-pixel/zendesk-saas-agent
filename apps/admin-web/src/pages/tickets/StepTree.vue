@@ -65,7 +65,7 @@ function label(node: StepNode): string {
     case 'logs': return t('tickets.tree.logs')
     case 'tool': {
       const step = stepOf(node)
-      return step?.display_name || step?.toolName || ''
+      return step?.display_name || step?.toolName || t('tickets.tool.name_missing')
     }
     case 'round': return node.round === null ? t('tickets.tree.round_other') : fill(t('tickets.tree.round'), { n: node.round })
   }

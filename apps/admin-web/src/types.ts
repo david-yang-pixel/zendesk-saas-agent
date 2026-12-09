@@ -1,5 +1,4 @@
 export type AgentDesiredState = 'running' | 'paused'
-export type StatusTone = 'success' | 'warning' | 'danger' | 'neutral' | 'info'
 export type IconName =
   | 'inbox'
   | 'cpu'
@@ -24,40 +23,10 @@ export type IconName =
   | 'eye-off'
   | 'x'
   | 'check'
-  | 'copy'
   | 'menu'
   | 'logout'
   | 'sun'
   | 'moon'
-  | 'globe'
-
-export interface HarnessConfig {
-  rootModel: string
-  rootProvider: string
-  rootBaseUrl: string
-  rootCredentialRef: string
-  subagents: Array<{
-    id: string
-    name: string
-    purpose: string
-    model: string
-    provider: string
-    baseUrl: string
-    credentialRef: string
-    contextWindowTokens: number
-    maxToolRounds: number
-    maxParallel: number
-    enabled: boolean
-  }>
-  contextWindow: string
-  softCompaction: number
-  hardCheckpoint: number
-  sandboxCpu: string
-  sandboxMemory: string
-  timeoutMinutes: number
-  maxRetries: number
-  maxToolRounds: number
-}
 
 export interface ModelRoutingConfig {
   provider: string

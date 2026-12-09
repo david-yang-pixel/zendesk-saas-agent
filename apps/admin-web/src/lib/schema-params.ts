@@ -35,3 +35,18 @@ export function paramsFromSchema(schema: McpTool['inputSchema']): SchemaParam[] 
     }
   })
 }
+
+export type SchemaParamsState = 'none' | 'list' | 'unreadable'
+
+/**
+ * What the parameters section can honestly say: `none` (no schema, or one that declares no
+ * properties), `list` (properties to show), or `unreadable` (a schema is there, but its
+ * parameters cannot be read from it). Only `none` may be shown as "takes no parameters".
+ */
+export function schemaParamsState(schema: McpTool['inputSchema']): SchemaParamsState {
+  if (schema === undefined || schema === null) return 'none'
+  if (!isRecord(schema)) return 'unreadable'
+  if (!('properties' in schema) || schema.properties === undefined) return 'none'
+  if (!isRecord(schema.properties)) return 'unreadable'
+  return Object.keys(schema.properties).length === 0 ? 'none' : 'list'
+}

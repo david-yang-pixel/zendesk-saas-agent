@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import yaml
 
 from deploy import configure_runtime, prepare_runtime
 
@@ -217,11 +218,17 @@ def test_log_sync_is_opt_in_and_uses_private_credentials() -> None:
 
 def test_skill_edits_volume_is_shared_read_only_with_the_agent() -> None:
     root = Path(__file__).resolve().parents[3]
-    compose = (root / "deploy/compose.release.yaml").read_text()
     dockerfile = (root / "deploy/Dockerfile").read_text()
-    assert "\n  casework-skill-edits:\n" in compose
-    assert "- casework-skill-edits:/app/skill-edits\n" in compose
-    assert "- casework-skill-edits:/app/skill-edits:ro\n" in compose
+    # The local stack wires it the same way, so a skill saved there reaches the agent.
+    for name in ("compose.release.yaml", "compose.yaml"):
+        compose = (root / "deploy" / name).read_text()
+        assert "\n  casework-skill-edits:\n" in compose, name
+        assert "- casework-skill-edits:/app/skill-edits\n" in compose, name
+        assert "- casework-skill-edits:/app/skill-edits:ro\n" in compose, name
+    local = yaml.safe_load((root / "deploy/compose.yaml").read_text())
+    assert "casework-skill-edits:/app/skill-edits" in local["services"]["admin"]["volumes"]
+    assert local["services"]["pi-agent"]["volumes"] == ["casework-skill-edits:/app/skill-edits:ro"]
+    assert "casework-skill-edits" in local["volumes"]
     assert (
         "RUN mkdir -p /app/skill-edits && chown casework:casework /app/skill-edits"
         in dockerfile

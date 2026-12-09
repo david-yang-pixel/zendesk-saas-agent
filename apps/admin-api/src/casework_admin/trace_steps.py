@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any
 
-def guess_service(tool_name: str) -> str:
-    name = tool_name.lower()
+def guess_service(tool_name: str | None) -> str:
+    name = (tool_name or "").lower()
     if "db" in name or "sql" in name:
         return "db-gateway"
     if "signoz" in name or "log" in name or "trace" in name or name == "sz_run":
@@ -126,7 +127,8 @@ def parse_rounds(raw: object) -> list[dict[str, Any]] | None:
 
 
 def _tool_step(record: dict[str, Any], calls: dict[str, tuple[int, dict[str, Any]]]) -> dict[str, Any]:
-    name = record.get("tool_name") or record.get("toolName") or "mcp_tool"
+    # A record without a name stays nameless: the UI says so rather than showing an invented one.
+    name = _text(record.get("tool_name")) or _text(record.get("toolName"))
     arguments = record.get("arguments") or record.get("args") or {}
     raw_result = record.get("summary") or record.get("result") or ""
 
@@ -148,7 +150,7 @@ def _tool_step(record: dict[str, Any], calls: dict[str, tuple[int, dict[str, Any
         "type": "tool_call",
         "toolName": name,
         "display_name": telemetry.get("tool_name"),
-        "service": record.get("service") or guess_service(str(name)),
+        "service": record.get("service") or guess_service(name),
         "arguments": arguments,
         "result": parse_tool_result(raw_result),
         "status": telemetry.get("status") or _text(record.get("status")),
@@ -157,6 +159,27 @@ def _tool_step(record: dict[str, Any], calls: dict[str, tuple[int, dict[str, Any
         "call_id": call_id,
         "round": round_number,
     }
+
+
+_MARKER_LINE = re.compile(r"^=== [A-Z ]+ ===[ \t]*$")
+_CUSTOMER_REPLY_MARKER = re.compile(r"^=== CUSTOMER REPLY ===[ \t]*$")
+
+
+def _without_customer_reply(text: str) -> str | None:
+    """``text`` minus its CUSTOMER REPLY section(s), stripped; ``None`` when it has none.
+
+    A section runs from its marker line to the next marker line or the end.
+    """
+    kept: list[str] = []
+    found = False
+    skipping = False
+    for line in text.splitlines():
+        if _MARKER_LINE.match(line):
+            skipping = bool(_CUSTOMER_REPLY_MARKER.match(line))
+            found = found or skipping
+        if not skipping:
+            kept.append(line)
+    return "\n".join(kept).strip() if found else None
 
 
 def normalize_steps(
@@ -193,10 +216,20 @@ def normalize_steps(
         elif kind == "tool_call" or record.get("tool_name") or record.get("toolName") or record.get("call_id"):
             steps.append(_tool_step(record, calls))
 
-    # The last answer is the reply itself, which the response already carries.
-    reply = final_reply.strip() if isinstance(final_reply, str) else ""
-    if answer_positions and reply and steps[answer_positions[-1]]["text"].strip() == reply:
-        del steps[answer_positions[-1]]
+    # The last answer is the reply itself, which the response already carries. A real run's
+    # last answer is the agent's raw output with the reply in its CUSTOMER REPLY section.
+    if answer_positions:
+        last = answer_positions[-1]
+        text = steps[last]["text"]
+        reply = final_reply.strip() if isinstance(final_reply, str) else ""
+        if reply and text.strip() == reply:
+            del steps[last]
+        else:
+            remainder = _without_customer_reply(text)
+            if remainder == "":
+                del steps[last]
+            elif remainder is not None:
+                steps[last]["text"] = remainder
 
     next_round = rounds[-1]["round"] if rounds else None
     for step in reversed(steps):

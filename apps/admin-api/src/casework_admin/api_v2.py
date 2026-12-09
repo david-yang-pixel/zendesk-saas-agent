@@ -9,7 +9,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -205,6 +205,17 @@ def _elapsed_ms(start: datetime, end: datetime | None) -> int:
     s = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
     e = (end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)) if end else datetime.now(UTC)
     return max(0, int((e - s).total_seconds() * 1000))
+
+
+def _run_duration_ms(run: RunRecordRow | None) -> int | None:
+    """Processing time of a run: its own start to its finish (to now while it is open).
+
+    Not the job's ``created_at``: a retried job keeps its original one, and a skipped
+    queued job never ran. No run record, or one that never started, has no time.
+    """
+    if run is None or run.started_at is None:
+        return None
+    return _elapsed_ms(run.started_at, run.finished_at)
 
 
 def _calc_duration(start: datetime | None, end: datetime | None) -> str:
@@ -595,10 +606,7 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
                     created_at=_utc(job.created_at),
                     finished_at=_utc(job.finished_at),
                     duration=_calc_duration(job.created_at, job.finished_at),
-                    duration_ms=(
-                        _elapsed_ms(job.created_at, job.finished_at)
-                        if job.finished_at is not None else None
-                    ),
+                    duration_ms=_run_duration_ms(run),
                     end_reason=_str_or_empty(outcome.get("error")) or job.dead_letter_reason or None,
                     customer_message=customer_msg,
                     requester_email=email,
@@ -688,10 +696,7 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             or None
         )
 
-        duration_ms = (
-            _elapsed_ms(best_job.created_at, best_job.finished_at)
-            if best_job.finished_at is not None else None
-        )
+        duration_ms = _run_duration_ms(best_run)
         rounds = parse_rounds(outcome.get("rounds"))
         steps = normalize_steps(
             best_run.tool_call_records if best_run else None, rounds, final_reply,
@@ -789,7 +794,10 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
                 CaseJobRow.job_id == job_id
             ).with_for_update())).scalar_one()
             now = datetime.now(UTC)
-            handoff_id = f"handoff:operator:{job_id}"
+            # Unique per escalation: a takeover that was lifted can be escalated again, and
+            # the event and handoff primary keys must not collide. The pi-agent tells operator
+            # handoffs apart by this prefix.
+            handoff_id = f"handoff:operator:{job_id}:{uuid4().hex[:8]}"
             state.human_cancelled_at = now
             state.updated_at = now
             await session.execute(insert(EventRecord).values(

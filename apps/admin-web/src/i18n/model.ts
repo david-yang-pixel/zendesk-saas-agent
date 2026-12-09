@@ -12,10 +12,7 @@ const messages: AreaMessages = {
 
     'model.service.title': '模型服务',
     'model.provider.label': '接口类型',
-    'model.provider.openai': 'OpenAI 兼容接口',
-    'model.provider.azure': 'Azure OpenAI',
-    'model.provider.anthropic': 'Anthropic',
-    'model.provider.custom': '自定义网关',
+    'model.provider.value': 'OpenAI 兼容接口（Responses API）',
     'model.base_url.label': '接口地址',
     'model.name.label': '模型名称',
     'model.key.label': 'API Key',
@@ -57,10 +54,7 @@ const messages: AreaMessages = {
 
     'model.service.title': 'Model service',
     'model.provider.label': 'API type',
-    'model.provider.openai': 'OpenAI-compatible',
-    'model.provider.azure': 'Azure OpenAI',
-    'model.provider.anthropic': 'Anthropic',
-    'model.provider.custom': 'Custom gateway',
+    'model.provider.value': 'OpenAI-compatible (Responses API)',
     'model.base_url.label': 'Endpoint URL',
     'model.name.label': 'Model name',
     'model.key.label': 'API Key',

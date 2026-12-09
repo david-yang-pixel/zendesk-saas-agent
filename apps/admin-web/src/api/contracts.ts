@@ -58,7 +58,7 @@ export interface TextStep {
 
 export interface ToolStep {
   type: 'tool_call'
-  toolName: string
+  toolName: string | null
   display_name: string | null
   service: string
   arguments: unknown

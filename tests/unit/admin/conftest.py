@@ -84,6 +84,8 @@ class AdminDb:
                     tool_call_records=run.get("tool_call_records"),
                     active_question=run.get("active_question"),
                     outcome=run.get("outcome") or {},
+                    started_at=run.get("started_at"),
+                    finished_at=run.get("finished_at"),
                 ))
             if ticket_state is not None:
                 await gateway.execute(

@@ -260,6 +260,9 @@ export async function processHandoff(row: HandoffRow, deps: HandoffDependencies)
   const ticketId = row.ticket_id;
   const inHours = isWithinSupportHours(deps.now());
   const customerMessage = row.customer_message?.trim() || 'human';
+  // An admin pressed 转人工 in the console: nothing was asked for by a customer, so
+  // the alert must not say so or show a message that is only the 'human' default.
+  const byOperator = isOperatorHandoff(row);
 
   // 1. Tag (retried).
   let tagError: string | undefined;
@@ -289,10 +292,10 @@ export async function processHandoff(row: HandoffRow, deps: HandoffDependencies)
         title: `🙋 工单 #${ticketId} 需要人工处理`,
         color: 'red',
         ticketId,
-        status: inHours
-          ? '客户请求人工支持，AI 已停止回复。当前在支持时间内，请尽快跟进。'
-          : '客户请求人工支持，AI 已停止回复。当前不在支持时间内，请在支持时间开始后第一时间处理。',
-        customerMessage: customerMessage.slice(0, 500),
+        status: `${byOperator ? '管理员在后台把工单转给人工' : '客户请求人工支持'}，AI 已停止回复。${inHours
+          ? '当前在支持时间内，请尽快跟进。'
+          : '当前不在支持时间内，请在支持时间开始后第一时间处理。'}`,
+        ...(byOperator ? {} : { customerMessage: customerMessage.slice(0, 500) }),
         note: `${tagLine}\n${acknowledgementLine(row, inHours)}`,
         draftReply: row.ack_state === 'failed' || row.ack_state === 'uncertain'
           ? handoffAcknowledgement(handoffLanguage(customerMessage), inHours)
@@ -435,9 +438,9 @@ export async function processHandoff(row: HandoffRow, deps: HandoffDependencies)
         title: `🙋 工单 #${ticketId} 需要人工处理（提醒多次发送失败后重发）`,
         color: 'red',
         ticketId,
-        status: `客户请求人工支持，AI 已停止回复；转人工处理已重试 ${row.attempts} 次仍未完成`,
+        status: `${byOperator ? '管理员在后台把工单转给人工' : '客户请求人工支持'}，AI 已停止回复；转人工处理已重试 ${row.attempts} 次仍未完成`,
         reason: retryError,
-        customerMessage: customerMessage.slice(0, 500),
+        ...(byOperator ? {} : { customerMessage: customerMessage.slice(0, 500) }),
         note: tagError ? `请手动给工单加上标签 ${deps.tag}，并尽快跟进客户。` : '请尽快跟进客户。',
       });
     return;
@@ -450,7 +453,13 @@ export async function processHandoff(row: HandoffRow, deps: HandoffDependencies)
   );
 }
 
+/** The admin console's 转人工 records its handoff under this prefix (api_v2.escalate_job). */
+function isOperatorHandoff(row: HandoffRow): boolean {
+  return row.handoff_id.startsWith('handoff:operator:');
+}
+
 function acknowledgementLine(row: HandoffRow, inHours: boolean): string {
+  if (isOperatorHandoff(row)) return '本次不自动回复客户：由管理员在后台转人工。';
   if (!row.acknowledge) return '本次不自动回复客户：客户此前已请求过人工，或转人工诉求只出现在较早的对话中。';
   switch (row.ack_state) {
     case 'sent': return '已自动回复客户转人工确认消息。';

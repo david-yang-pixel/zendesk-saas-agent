@@ -29,6 +29,8 @@ async def test_trace_detail_returns_rounds_steps_and_duration(admin_db: AdminDb)
     await admin_db.seed_job(
         ticket_id=3726, job_id="job-1", created_at=CREATED,
         run={
+            "started_at": CREATED,
+            "finished_at": CREATED + timedelta(seconds=75),
             "active_question": {"customer_message": "Help me"},
             "tool_call_records": [
                 {"type": "thinking", "thinking": "plan"},
@@ -48,10 +50,6 @@ async def test_trace_detail_returns_rounds_steps_and_duration(admin_db: AdminDb)
             ]},
         },
     )
-    async with admin_db.transaction() as gateway:
-        await gateway.execute(update(CaseJobRow).where(CaseJobRow.job_id == "job-1").values(
-            finished_at=CREATED + timedelta(seconds=75),
-        ))
     async with await admin_db.client() as client:
         response = await client.get("/api/traces/3726", params={"job_id": "job-1"})
     assert response.status_code == 200
@@ -67,6 +65,46 @@ async def test_trace_detail_returns_rounds_steps_and_duration(admin_db: AdminDb)
     assert [s.get("duration_ms") for s in steps[1:]] == [1800, None]
     assert [s.get("status") for s in steps[1:]] == ["succeeded", "failed"]
     assert body["final_reply"] == "Final reply"
+
+
+@pytest.mark.asyncio
+async def test_trace_detail_duration_is_the_runs_processing_time_not_the_jobs_age(admin_db: AdminDb) -> None:
+    # A retried job keeps its original created_at; the run started three hours later.
+    started = CREATED + timedelta(hours=3)
+    await admin_db.seed_job(
+        ticket_id=3726, job_id="job-1", created_at=CREATED,
+        run={"started_at": started, "finished_at": started + timedelta(seconds=30)},
+    )
+    async with admin_db.transaction() as gateway:
+        await gateway.execute(update(CaseJobRow).where(CaseJobRow.job_id == "job-1").values(
+            finished_at=started + timedelta(seconds=31),
+        ))
+    async with await admin_db.client() as client:
+        body = (await client.get("/api/traces/3726", params={"job_id": "job-1"})).json()
+    assert body["duration_ms"] == 30_000
+
+
+@pytest.mark.asyncio
+async def test_trace_detail_duration_counts_up_to_now_when_the_run_has_no_finish_time(admin_db: AdminDb) -> None:
+    started = datetime.now(UTC) - timedelta(seconds=90)
+    await admin_db.seed_job(ticket_id=3726, job_id="job-1", status="failed", created_at=CREATED, run={"started_at": started})
+    async with await admin_db.client() as client:
+        body = (await client.get("/api/traces/3726", params={"job_id": "job-1"})).json()
+    assert 89_000 <= body["duration_ms"] < 120_000
+
+
+@pytest.mark.asyncio
+async def test_trace_detail_duration_is_null_without_a_started_run(admin_db: AdminDb) -> None:
+    # A skipped queued job never ran, even though the job itself has a finish time.
+    await admin_db.seed_job(ticket_id=3726, job_id="job-1", status="cancelled", created_at=CREATED)
+    await admin_db.seed_job(ticket_id=3727, job_id="job-2", status="completed", created_at=CREATED, run={})
+    async with admin_db.transaction() as gateway:
+        await gateway.execute(update(CaseJobRow).values(finished_at=CREATED + timedelta(hours=1)))
+    async with await admin_db.client() as client:
+        skipped = (await client.get("/api/traces/3726", params={"job_id": "job-1"})).json()
+        unstarted = (await client.get("/api/traces/3727", params={"job_id": "job-2"})).json()
+    assert skipped["duration_ms"] is None
+    assert unstarted["duration_ms"] is None
 
 
 @pytest.mark.asyncio

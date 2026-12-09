@@ -7,11 +7,12 @@ import { useI18n } from '../../composables/useI18n'
 const emit = defineEmits<{ resume: [] }>()
 
 const api = inject(ADMIN_API_KEY, () => createAdminApiClient(), true)
-const { snapshot } = useAdminConfig(api)
+const { snapshot, loadError } = useAdminConfig(api)
 const { t } = useI18n()
 
-// Only a known "paused" shows the bar; an unreadable config is not claimed to be paused.
-const paused = computed(() => snapshot.value?.config.desiredState === 'paused')
+// Only a known "paused" shows the bar; an unreadable config (or a snapshot the latest
+// read failed to refresh) is not claimed to be paused.
+const paused = computed(() => !loadError.value && snapshot.value?.config.desiredState === 'paused')
 </script>
 
 <template>
