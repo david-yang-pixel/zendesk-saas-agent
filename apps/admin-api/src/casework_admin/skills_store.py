@@ -16,6 +16,7 @@ import hashlib
 import os
 import re
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +34,11 @@ _DESCRIPTION_RE = re.compile(
 )
 
 _MISSING_FRONT_MATTER = "技能开头必须保留 name 和 description 两行"
+
+# The revision check and the overlay write must not interleave, or two saves from the
+# same revision both pass and one edit is silently lost. Each request builds its own
+# store on the thread pool of the single admin API process, so the lock is module-wide.
+_WRITE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -99,6 +105,18 @@ class SkillStore:
 
     def save(self, skill_id: str, content: str, expected_revision: str) -> SkillView:
         self._require_known(skill_id)
+        with _WRITE_LOCK:
+            return self._save(skill_id, content, expected_revision)
+
+    def restore(self, skill_id: str) -> SkillView:
+        self._require_known(skill_id)
+        with _WRITE_LOCK:
+            self._remove_overlay(skill_id)
+            return self._view(skill_id)
+
+    # -- internals -----------------------------------------------------------
+
+    def _save(self, skill_id: str, content: str, expected_revision: str) -> SkillView:
         current = self._view(skill_id)
         if expected_revision != current.revision:
             raise SkillConflict(skill_id)
@@ -117,13 +135,6 @@ class SkillStore:
         else:
             self._write_overlay(skill_id, content_bytes, _sha256(repo_bytes))
         return self._view(skill_id)
-
-    def restore(self, skill_id: str) -> SkillView:
-        self._require_known(skill_id)
-        self._remove_overlay(skill_id)
-        return self._view(skill_id)
-
-    # -- internals -----------------------------------------------------------
 
     def _require_known(self, skill_id: str) -> None:
         # Only a plain directory name that holds a SKILL.md is a skill id;

@@ -3,7 +3,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 
-I = {
+ICONS = {
     "inbox": '<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
     "cpu": '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/>',
     "book": '<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>',
@@ -30,7 +30,7 @@ I = {
 
 def ic(name, cls=""):
     c = f' class="{cls}"' if cls else ""
-    return f'<svg{c} viewBox="0 0 24 24">{I[name]}</svg>'
+    return f'<svg{c} viewBox="0 0 24 24">{ICONS[name]}</svg>'
 
 
 NAV = [("inbox", "工单"), ("cpu", "模型"), ("book", "技能"), ("shield", "规则"), ("plug", "工具")]

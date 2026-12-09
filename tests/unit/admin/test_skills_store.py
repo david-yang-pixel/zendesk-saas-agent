@@ -1,4 +1,5 @@
 import hashlib
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -77,6 +78,48 @@ def test_save_with_stale_revision_conflicts(store: SkillStore, edits: Path) -> N
         store.save("demo", EDITED_SKILL, "stale")
 
     assert list(edits.iterdir()) == []
+
+
+def test_concurrent_saves_from_the_same_revision_let_only_one_win(
+    repo: Path, edits: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each request builds its own store, so the race is between two stores.
+    other_edit = REPO_SKILL.replace("Original body.", "Other body.")
+    first_is_writing = threading.Event()
+    release_first = threading.Event()
+    write_overlay = SkillStore._write_overlay
+    writes = 0
+
+    def first_write_waits(self: SkillStore, skill_id: str, content: bytes, base_hash: str) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 1:
+            first_is_writing.set()
+            release_first.wait(timeout=5)
+        write_overlay(self, skill_id, content, base_hash)
+
+    monkeypatch.setattr(SkillStore, "_write_overlay", first_write_waits)
+    outcomes: dict[str, str] = {}
+
+    def save(who: str, content: str) -> None:
+        try:
+            SkillStore(repo, edits).save("demo", content, sha(REPO_SKILL))
+            outcomes[who] = "saved"
+        except SkillConflict:
+            outcomes[who] = "conflict"
+
+    first = threading.Thread(target=save, args=("first", EDITED_SKILL))
+    first.start()
+    assert first_is_writing.wait(timeout=5)
+    second = threading.Thread(target=save, args=("second", other_edit))
+    second.start()
+    second.join(timeout=0.2)  # unserialized, the second save passes its check and writes here
+    release_first.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+
+    assert outcomes == {"first": "saved", "second": "conflict"}
+    assert (edits / "demo" / "SKILL.md").read_text(encoding="utf-8") == EDITED_SKILL
 
 
 @pytest.mark.parametrize(

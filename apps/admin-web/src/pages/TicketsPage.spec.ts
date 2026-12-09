@@ -474,13 +474,27 @@ describe('TicketsPage · actions (spec 6.1.6)', () => {
     expect(selectedJob(wrapper)).toBe('job-1')
   })
 
-  it('a plain refresh whose row kept its status does not reload the run', async () => {
-    const api = apiWith([listItem(1), listItem(2)])
+  it('a plain refresh reloads the open run even when its row kept its status, so a takeover elsewhere shows', async () => {
+    const items = [listItem(1), listItem(2)]
+    let takenOver = false
+    const api = apiWith(items, {
+      getTrace: vi.fn(async (_ticketId: number, jobId?: string) => {
+        const item = items.find((candidate) => candidate.job_id === jobId) ?? items[0]
+        return detailOf(item, { ticket_coverage: { ...item.ticket_coverage, human_takeover: takenOver } })
+      }),
+    })
     const wrapper = await mountPage(api)
+    expect(wrapper.get('[data-action="escalate"]').attributes('disabled')).toBeUndefined()
+
+    takenOver = true
     await wrapper.get('[data-refresh]').trigger('click')
     await flushPromises()
+
     expect(api.getTraces).toHaveBeenCalledTimes(2)
-    expect(api.getTrace).toHaveBeenCalledTimes(1)
+    expect(api.getTrace).toHaveBeenCalledTimes(2)
+    expect(api.getTrace).toHaveBeenLastCalledWith(1, 'job-1')
+    expect(wrapper.get('[data-action="escalate"]').attributes('disabled')).toBeDefined()
+    expect(selectedJob(wrapper)).toBe('job-1')
   })
 
   it('shows the spec message for a refused retry', async () => {
