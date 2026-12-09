@@ -1,16 +1,22 @@
 # Casework Admin Web
 
-Vue 3 + TypeScript + Vite 管理后台壳，覆盖 Greenfield Harness 的五个一级运营页面：
+Vue 3 + TypeScript + Vite 管理后台，管理 Zendesk 工单 Agent。五个页面，从侧栏进入：
 
-- 运行总览：Agent desired state、队列、指标、异常和近期运行
-- Harness 配置：Root Agent、独立 Subagent、上下文和 Tool Loop 设置
-- 处理规则：Webhook 条件、`human` aliases、回复开关和本地化 footer
-- Skill 与工具：版本化 registry、typed contracts 和连接测试
-- 工单运行：运行筛选、Todo / Tool / Evidence 摘要与详情抽屉
+| 菜单 | 路由 | 内容 |
+|---|---|---|
+| 工单 | `/tickets` | 四栏：工单列表、步骤树、步骤详情。按轮查看 Agent 的思考、说明、工具调用、答复和投递状态，读取处理进程的原始日志；可重新处理、跳过、转人工、登记投递结果 |
+| 模型 | `/model` | 模型服务地址、密钥、模型名和思考程度，可测试连接、检测可用档位 |
+| 技能 | `/skills` | 查看和编辑 Agent 使用的技能，可恢复为代码版本 |
+| 规则 | `/rules` | 接收工单的条件、转人工关键词、回复开关和落款 |
+| 工具 | `/tools` | 已连接的工具服务、在线状态和每个工具的参数 |
 
-页面通过版本化 Admin API 读取运行总览、Harness 配置、处理规则、能力注册表和运行记录。配置保存携带 `expected_revision`，发生并发修改时显示冲突并要求重新加载；凭据只使用后端引用，不在浏览器处理明文。沙箱 CPU、内存、超时与资源重试策略按产品固定决策以只读方式展示。
+旧路由会重定向到新路由：`/`、`/runs`、`/logs`、`/traces` 到 `/tickets`，`/harness` 到 `/model`，`/safety` 到 `/rules`，`/mcp` 到 `/tools`。
 
-开发和测试时可通过 `AdminApiTransport` 注入内存实现，页面测试不依赖真实网络。开发默认使用同源 `/api/*`；生产构建默认挂载在 `/admin/`，因此浏览器 transport 会请求 `/admin/api/*`。可用 `ADMIN_WEB_BASE_PATH` 覆盖生产挂载前缀，例如 `ADMIN_WEB_BASE_PATH=/console/ pnpm build`。SPA history 路由会使用相同前缀。
+侧栏顶部的按钮控制 Agent 运行或暂停（保存的是和规则页同一份配置，共用版本号）。侧栏右边缘可拖动调宽，窗口窄时自动收成图标栏，小于 820 像素变成抽屉。底部的用户按钮切换语言（中文 / English）、外观（浅色 / 深色）和退出登录。
+
+配置保存携带 `expected_revision`，发生并发修改时显示冲突并要求重新加载。凭据只使用后端引用，不在浏览器处理明文。
+
+开发默认使用同源 `/api/*`；生产构建默认挂载在 `/admin/`，因此浏览器会请求 `/admin/api/*`。可用 `ADMIN_WEB_BASE_PATH` 覆盖生产挂载前缀，例如 `ADMIN_WEB_BASE_PATH=/console/ pnpm build`。SPA history 路由使用相同前缀。页面测试通过 `ADMIN_API_KEY` 注入内存实现，不依赖真实网络。
 
 ## 本地运行
 
@@ -18,6 +24,16 @@ Vue 3 + TypeScript + Vite 管理后台壳，覆盖 Greenfield Harness 的五个�
 pnpm install
 pnpm dev
 ```
+
+## 本地预览（不需要后端）
+
+打开 `http://localhost:5173/?preview`，跳过登录，所有数据来自 `src/preview-api.ts` 里的假数据。预览数据包含：
+
+- 工单：排队中、处理中、失败（带结束原因）、已取消（客户要求转人工）、人工已接管（待答复）、投递不确定（可登记结果）、内部备注草稿、带多轮思考 / 说明 / 工具的完整运行、没有轮次数据的旧运行（客户消息里有一段 300 个字符的不换行文字）。列表的状态、关键词和时间范围筛选在本地生效。
+- 原始日志：包含两张工单的 `ticket #号` 行，以及一条错误和警告行。
+- 技能：一个改过的技能，一个改过且代码版本之后又有更新的技能；保存和恢复会改动内存里的内容。
+- 工具：一个离线的工具服务。
+- 运行 / 暂停和规则保存会切换 `desiredState` 并更新版本号。刷新页面后恢复初始数据。
 
 ## 验证
 
