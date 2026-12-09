@@ -33,7 +33,11 @@ const subtitle = computed(() => {
   return parts
 })
 
-const reason = computed(() => (props.detail.error ? reasonLabel(props.detail.error, locale.value) : ''))
+// A queued or running job may still carry the run record of an earlier attempt (a retry):
+// its end reason and reply are not this attempt's, so only the progress sentence is shown.
+const reason = computed(() =>
+  props.detail.error && !inProgress.value ? reasonLabel(props.detail.error, locale.value) : '',
+)
 const reasonTitle = computed(() => {
   if (props.detail.status === 'failed') return t('tickets.overview.reason_failed')
   if (props.detail.status === 'cancelled') return t('tickets.overview.reason_cancelled')
@@ -107,7 +111,7 @@ const rows = computed(() => {
       <div class="quote">{{ detail.customer_message }}</div>
     </div>
 
-    <ReplyBlock :detail="detail" @changed="$emit('changed')" />
+    <ReplyBlock v-if="!inProgress" :detail="detail" @changed="$emit('changed')" />
 
     <div class="sec">
       <div class="sec-h">{{ t('tickets.overview.info') }}</div>

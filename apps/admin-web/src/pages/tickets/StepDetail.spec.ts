@@ -45,6 +45,20 @@ describe('StepDetail · tool', () => {
     wrapper.unmount()
   })
 
+  it('says 未记录工具名 in the title of a tool whose name was not recorded, outside monospace', () => {
+    const wrapper = mountDetail(traceDetail({ steps: [toolStep({ toolName: null, display_name: null })] }), toolNode())
+    const title = wrapper.get('.dt-title')
+    expect(title.text()).toContain('未记录工具名')
+    expect(title.find('.mono').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps a recorded tool name in monospace', () => {
+    const wrapper = mountDetail(traceDetail({ steps: [toolStep({ toolName: 'raw_name' })] }), toolNode())
+    expect(wrapper.get('.dt-title .mono').text()).toBe('raw_name')
+    wrapper.unmount()
+  })
+
   it('shows 未知 when the tool has no status', () => {
     const wrapper = mountDetail(traceDetail({ steps: [toolStep({ status: null })] }), toolNode())
     expect(wrapper.find('.dt-sub').text()).toContain('未知')
@@ -190,6 +204,29 @@ describe('StepDetail · overview', () => {
     const running = mountDetail(traceDetail({ status: 'running', final_reply: '', delivery: null }), overview)
     expect(running.text()).toContain('Agent 正在处理，处理过程会在完成后显示。')
     running.unmount()
+  })
+
+  it('shows only the queued / processing sentence while a retried job still carries the old run record', () => {
+    const stale = { final_reply: 'Old reply from the first attempt.', error: 'model_timeout', delivery: null }
+    for (const [status, sentence] of [['queued', '还在排队，尚未开始处理。'], ['running', 'Agent 正在处理，处理过程会在完成后显示。']] as const) {
+      const wrapper = mountDetail(traceDetail({ status, ...stale }), overview)
+      const text = wrapper.text()
+      expect(text).toContain(sentence)
+      expect(text).not.toContain('Old reply from the first attempt.')
+      expect(text).not.toContain('model_timeout')
+      expect(wrapper.find('.reason').exists()).toBe(false)
+      expect(wrapper.find('dl.kv').text()).not.toContain('model_timeout')
+      wrapper.unmount()
+    }
+  })
+
+  it('still shows the end reason and the reply once the run has finished', () => {
+    const wrapper = mountDetail(
+      traceDetail({ status: 'failed', final_reply: 'Draft reply', error: 'model_timeout' }), overview,
+    )
+    expect(wrapper.find('.reason').text()).toContain('model_timeout')
+    expect(wrapper.text()).toContain('Draft reply')
+    wrapper.unmount()
   })
 
   it('warns that the customer is waiting, or that a person has taken over', () => {
