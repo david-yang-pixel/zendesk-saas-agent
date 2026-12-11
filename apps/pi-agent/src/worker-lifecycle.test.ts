@@ -25,6 +25,7 @@ vi.mock('./job-queue.js', async () => {
     loadInvestigationCheckpoint: vi.fn(),
     recordStaffCoverage: vi.fn(),
     ensureSuccessor: vi.fn(),
+    pendingSuccessor: vi.fn(),
     saveInvestigationCheckpoint: vi.fn(),
   };
 });
@@ -80,6 +81,7 @@ beforeEach(() => {
   vi.mocked(queue.completePreviouslySentPublicJob).mockResolvedValue(false);
   vi.mocked(queue.deferUnconfirmedConversation).mockResolvedValue(false);
   vi.mocked(queue.ensureSuccessor).mockResolvedValue(null);
+  vi.mocked(queue.pendingSuccessor).mockResolvedValue(null);
   vi.mocked(queue.loadInvestigationCheckpoint).mockResolvedValue(null);
   vi.mocked(queue.saveInvestigationCheckpoint).mockResolvedValue(true);
   vi.mocked(cooldown.modelEndpointKey).mockReturnValue('test-endpoint');
@@ -184,6 +186,33 @@ it('records a context-read failure, marks the job failed, and clears its lease h
   expect(finish).toHaveBeenCalledWith(deps.pool, expect.objectContaining({ job_id: 'test-job' }), expect.objectContaining({ status: 'failed', reason: 'context unavailable' }));
   expect(sendAlert).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
+});
+it('holds the failure alert while a queued job will answer the same customer messages', async () => {
+  // Ticket #6006: the first run failed while a successor was already queued and then replied.
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.mocked(queue.pendingSuccessor).mockResolvedValue('successor-job');
+  const deps = testDeps({
+    readTicket: ticketReader(async () => ({ message: 'Help', readCustomerMessages: [{ cursors: ['messaging:m1'] }] })),
+    runAgent: vi.fn(async () => { throw new Error('Customer delivery blocked: verified claims require matching evidence IDs'); }),
+  });
+  const job = claimedJob({ job_id: 'first-run', ticket_id: 6006 });
+  try {
+    await runCustomerJob(job, new AbortController(), deps);
+  } finally { error.mockRestore(); }
+  expect(finish).toHaveBeenCalledWith(deps.pool, job, expect.objectContaining({ status: 'failed' }));
+  expect(queue.pendingSuccessor).toHaveBeenCalledWith(deps.pool, job);
+  expect(deps.sendAlert).not.toHaveBeenCalled();
+});
+it('alerts a failed operator mention even when a customer job is queued', async () => {
+  vi.mocked(queue.pendingSuccessor).mockResolvedValue('customer-job');
+  const sendAlert = vi.fn();
+  const deps = testDeps({
+    pool: testPool({ query: vi.fn(async () => ({ rows: [{ payload: { body: 'Investigate' } }] })) }),
+    readTicket: ticketReader(vi.fn(async () => { throw new Error('context unavailable'); })),
+    sendAlert,
+  });
+  await runMentionJob(claimedJob({ job_id: 'mention-job', ticket_id: 3726, event_id: 'mention:test', is_operator_mention: true }), new AbortController(), deps);
+  expect(sendAlert).toHaveBeenCalledOnce();
 });
 it('runs the customer flow for a mention-looking event id when is_operator_mention is false', async () => {
   const query = vi.fn(async () => ({ rows: [] }));

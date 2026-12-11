@@ -1,7 +1,7 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { afterAll, describe, expect, it, vi } from 'vitest';
-import { claimNextJob, claimPublicDeliveryCheck, confirmPublicDelivery, deferUnconfirmedConversation, deliverWithCustomerCoverage, loadCustomerCoverage, loadInvestigationCheckpoint, recordStaffCoverage, ensureSuccessor, saveInvestigationCheckpoint, ticketIdFromDatabase } from './job-queue.js';
+import { claimNextJob, claimPublicDeliveryCheck, confirmPublicDelivery, deferUnconfirmedConversation, deliverWithCustomerCoverage, loadCustomerCoverage, loadInvestigationCheckpoint, recordStaffCoverage, ensureSuccessor, pendingSuccessor, saveInvestigationCheckpoint, ticketIdFromDatabase } from './job-queue.js';
 import { finish } from './jobs/finish.js';
 import type { InvestigationDigest } from './investigation-digest.js';
 
@@ -182,6 +182,23 @@ describe.skipIf(!process.env.TEST_DATABASE_URL)('PostgreSQL customer message cov
     } finally {
       await claimPool.end();
     }
+  });
+
+  it('pendingSuccessor finds the customer job that will run after a failed one', async () => {
+    const ticketId = await createTicket();
+    const failed = await addJob(ticketId, 'running');
+    await pool.query("UPDATE case_jobs SET status = 'failed' WHERE job_id = $1", [failed.job_id]);
+    expect(await pendingSuccessor(pool, failed)).toBeNull();
+    await addJob(ticketId, 'queued', true);
+    expect(await pendingSuccessor(pool, failed)).toBeNull();
+    const queued = await addJob(ticketId, 'queued');
+    expect(await pendingSuccessor(pool, failed)).toBe(queued.job_id);
+    await pool.query("UPDATE case_jobs SET status = 'running' WHERE job_id = $1", [queued.job_id]);
+    expect(await pendingSuccessor(pool, failed)).toBe(queued.job_id);
+    await pool.query('UPDATE ticket_states SET human_cancelled_at = NOW() WHERE ticket_id = $1', [ticketId]);
+    expect(await pendingSuccessor(pool, failed)).toBeNull();
+    await pool.query('UPDATE ticket_states SET human_cancelled_at = NULL, generation = generation + 1 WHERE ticket_id = $1', [ticketId]);
+    expect(await pendingSuccessor(pool, failed)).toBeNull();
   });
 
   it('ensureSuccessor queues a successor 10 seconds out for an unanswered message', async () => {

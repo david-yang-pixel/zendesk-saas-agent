@@ -1,5 +1,6 @@
 import type { AgentRunOptions, AgentTracePayload } from '../agent.js';
 import { isModelQuotaError, modelEndpointKey, postponeJobForModelQuota, prepareModelEndpoint, recordModelRecovery } from '../endpoint-cooldown.js';
+import { pendingSuccessor } from '../job-queue.js';
 import { oldestWaitingTicket } from '../queue-alerts.js';
 import { ModelTurnTimeout } from '../model-turn-watchdog.js';
 import { parseModelConfig } from '../model-config.js';
@@ -129,6 +130,18 @@ export class JobExecution {
       delivery: null,
       reason,
     });
+
+    // A queued customer job answers the same messages; it alerts if it fails too.
+    if (!job.is_operator_mention) {
+      const successor = await pendingSuccessor(pool, job).catch((error: Error) => {
+        console.warn('[Worker] Could not check for a successor job before alerting:', error.message);
+        return null;
+      });
+      if (successor) {
+        console.warn(`[Worker] No failure alert for ticket #${job.ticket_id}: job ${successor} will answer its customer messages.`);
+        return;
+      }
+    }
 
     // 🚨 Dispatch Feishu failure alert with draft reply (if generated)
     await deps.sendAlert({

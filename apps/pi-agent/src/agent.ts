@@ -16,7 +16,7 @@ import { captureAgentRound, sumRoundTokens, updateAgentTool, type AgentRoundTele
 import { InvestigationTracker, continueInvestigation } from './investigation.js';
 import { extractAgentTrace } from './trace.js';
 import {
-  CONVERSATION_ONLY_MARKER, conversationalReply, customerFooter, detectCustomerLanguage, finalOutputFixPrompt,
+  claimEvidenceIssues, CONVERSATION_ONLY_MARKER, conversationalReply, customerFooter, detectCustomerLanguage, finalOutputFixPrompt,
   LANGUAGE_NAMES, replyReviewPrompt, splitReviewDecisionLine, validateReplyReview, writtenLanguage, type ReplyLanguage,
 } from './reply-policy.js';
 import { ModelTurnWatchdog } from './model-turn-watchdog.js';
@@ -238,6 +238,7 @@ export function finalOutputIssues(
   output: DualTrackOutput,
   publicReplyAllowed: boolean,
   language: ReplyLanguage,
+  evidenceIds: ReadonlySet<string>,
 ): string[] {
   const issues: string[] = [];
   if (!output.customerReply.trim()) return issues;
@@ -250,6 +251,7 @@ export function finalOutputIssues(
   if (!publicReplyAllowed && !output.operatorAnswer?.trim()) {
     issues.push("The === OPERATOR ANSWER === section is missing. Add it between INTERNAL NOTE and CUSTOMER REPLY: answer the operator's question directly in their language, then 2–5 short evidence points.");
   }
+  issues.push(...claimEvidenceIssues(output.internalNote, evidenceIds));
   return issues;
 }
 
@@ -968,7 +970,7 @@ Follow the dify-saas-support skill in the system prompt for investigation and fi
           // Problems the Worker can detect itself get one corrective turn
           // instead of failing the job or posting the wrong output.
           const reviewed = extractDualTrackOutputs(extractAgentTrace(session.messages).finalAnswer);
-          const issues = finalOutputIssues(reviewed, publicReplyAllowed, customerLanguage);
+          const issues = finalOutputIssues(reviewed, publicReplyAllowed, customerLanguage, investigation.reviewedEvidenceIds());
           if (issues.length && !runStopped()) {
             await sendPrompt(finalOutputFixPrompt(issues));
           }

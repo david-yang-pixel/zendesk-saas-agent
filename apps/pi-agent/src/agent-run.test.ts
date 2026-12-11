@@ -347,6 +347,22 @@ describe('Pi Agent evidence continuation and delivery', () => {
       await expect(run).rejects.toThrow('matching evidence IDs');
     }
   });
+  it('asks once to correct claim evidence the run did not review, then delivers the corrected review', async () => {
+    mocked.initial = async () => {
+      await update('plan', [check('policy', 'dify-docs')]);
+      await read('policy-body', 'dify-docs', 'official_docs_read');
+      await update('review', [{ id: 'policy', status: 'verified', callIds: ['policy-body'], explanation: 'Read the applicable policy.' }]);
+    };
+    const verified = { ...mocked.reviewDecision, claimMode: 'verified' };
+    mocked.rawReviewText = `=== INTERNAL NOTE ===\n${JSON.stringify({ ...verified,
+      claimEvidence: [{ claim: 'Current policy', observationIds: ['policy-body', 'unrelated-id'] }] })}\nReviewed.\n` +
+      '=== OPERATOR ANSWER ===\n结论：已核对。\n=== CUSTOMER REPLY ===\nHello, here is what we verified.';
+    mocked.reviewDecision = { ...verified, claimEvidence: [{ claim: 'Current policy', observationIds: ['policy-body'] }] };
+    const result = await runPiSupportAgent(options);
+    expect(mocked.prompts.at(-1)).toContain('Output check before delivery');
+    expect(mocked.prompts.at(-1)).toContain('not reviewed evidence in this run: unrelated-id.');
+    expect(result.internalNote).toContain('Current policy [policy-body]');
+  });
   it('blocks a review that still asks for already supplied details', async () => {
     mocked.reviewDecision.requestsOnlyMissingDetails = false;
     await expect(runPiSupportAgent(options)).rejects.toThrow('reply quality review did not pass');
