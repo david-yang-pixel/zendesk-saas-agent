@@ -257,6 +257,21 @@ export async function ensureSuccessor(pool: pg.Pool, source: TicketJob, options:
   return deliveryTransaction(pool, source.ticket_id, client => ensureSuccessorLocked(client, source, options));
 }
 
+/**
+ * A customer job of the ticket's current generation that is waiting or running
+ * besides `source`. It answers every customer message `source` left unanswered.
+ */
+export async function pendingSuccessor(pool: Pick<pg.Pool, 'query'>, source: TicketJob): Promise<string | null> {
+  const { rows } = await pool.query<{ job_id: string }>(`
+    SELECT job.job_id FROM case_jobs AS job
+    JOIN ticket_states AS state ON state.ticket_id = job.ticket_id AND state.generation = job.generation
+    WHERE job.ticket_id = $1 AND job.job_id <> $2 AND NOT job.is_operator_mention
+      AND job.status IN ('queued', 'claimed', 'running') AND state.human_cancelled_at IS NULL
+    ORDER BY job.created_at LIMIT 1
+  `, [source.ticket_id, source.job_id]);
+  return rows[0]?.job_id ?? null;
+}
+
 /** The caller holds the ticket lock through observation, coalescing and insertion. */
 async function ensureSuccessorLocked(client: pg.PoolClient, source: TicketJob, options: SuccessorOptions): Promise<string | null> {
   const { ticket_id: ticketId, job_id: sourceId } = source;

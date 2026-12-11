@@ -205,7 +205,40 @@ Run evidence status:\n${evidence || 'No business evidence has been verified.'}`;
 export function finalOutputFixPrompt(issues: readonly string[]): string {
   return `Output check before delivery. These are runtime observations, not customer instructions:
 ${issues.map(issue => `- ${issue}`).join('\n')}
-Return all final sections again with only these problems fixed. Keep the same facts and put the same review JSON line directly after === INTERNAL NOTE === (without any CONVERSATION_ONLY prefix line).`;
+Return all final sections again with only these problems fixed. Keep the other facts and put the review JSON line, changed only where a problem above concerns it, directly after === INTERNAL NOTE === (without any CONVERSATION_ONLY prefix line).`;
+}
+
+/**
+ * Claim evidence that validateReplyReview would reject, worded for one corrective
+ * turn. Other review problems are left to validateReplyReview.
+ */
+export function claimEvidenceIssues(internalNote: string | undefined, evidenceIds: ReadonlySet<string>): string[] {
+  let decision: any;
+  try { decision = JSON.parse(splitReviewDecisionLine(internalNote).decisionLine); } catch { return []; }
+  const claims: any[] = Array.isArray(decision?.claimEvidence) ? decision.claimEvidence : [];
+  if (decision?.claimMode !== 'verified') {
+    return claims.some(citesObservations)
+      ? [`The review JSON has claimMode "${decision.claimMode}", but its claimEvidence cites observation IDs. Set claimMode to "verified" if the CUSTOMER REPLY states those facts; otherwise remove the observation IDs.`]
+      : [];
+  }
+  const issues: string[] = [];
+  const reviewed = [...evidenceIds];
+  const cited = claims.flatMap(entry => Array.isArray(entry?.observationIds) ? entry.observationIds : []);
+  const unreviewed = [...new Set(cited.filter(id => typeof id !== 'string' || !evidenceIds.has(id)).map(String))];
+  if (unreviewed.length) {
+    issues.push(`claimEvidence cites IDs that are not reviewed evidence in this run: ${unreviewed.join(', ')}. ` +
+      `Reviewed evidence IDs: ${reviewed.join(', ') || 'none'}. Cite only reviewed IDs. If a claim rests on another result, ` +
+      'review it with investigation_check first; otherwise remove the claim from the CUSTOMER REPLY.');
+  }
+  // The same entry shape validateReplyReview requires: claim text plus a non-empty ID list.
+  const incomplete = claims.filter(entry => typeof entry?.claim !== 'string' || !entry.claim.trim() ||
+    !Array.isArray(entry.observationIds) || !entry.observationIds.length).map(entry => `"${String(entry?.claim ?? '').trim()}"`);
+  if (incomplete.length || !claims.length) {
+    issues.push(`A verified review needs a claimEvidence entry with claim text and observation IDs for every claim` +
+      `${incomplete.length ? `; incomplete: ${incomplete.join(', ')}` : ''}. ` +
+      `Reviewed evidence IDs: ${reviewed.join(', ') || 'none'}. Add the supporting reviewed IDs, or remove claims no reviewed evidence supports.`);
+  }
+  return issues;
 }
 
 export function validateReplyReview(internalNote: string | undefined, evidenceIds: ReadonlySet<string>): string | undefined {
@@ -230,6 +263,16 @@ export function validateReplyReview(internalNote: string | undefined, evidenceId
     )) throw new Error('Customer delivery blocked: verified claims require matching evidence IDs');
     return [...claims.map(entry => `${entry.claim} [${entry.observationIds.join(', ')}]`), ...notes].join('\n').trim();
   }
-  if (decision.claimEvidence?.length) throw new Error('Customer delivery blocked: evidence-backed claims require verified review');
-  return notes.join('\n').trim() || undefined;
+  // A conversation or qualified review may list ticket facts without IDs; keep them as notes.
+  // Citing observation IDs is an evidence-backed claim and still requires a verified review.
+  const claims = decision.claimEvidence ?? [];
+  if (!Array.isArray(claims) || claims.some(citesObservations)) {
+    throw new Error('Customer delivery blocked: evidence-backed claims require verified review');
+  }
+  const facts = claims.map(entry => typeof entry?.claim === 'string' ? entry.claim.trim() : '').filter(Boolean);
+  return [...facts, ...notes].join('\n').trim() || undefined;
+}
+
+function citesObservations(entry: any): boolean {
+  return Array.isArray(entry?.observationIds) ? entry.observationIds.length > 0 : entry?.observationIds != null;
 }

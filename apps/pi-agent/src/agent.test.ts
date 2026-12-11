@@ -289,30 +289,30 @@ describe('finalOutputIssues', () => {
   const REVIEWED = '{"approved":true}\n- Read call-1.';
   it('flags a public reply written in a language other than the one the Worker chose', () => {
     const output = { customerReply: 'Hello! The credits are a one-time 200.', internalNote: REVIEWED };
-    expect(finalOutputIssues(output, true, 'ja')).toEqual([expect.stringContaining('not written in Japanese')]);
-    expect(finalOutputIssues({ customerReply: '教育プランのクレジットは200です。', internalNote: REVIEWED }, true, 'ja')).toEqual([]);
-    expect(finalOutputIssues(output, true, 'es')).toEqual([expect.stringContaining('not written in Spanish')]);
-    expect(finalOutputIssues({ customerReply: 'Puedes descargar tu factura en el portal de facturación.', internalNote: REVIEWED }, true, 'es')).toEqual([]);
+    expect(finalOutputIssues(output, true, 'ja', new Set())).toEqual([expect.stringContaining('not written in Japanese')]);
+    expect(finalOutputIssues({ customerReply: '教育プランのクレジットは200です。', internalNote: REVIEWED }, true, 'ja', new Set())).toEqual([]);
+    expect(finalOutputIssues(output, true, 'es', new Set())).toEqual([expect.stringContaining('not written in Spanish')]);
+    expect(finalOutputIssues({ customerReply: 'Puedes descargar tu factura en el portal de facturación.', internalNote: REVIEWED }, true, 'es', new Set())).toEqual([]);
   });
 
   it('flags a mention without an operator answer but does not check its English draft language', () => {
-    expect(finalOutputIssues({ customerReply: 'Hello!', internalNote: REVIEWED }, false, 'en'))
+    expect(finalOutputIssues({ customerReply: 'Hello!', internalNote: REVIEWED }, false, 'en', new Set()))
       .toEqual([expect.stringContaining('OPERATOR ANSWER === section is missing')]);
-    expect(finalOutputIssues({ customerReply: 'Hello!', internalNote: REVIEWED, operatorAnswer: '结论：已核对。' }, false, 'en')).toEqual([]);
+    expect(finalOutputIssues({ customerReply: 'Hello!', internalNote: REVIEWED, operatorAnswer: '结论：已核对。' }, false, 'en', new Set())).toEqual([]);
   });
 
   it('flags a missing INTERNAL NOTE or review decision so the fix turn can restore it', () => {
     // Production output for ticket #5342: JSON and notes with no INTERNAL NOTE marker.
-    expect(finalOutputIssues({ customerReply: 'Hello!' }, true, 'en'))
+    expect(finalOutputIssues({ customerReply: 'Hello!' }, true, 'en', new Set()))
       .toEqual([expect.stringContaining('review JSON')]);
-    expect(finalOutputIssues({ customerReply: 'Hello!', internalNote: '- Read call-1.' }, true, 'en'))
+    expect(finalOutputIssues({ customerReply: 'Hello!', internalNote: '- Read call-1.' }, true, 'en', new Set()))
       .toEqual([expect.stringContaining('review JSON')]);
-    expect(finalOutputIssues({ customerReply: 'Hello!', internalNote: '{"approved":true}\n- Read.' }, true, 'en')).toEqual([]);
+    expect(finalOutputIssues({ customerReply: 'Hello!', internalNote: '{"approved":true}\n- Read.' }, true, 'en', new Set())).toEqual([]);
     // Production output for ticket #5853: carried-over CONVERSATION_ONLY marker before review JSON.
     expect(finalOutputIssues({
       customerReply: 'Hi Rafael, thanks for sharing your workspace details. What can we help you with in Dify?',
       internalNote: 'CONVERSATION_ONLY\n{"approved":true,"claimMode":"conversation"}\nReviewed.',
-    }, true, 'en')).toEqual([]);
+    }, true, 'en', new Set())).toEqual([]);
     // Does not duplicate a preamble review JSON when INTERNAL NOTE already carries CONVERSATION_ONLY + JSON.
     const extracted = extractDualTrackOutputs(
       '{"approved":true}\n=== INTERNAL NOTE ===\nCONVERSATION_ONLY\n{"approved":true,"claimMode":"conversation"}\nReviewed.\n=== CUSTOMER REPLY ===\nHello!',
@@ -320,7 +320,23 @@ describe('finalOutputIssues', () => {
     expect(extracted.internalNote?.startsWith('CONVERSATION_ONLY\n{"approved":true')).toBe(true);
   });
 
+  it('names claim evidence the run did not review so the fix turn can correct it', () => {
+    const claim = 'The workspace is on the Team plan';
+    const output = (claimMode: string, observationIds: string[]) => ({ customerReply: 'Hello!', internalNote:
+      JSON.stringify({ approved: true, claimMode, claimEvidence: [{ claim, observationIds }] }) + '\nReviewed.' });
+    const reviewed = new Set(['call-plan']);
+    expect(finalOutputIssues(output('verified', ['call-plan']), true, 'en', reviewed)).toEqual([]);
+    expect(finalOutputIssues(output('conversation', []), true, 'en', reviewed)).toEqual([]);
+    // Production review for ticket #6006 cited a call that no verified check had reviewed.
+    const [unreviewed] = finalOutputIssues(output('verified', ['call-plan', 'call-docs']), true, 'en', reviewed);
+    expect(unreviewed).toContain('not reviewed evidence in this run: call-docs.');
+    expect(unreviewed).toContain('Reviewed evidence IDs: call-plan.');
+    expect(finalOutputIssues(output('verified', []), true, 'en', reviewed)).toEqual([expect.stringContaining(`"${claim}"`)]);
+    expect(finalOutputIssues(output('qualified', ['call-plan']), true, 'en', reviewed))
+      .toEqual([expect.stringContaining('claimMode "qualified"')]);
+  });
+
   it('leaves an empty reply to the delivery gate', () => {
-    expect(finalOutputIssues({ customerReply: ' ' }, true, 'zh')).toEqual([]);
+    expect(finalOutputIssues({ customerReply: ' ' }, true, 'zh', new Set())).toEqual([]);
   });
 });

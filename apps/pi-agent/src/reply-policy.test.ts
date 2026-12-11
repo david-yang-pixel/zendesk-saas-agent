@@ -60,6 +60,16 @@ it('fails closed on missing, rejected or unsupported review decisions', () => {
   )).toBe('Reviewed form-only contact message.');
   expect(() => validateReplyReview('CONVERSATION_ONLY\nNo review JSON here.', new Set())).toThrow(/decision is missing/);
 });
+it('keeps uncited ticket facts of a conversation review as notes instead of blocking the reply', () => {
+  // Production review for form-only ticket #6007: a ticket fact listed without observation IDs.
+  const fact = 'The ticket contains only name, company, email and workspace ID, with no stated issue (customer message 2026-12-11T04:41:34Z)';
+  const review = (observationIds: string[]) => JSON.stringify({
+    approved: true, claimMode: 'conversation', answersLatestQuestion: true, requestsOnlyMissingDetails: true,
+    usesApplicableEvidence: true, claimEvidence: [{ claim: fact, observationIds }],
+  }) + '\nI ran no business reads.';
+  expect(validateReplyReview(review([]), new Set())).toBe(`${fact}\nI ran no business reads.`);
+  expect(() => validateReplyReview(review(['call-1']), new Set(['call-1']))).toThrow(/evidence-backed claims require verified review/);
+});
 it('reviews mentions as an operator answer plus English draft and public replies in the Worker-chosen language', () => {
   const mention = replyReviewPrompt('No reads', false);
   expect(mention).toContain('=== OPERATOR ANSWER ===');
@@ -78,7 +88,7 @@ it('tells the reviewer to state documented rules plainly and keep one uncertaint
 it('asks for a fix of only the observed output problems', () => {
   const prompt = finalOutputFixPrompt(['The CUSTOMER REPLY is not written in Japanese.']);
   expect(prompt).toContain('- The CUSTOMER REPLY is not written in Japanese.');
-  expect(prompt).toContain('same review JSON line');
+  expect(prompt).toContain('review JSON line, changed only where a problem above concerns it,');
 });
 
 describe('detectCustomerLanguage', () => {
