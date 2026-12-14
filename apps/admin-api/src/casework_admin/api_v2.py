@@ -10,6 +10,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -17,6 +18,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import String, cast as sql_cast, desc, func, insert, or_, select, text, update
 
+from casework_admin import anthropic_model
 from casework_admin.postgres_reads import select_runs_with_ticket_state, ticket_coverage
 from casework_admin.read_models import TicketCoverage
 from casework_admin.skills_store import (
@@ -79,9 +81,19 @@ REASONING_EFFORTS: dict[str, str] = {
     "xhigh": "xhigh",
 }
 
+# Wire protocol the agent speaks: the OpenAI Responses API or the Anthropic
+# Messages API. The agent treats any other saved value as "openai".
+ModelProvider = Literal["openai", "anthropic"]
+
+# Levels each protocol can be detected with.
+PROVIDER_LEVELS: dict[str, tuple[str, ...]] = {
+    "openai": tuple(REASONING_EFFORTS),
+    "anthropic": anthropic_model.LEVELS,
+}
+
 
 class ModelConfigPayload(BaseModel):
-    provider: str = "openai"
+    provider: ModelProvider = "openai"
     base_url: str = Field(..., min_length=1)
     model: str = Field(..., min_length=1)
     api_key: str | None = None
@@ -90,12 +102,16 @@ class ModelConfigPayload(BaseModel):
     # reasoning effort, so the gateway's own default applies.
     reasoning_levels: list[str] | None = None
     reasoning_effort: str | None = None
+    # Anthropic only, from the same detection: the model publishes fallback
+    # models, so a policy decline is retried on the one Anthropic recommends.
+    refusal_fallback: bool = False
 
     @model_validator(mode="after")
     def _require_detected_effort(self) -> ModelConfigPayload:
         if self.reasoning_levels is None:
             raise ValueError("Detect the model's reasoning levels before saving")
-        unknown = [level for level in self.reasoning_levels if level not in REASONING_EFFORTS]
+        known = PROVIDER_LEVELS[self.provider]
+        unknown = [level for level in self.reasoning_levels if level not in known]
         if unknown:
             raise ValueError(f"Unknown reasoning levels: {', '.join(unknown)}")
         if self.reasoning_levels:
@@ -107,6 +123,7 @@ class ModelConfigPayload(BaseModel):
 
 
 class ModelTestRequest(BaseModel):
+    provider: ModelProvider = "openai"
     base_url: str
     model: str
     api_key: str | None = None
@@ -124,6 +141,22 @@ class ReasoningLevelsResponse(BaseModel):
     ok: bool
     levels: list[str] = []
     message: str
+    refusal_fallback: bool = False
+
+
+def _model_endpoint_identity(provider: Any, base_url: Any) -> tuple[str, str]:
+    """Protocol and origin a model API key is bound to."""
+    parsed = urlsplit(base_url.strip() if isinstance(base_url, str) else "")
+    hostname = (parsed.hostname or "").lower()
+    scheme = parsed.scheme.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if (scheme, port) in {("https", 443), ("http", 80)}:
+        port = None
+    origin = f"{scheme}://{hostname}{f':{port}' if port else ''}"
+    return ("anthropic" if provider == "anthropic" else "openai", origin)
 
 
 class McpServiceStatus(BaseModel):
@@ -840,6 +873,7 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             "has_key": False,
             "reasoning_levels": None,
             "reasoning_effort": None,
+            "refusal_fallback": False,
         }
         try:
             async with transaction_scope() as session:
@@ -849,7 +883,9 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
                 row = res.first()
                 if row and isinstance(row[0], dict):
                     val = row[0]
-                    config["provider"] = val.get("provider", config["provider"])
+                    # Report the protocol the agent actually uses for the saved value.
+                    config["provider"] = "anthropic" if val.get("provider") == "anthropic" else "openai"
+                    config["refusal_fallback"] = config["provider"] == "anthropic" and val.get("refusal_fallback") is True
                     config["base_url"] = val.get("base_url", config["base_url"])
                     config["model"] = val.get("model", config["model"])
                     key = val.get("api_key") or ""
@@ -871,20 +907,20 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
             "reasoning_levels": payload.reasoning_levels,
             "reasoning_effort": payload.reasoning_effort,
         }
+        if payload.provider == "anthropic":
+            save_val["refusal_fallback"] = payload.refusal_fallback
         if payload.api_key:
             save_val["api_key"] = payload.api_key.strip()
         else:
-            # retain existing key if not supplied
-            try:
-                async with transaction_scope() as session:
-                    res = await session.execute(
-                        text("SELECT value FROM system_settings WHERE key = 'model_config'")
-                    )
-                    row = res.first()
-                    if row and isinstance(row[0], dict) and row[0].get("api_key"):
-                        save_val["api_key"] = row[0]["api_key"]
-            except Exception:
-                pass
+            # Keep the saved key only for the interface type and host it was saved for.
+            saved_key = await _saved_model_key(payload.provider, payload.base_url)
+            if saved_key:
+                save_val["api_key"] = saved_key
+            elif await _saved_model_key(None, None):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Enter the API key: the saved key belongs to another interface type or address",
+                )
 
         async with transaction_scope() as session:
             await session.execute(
@@ -900,20 +936,33 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
 
         return {"ok": True, "message": "Model configuration saved and active."}
 
-    async def _model_test_key(payload: ModelTestRequest) -> str | None:
-        if payload.api_key:
-            return payload.api_key
+    async def _saved_model_key(provider: str | None, base_url: str | None) -> str | None:
+        """The saved API key, if it was saved for this interface type and host.
+
+        A key belongs to one service: never send it to another host or speak
+        another protocol with it. ``None`` for both arguments skips the check.
+        """
         try:
             async with transaction_scope() as session:
                 res = await session.execute(
                     text("SELECT value FROM system_settings WHERE key = 'model_config'")
                 )
                 row = res.first()
-                if row and isinstance(row[0], dict):
-                    return row[0].get("api_key")
         except Exception:
-            pass
-        return None
+            return None
+        if not row or not isinstance(row[0], dict) or not row[0].get("api_key"):
+            return None
+        saved = row[0]
+        if provider is not None and _model_endpoint_identity(provider, base_url) != _model_endpoint_identity(
+            saved.get("provider"), saved.get("base_url")
+        ):
+            return None
+        return saved["api_key"]
+
+    async def _model_test_key(payload: ModelTestRequest) -> str | None:
+        if payload.api_key:
+            return payload.api_key
+        return await _saved_model_key(payload.provider, payload.base_url)
 
     def _responses_api_base(base_url: str) -> str:
         url = base_url.rstrip("/")
@@ -924,6 +973,10 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
         key = await _model_test_key(payload)
         if not key:
             return ModelTestResponse(ok=False, status_code=400, latency_ms=0, message="未配置 API Key")
+
+        if payload.provider == "anthropic":
+            result = await anthropic_model.ping(payload.base_url, payload.model, key)
+            return ModelTestResponse(**asdict(result))
 
         url = _responses_api_base(payload.base_url)
 
@@ -991,6 +1044,10 @@ def register_modern_routes(app: Any, transaction_scope: Any) -> None:
         key = await _model_test_key(payload)
         if not key:
             return ReasoningLevelsResponse(ok=False, message="未配置 API Key")
+
+        if payload.provider == "anthropic":
+            detected = await anthropic_model.reasoning_levels(payload.base_url, payload.model, key)
+            return ReasoningLevelsResponse(**asdict(detected))
 
         endpoint = f"{_responses_api_base(payload.base_url)}/responses"
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}

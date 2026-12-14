@@ -25,7 +25,16 @@ it.each([
 });
 
 it.each([
+  new Error('Pi Agent model request failed for ticket #123: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}'),
+  { status: 400, message: '400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}' },
+])('detects an exhausted Anthropic credit balance in %s', failure => {
+  expect(isModelQuotaError(failure)).toBe(true);
+});
+
+it.each([
   undefined, { status: 429, message: '402: sample' }, new Error('4020: payment unavailable'),
+  { status: 400, message: '400 invalid_request_error: max_tokens too large' },
+  new Error('Pi Agent model request failed for ticket #123: 500 credit balance is too low'),
   new Error('Pi Agent model request failed for ticket #402: 400: invalid request'),
   new Error('Pi Agent model request failed for ticket #123: 500: upstream 402'),
   new Error('Ticket #402 has insufficient quota'),

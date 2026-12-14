@@ -37,7 +37,7 @@ export class JobExecution {
 
   async runModel(
     prepared: NonNullable<Awaited<ReturnType<typeof prepareJobModel>>>,
-    options: Omit<AgentRunOptions, 'ticketId' | 'tools' | 'modelName' | 'modelBaseUrl' | 'apiKey'>,
+    options: Omit<AgentRunOptions, 'ticketId' | 'tools' | 'modelProvider' | 'modelName' | 'modelBaseUrl' | 'apiKey' | 'refusalFallback'>,
     flushCheckpoints?: () => Promise<unknown>,
   ) {
     const { job, deps, startedAt } = this;
@@ -53,9 +53,11 @@ export class JobExecution {
         ...options,
         ticketId: job.ticket_id,
         tools: deps.tools,
+        modelProvider: modelConfig.provider,
         modelBaseUrl: modelConfig.baseUrl,
         modelName: modelConfig.model,
         reasoning: modelConfig.reasoning,
+        refusalFallback: modelConfig.refusalFallback,
         apiKey: modelConfig.apiKey,
         onRoundTelemetry: (rounds) => {
           // Keep metrics if the run aborts or fails before a final trace exists,

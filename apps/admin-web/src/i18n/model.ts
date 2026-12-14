@@ -12,13 +12,17 @@ const messages: AreaMessages = {
 
     'model.service.title': '模型服务',
     'model.provider.label': '接口类型',
-    'model.provider.value': 'OpenAI 兼容接口（Responses API）',
+    'model.provider.openai': 'OpenAI 兼容（Responses API）',
+    'model.provider.anthropic': 'Anthropic（Messages API）',
+    'model.provider.anthropic_note': 'Anthropic 接口不能直接读取 Word、PowerPoint、Excel 附件；PDF、图片和文本文件照常读取。',
     'model.base_url.label': '接口地址',
     'model.name.label': '模型名称',
     'model.key.label': 'API Key',
     'model.key.saved': '已保存 {masked}，留空表示沿用',
     'model.key.saved_plain': '已保存，留空表示沿用',
     'model.key.placeholder': 'sk-...',
+    'model.key.placeholder_anthropic': 'sk-ant-...',
+    'model.key.required': '换了接口类型或地址，需要填写这个接口的 API Key',
     'model.key.show': '显示密钥',
     'model.key.hide': '隐藏密钥',
 
@@ -43,6 +47,8 @@ const messages: AreaMessages = {
     'model.effort.level.medium': '中',
     'model.effort.level.high': '高',
     'model.effort.level.xhigh': '极高',
+    'model.effort.level.max': '最高',
+    'model.effort.fallback': '遇到安全策略拒答时，会自动改用 Anthropic 推荐的备用模型重试。',
   },
   'en-US': {
     'model.title': 'Model',
@@ -54,13 +60,17 @@ const messages: AreaMessages = {
 
     'model.service.title': 'Model service',
     'model.provider.label': 'API type',
-    'model.provider.value': 'OpenAI-compatible (Responses API)',
+    'model.provider.openai': 'OpenAI-compatible (Responses API)',
+    'model.provider.anthropic': 'Anthropic (Messages API)',
+    'model.provider.anthropic_note': 'The Anthropic API cannot read Word, PowerPoint or Excel attachments directly; PDFs, images and text files are read as usual.',
     'model.base_url.label': 'Endpoint URL',
     'model.name.label': 'Model name',
     'model.key.label': 'API Key',
     'model.key.saved': 'Saved {masked}; leave empty to keep it',
     'model.key.saved_plain': 'Saved; leave empty to keep it',
     'model.key.placeholder': 'sk-...',
+    'model.key.placeholder_anthropic': 'sk-ant-...',
+    'model.key.required': 'The API type or address changed; enter the key for this API',
     'model.key.show': 'Show key',
     'model.key.hide': 'Hide key',
 
@@ -85,6 +95,8 @@ const messages: AreaMessages = {
     'model.effort.level.medium': 'Medium',
     'model.effort.level.high': 'High',
     'model.effort.level.xhigh': 'Extra high',
+    'model.effort.level.max': 'Max',
+    'model.effort.fallback': 'If a safety policy declines a request, it is retried on the fallback model Anthropic recommends.',
   },
 }
 

@@ -36,7 +36,10 @@ async function mountPage(overrides: Partial<AdminApiClient> = {}) {
 }
 
 const saveButton = (wrapper: VueWrapper) => wrapper.find('.ph-r .btn.primary')
-const levelLabels = (wrapper: VueWrapper) => wrapper.findAll('[role="radio"]').map((option) => option.text())
+const effortRadios = (wrapper: VueWrapper) => wrapper.findAll('[data-field="effort"] [role="radio"]')
+const levelLabels = (wrapper: VueWrapper) => effortRadios(wrapper).map((option) => option.text())
+const providerRadios = (wrapper: VueWrapper) => wrapper.findAll('[data-field="provider"] [role="radio"]')
+const chosenProvider = (wrapper: VueWrapper) => wrapper.get('[data-field="provider"] [aria-checked="true"]').text()
 const textInput = (wrapper: VueWrapper, id: string) => wrapper.find<HTMLInputElement>(`#${id}`)
 const buttonByText = (wrapper: VueWrapper, text: string) =>
   wrapper.findAll('button').find((button) => button.text().includes(text))!
@@ -75,7 +78,7 @@ describe('ModelPage', () => {
     expect(textInput(wrapper, 'model-api-key').element.value).toBe('')
     expect(textInput(wrapper, 'model-api-key').attributes('placeholder')).toContain('sk-••••3f9a')
     expect(levelLabels(wrapper)).toEqual(['低', '中', '高'])
-    expect(wrapper.find('[aria-checked="true"]').text()).toBe('中')
+    expect(wrapper.find('[data-field="effort"] [aria-checked="true"]').text()).toBe('中')
 
     const empty = await mountPage({
       getModelSettings: vi.fn(async () => ({ provider: 'openai', base_url: '', model: '', api_key_masked: '', has_key: false })),
@@ -85,25 +88,97 @@ describe('ModelPage', () => {
     expect(levelLabels(empty.wrapper)).toEqual([])
   })
 
-  it('shows the interface type as read-only text, not a control', async () => {
+  it('offers the two interface types and selects the saved one', async () => {
     const { wrapper } = await mountPage()
-    expect(wrapper.find('select').exists()).toBe(false)
-    const field = wrapper.get('[data-field="provider"]')
-    expect(field.text()).toContain('接口类型')
-    expect(field.text()).toContain('OpenAI 兼容接口（Responses API）')
-    expect(field.find('select, input, button').exists()).toBe(false)
+    expect(providerRadios(wrapper).map((radio) => radio.text())).toEqual(['OpenAI 兼容（Responses API）', 'Anthropic（Messages API）'])
+    expect(chosenProvider(wrapper)).toBe('OpenAI 兼容（Responses API）')
+    expect(wrapper.text()).not.toContain('不能直接读取 Word')
+
+    const anthropic = await mountPage({
+      getModelSettings: vi.fn(async () => ({ ...SAVED, provider: 'anthropic', base_url: 'https://api.anthropic.com', refusal_fallback: true })),
+    })
+    expect(chosenProvider(anthropic.wrapper)).toBe('Anthropic（Messages API）')
+    expect(anthropic.wrapper.text()).toContain('不能直接读取 Word、PowerPoint、Excel 附件')
+    expect(anthropic.wrapper.find('[data-test="fallback-note"]').text()).toContain('备用模型')
   })
 
-  it('still sends the loaded provider unchanged, whatever it is', async () => {
+  it('shows and saves any other saved provider as the OpenAI-compatible interface the agent uses', async () => {
     const { api, wrapper } = await mountPage({
       getModelSettings: vi.fn(async () => ({ ...SAVED, provider: 'azure' })),
     })
-    expect(wrapper.find('select').exists()).toBe(false)
-    expect(wrapper.get('[data-field="provider"]').text()).toContain('OpenAI 兼容接口（Responses API）')
-    await wrapper.findAll('[role="radio"]')[2].trigger('click')
+    expect(chosenProvider(wrapper)).toBe('OpenAI 兼容（Responses API）')
+    await effortRadios(wrapper)[2].trigger('click')
     await saveButton(wrapper).trigger('click')
     await flushPromises()
-    expect((api.saveModelSettings as ReturnType<typeof vi.fn>).mock.calls[0][0].provider).toBe('azure')
+    expect((api.saveModelSettings as ReturnType<typeof vi.fn>).mock.calls[0][0].provider).toBe('openai')
+  })
+
+  it('switching to Anthropic swaps the official address, asks for its key, and detects again', async () => {
+    const { api, wrapper } = await mountPage({
+      testModelConnection: vi.fn(async () => ({ ok: true, status_code: 200, latency_ms: 300, message: 'ok', sample_text: 'pong' })),
+      detectReasoningLevels: vi.fn(async () => ({
+        ok: true, levels: ['low', 'medium', 'high', 'xhigh', 'max'], refusal_fallback: true, message: '',
+      })),
+    })
+    await providerRadios(wrapper)[1].trigger('click')
+
+    expect(textInput(wrapper, 'model-base-url').element.value).toBe('https://api.anthropic.com')
+    // The saved key belongs to the other interface; it is not offered for reuse.
+    expect(textInput(wrapper, 'model-api-key').attributes('placeholder')).toContain('需要填写这个接口的 API Key')
+    expect(levelLabels(wrapper)).toEqual([])
+    expect(wrapper.text()).toContain('保存前需要检测这个模型支持的推理深度')
+
+    await textInput(wrapper, 'model-name').setValue('claude-sonnet-5-5')
+    await textInput(wrapper, 'model-api-key').setValue('sk-ant-new')
+    await buttonByText(wrapper, '测试连接').trigger('click')
+    await flushPromises()
+    expect(api.testModelConnection).toHaveBeenCalledWith({
+      provider: 'anthropic', base_url: 'https://api.anthropic.com', model: 'claude-sonnet-5-5', api_key: 'sk-ant-new',
+    })
+    expect(levelLabels(wrapper)).toEqual(['低', '中', '高', '极高', '最高'])
+    expect(wrapper.find('[data-test="fallback-note"]').exists()).toBe(true)
+
+    await effortRadios(wrapper)[2].trigger('click')
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+    expect((api.saveModelSettings as ReturnType<typeof vi.fn>).mock.calls[0][0]).toEqual({
+      provider: 'anthropic',
+      base_url: 'https://api.anthropic.com',
+      model: 'claude-sonnet-5-5',
+      reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max'],
+      reasoning_effort: 'high',
+      refusal_fallback: true,
+      api_key: 'sk-ant-new',
+    })
+  })
+
+  it('keeps a custom gateway address when the interface type changes', async () => {
+    const { wrapper } = await mountPage({
+      getModelSettings: vi.fn(async () => ({ ...SAVED, base_url: 'https://gateway.example.test/v1' })),
+    })
+    await providerRadios(wrapper)[1].trigger('click')
+    expect(textInput(wrapper, 'model-base-url').element.value).toBe('https://gateway.example.test/v1')
+    await providerRadios(wrapper)[0].trigger('click')
+    expect(textInput(wrapper, 'model-base-url').element.value).toBe('https://gateway.example.test/v1')
+  })
+
+  it('will not save a changed interface type or host without a key for it', async () => {
+    const { api, wrapper } = await mountPage({
+      detectReasoningLevels: vi.fn(async () => ({ ok: true, levels: ['low', 'high'], message: '' })),
+    })
+    await textInput(wrapper, 'model-base-url').setValue('https://other.example.test/v1')
+    expect(textInput(wrapper, 'model-api-key').attributes('placeholder')).toContain('需要填写这个接口的 API Key')
+    await buttonByText(wrapper, '重新检测可选档位').trigger('click')
+    await flushPromises()
+    await effortRadios(wrapper)[1].trigger('click')
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(api.saveModelSettings).not.toHaveBeenCalled()
+    expect(wrapper.find('.notice--error').text()).toContain('需要填写这个接口的 API Key')
+
+    // Same host, different path spelling: the saved key still applies.
+    await textInput(wrapper, 'model-base-url').setValue('https://api.openai.com/')
+    expect(textInput(wrapper, 'model-api-key').attributes('placeholder')).toContain('sk-••••3f9a')
   })
 
   it('keeps the save button disabled until something changes, and shows the unsaved note', async () => {
@@ -111,11 +186,11 @@ describe('ModelPage', () => {
     expect(saveButton(wrapper).attributes('disabled')).toBeDefined()
     expect(wrapper.text()).not.toContain('有修改未保存')
 
-    await wrapper.findAll('[role="radio"]')[2].trigger('click')
+    await effortRadios(wrapper)[2].trigger('click')
     expect(saveButton(wrapper).attributes('disabled')).toBeUndefined()
     expect(wrapper.text()).toContain('有修改未保存')
 
-    await wrapper.findAll('[role="radio"]')[1].trigger('click')
+    await effortRadios(wrapper)[1].trigger('click')
     expect(saveButton(wrapper).attributes('disabled')).toBeDefined()
 
     await textInput(wrapper, 'model-api-key').setValue('sk-new')
@@ -126,7 +201,7 @@ describe('ModelPage', () => {
     const { api, wrapper } = await mountPage()
     await textInput(wrapper, 'model-name').setValue('gpt-6')
 
-    expect(wrapper.find('[role="radio"]').exists()).toBe(false)
+    expect(effortRadios(wrapper)).toHaveLength(0)
     expect(wrapper.text()).toContain('保存前需要检测这个模型支持的推理深度')
 
     await saveButton(wrapper).trigger('click')
@@ -154,7 +229,7 @@ describe('ModelPage', () => {
 
     expect(api.testModelConnection).toHaveBeenCalledTimes(1)
     expect(api.detectReasoningLevels).toHaveBeenCalledTimes(1)
-    expect(api.detectReasoningLevels).toHaveBeenCalledWith({ base_url: 'https://api.openai.com/v1/', model: 'gpt-6', api_key: undefined })
+    expect(api.detectReasoningLevels).toHaveBeenCalledWith({ provider: 'openai', base_url: 'https://api.openai.com/v1/', model: 'gpt-6', api_key: undefined })
     expect(wrapper.text()).toContain('连接正常，用时 820 毫秒')
     expect(wrapper.text()).toContain('pong')
     expect(levelLabels(wrapper)).toEqual(['关闭', '低', '极高'])
@@ -191,7 +266,7 @@ describe('ModelPage', () => {
 
   it('sends no api_key when the key field is empty, and the saved fields exactly', async () => {
     const { api, wrapper } = await mountPage()
-    await wrapper.findAll('[role="radio"]')[2].trigger('click')
+    await effortRadios(wrapper)[2].trigger('click')
     await saveButton(wrapper).trigger('click')
     await flushPromises()
 
@@ -221,7 +296,7 @@ describe('ModelPage', () => {
     })
     await buttonByText(wrapper, '重新检测可选档位').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[role="radio"]').exists()).toBe(false)
+    expect(effortRadios(wrapper)).toHaveLength(0)
     expect(wrapper.text()).toContain('这个模型不接受指定推理深度')
 
     await saveButton(wrapper).trigger('click')
@@ -299,7 +374,7 @@ describe('ModelPage', () => {
     await buttonByText(wrapper, '重新检测可选档位').trigger('click')
     await flushPromises()
     expect(hint()).toContain('请选择一个推理深度')
-    await wrapper.findAll('[role="radio"]')[1].trigger('click')
+    await effortRadios(wrapper)[1].trigger('click')
     expect(hint()).toContain('检测到 2 档可选')
   })
 

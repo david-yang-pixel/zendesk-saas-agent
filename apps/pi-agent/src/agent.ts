@@ -5,10 +5,10 @@ import {
   DefaultResourceLoader,
   getAgentDir,
 } from '@earendil-works/pi-coding-agent';
-import type { Skill } from '@earendil-works/pi-coding-agent';
+import type { ExtensionFactory, Skill } from '@earendil-works/pi-coding-agent';
 import type { ThinkingLevelMap } from '@earendil-works/pi-ai';
 import { CustomTool } from './mcp.js';
-import type { ModelReasoning } from './model-config.js';
+import type { ModelProvider, ModelReasoning } from './model-config.js';
 import { createProjectSkillReadTool, getProjectSkills, inlineSkillBody } from './project-skills.js';
 import { inferOpenConnectorService, withRunDiscoveryCache } from './openconnector.js';
 import { mergeToolCalls, normalizeToolResult, type ToolOutcome } from './tool-result.js';
@@ -51,10 +51,14 @@ export interface AgentRunOptions {
   tools: CustomTool[];
   /** From the Admin 模型配置 page; there is no built-in default. */
   modelName: string;
+  /** Wire protocol of the endpoint; the OpenAI Responses API when omitted. */
+  modelProvider?: ModelProvider;
   modelBaseUrl: string;
   apiKey: string;
   /** Thinking levels detected and chosen on the Admin page. */
   reasoning?: ModelReasoning;
+  /** Anthropic only: retry a policy decline on Anthropic's recommended fallback model. */
+  refusalFallback?: boolean;
   abortSignal?: AbortSignal;
   attachments?: AgentAttachment[];
   contextPrepared?: boolean;
@@ -142,7 +146,9 @@ export function supportsExplicitReasoningEffort(baseUrl: string): boolean {
 
 /**
  * Marks every level the model was not seen to accept as unsupported, so Pi
- * never sends it, and maps the accepted ones to their Responses API value.
+ * never sends it, and maps the accepted ones to the effort value both APIs
+ * use. "off" maps to the Responses API's "none"; for Anthropic any non-null
+ * value lets Pi send `thinking: {type: "disabled"}`.
  */
 export function reasoningThinkingLevelMap(levels: readonly string[]): ThinkingLevelMap {
   const map: ThinkingLevelMap = {};
@@ -150,6 +156,88 @@ export function reasoningThinkingLevelMap(levels: readonly string[]): ThinkingLe
     map[level] = levels.includes(level) ? (level === 'off' ? 'none' : level) : null;
   }
   return map;
+}
+
+/** Lets a request drop thinking blocks that a history edit invalidated instead of failing with a 400. */
+export const ANTHROPIC_THINKING_BINDING_BETA = 'thinking-binding-controls-2026-08-01';
+/** Enables `fallbacks: "default"`: a policy decline is retried on the model Anthropic recommends for it. */
+export const ANTHROPIC_FALLBACK_BETA = 'server-side-fallback-2026-07-01';
+
+type ModelEndpoint = Pick<AgentRunOptions, 'modelProvider' | 'modelBaseUrl' | 'modelName' | 'apiKey' | 'reasoning' | 'refusalFallback'>;
+
+/** The Pi provider registration for the configured endpoint and wire protocol. */
+export function modelProviderRegistration(options: ModelEndpoint) {
+  const { modelName, apiKey, reasoning } = options;
+  const common = {
+    id: modelName,
+    name: modelName,
+    thinkingLevelMap: reasoning ? reasoningThinkingLevelMap(reasoning.levels) : undefined,
+    input: ['text', 'image'],
+    cost: { input: 0, output: 0 },
+    contextWindow: 128000,
+  };
+  const base = options.modelBaseUrl.trim().replace(/\/+$/, '');
+  if (options.modelProvider === 'anthropic') {
+    // The Anthropic SDK appends /v1/messages itself.
+    const baseUrl = base.replace(/\/v1$/, '');
+    // Anthropic configurations are always saved with detected levels. An
+    // empty list means the model has no adaptive thinking: send no thinking
+    // parameter and let the model run its default.
+    const thinking = (reasoning?.levels.length ?? 0) > 0;
+    const betas = [...(thinking ? [ANTHROPIC_THINKING_BINDING_BETA] : []), ...(options.refusalFallback ? [ANTHROPIC_FALLBACK_BETA] : [])];
+    return {
+      baseUrl,
+      apiKey,
+      models: [{
+        ...common,
+        api: 'anthropic-messages',
+        reasoning: thinking,
+        // Current Claude models reject thinking budgets; effort sets the depth.
+        compat: { forceAdaptiveThinking: true },
+        ...(betas.length ? { headers: { 'anthropic-beta': betas.join(',') } } : {}),
+        // Thinking counts toward max_tokens, so leave room for it on top of a
+        // full tool call or final answer.
+        maxTokens: 32000,
+      } as any],
+    };
+  }
+  const baseUrl = base.endsWith('/v1') ? base : `${base}/v1`;
+  return {
+    baseUrl,
+    apiKey,
+    models: [{
+      ...common,
+      api: 'openai-responses',
+      // Levels detected on the Admin page decide what Pi may send. Older
+      // configurations fall back to the endpoint check: Tokener's
+      // Responses-compatible endpoint rejects an explicit reasoning.effort
+      // field and applies its own server-side default when it is omitted.
+      reasoning: reasoning ? reasoning.levels.length > 0 : supportsExplicitReasoningEffort(baseUrl),
+      maxTokens: 16384,
+    } as any],
+  };
+}
+
+/**
+ * Request settings Pi has no option for. Pi's own context compaction rewrites
+ * earlier turns, which invalidates the thinking blocks after them; drop those
+ * blocks instead of failing the request. When the model publishes fallback
+ * models, let Anthropic retry a policy decline on the one it recommends.
+ */
+export function anthropicRequestExtension(options: { refusalFallback?: boolean }): ExtensionFactory {
+  return api => {
+    api.on('before_provider_request', event => {
+      const payload = event.payload as Record<string, any> | undefined;
+      if (!payload || typeof payload !== 'object') return undefined;
+      let next = payload;
+      // block_binding is accepted only with adaptive thinking.
+      if (next.thinking?.type === 'adaptive' && !next.thinking.block_binding) {
+        next = { ...next, thinking: { ...next.thinking, block_binding: { prefix_mismatch_behavior: 'drop_block' } } };
+      }
+      if (options.refusalFallback && next.fallbacks === undefined) next = { ...next, fallbacks: 'default' };
+      return next === payload ? undefined : next;
+    });
+  };
 }
 
 export function getTerminalAssistantError(messages: readonly unknown[]): string | undefined {
@@ -611,39 +699,17 @@ export async function runPiSupportAgent(options: AgentRunOptions): Promise<Agent
   }
 
   const { modelName, apiKey, reasoning } = options;
-  let baseUrl = options.modelBaseUrl.replace(/\/+$/, '');
-  if (!baseUrl.endsWith('/v1')) {
-    baseUrl += '/v1';
-  }
+  const provider = options.modelProvider ?? 'openai';
+  const registration = modelProviderRegistration(options);
 
-  console.log(`[Agent] Initializing ModelRuntime with baseUrl=${baseUrl}, model=${modelName}, apiKeyLen=${apiKey.length}`);
+  console.log(`[Agent] Initializing ModelRuntime with provider=${provider}, baseUrl=${registration.baseUrl}, model=${modelName}, apiKeyLen=${apiKey.length}`);
 
   const runtime = await ModelRuntime.create();
-  runtime.registerProvider('openai', {
-    baseUrl: baseUrl,
-    apiKey: apiKey,
-    models: [
-      {
-        id: modelName,
-        name: modelName,
-        api: 'openai-responses',
-        // Levels detected on the Admin page decide what Pi may send. Older
-        // configurations fall back to the endpoint check: Tokener's
-        // Responses-compatible endpoint rejects an explicit reasoning.effort
-        // field and applies its own server-side default when it is omitted.
-        reasoning: reasoning ? reasoning.levels.length > 0 : supportsExplicitReasoningEffort(baseUrl),
-        thinkingLevelMap: reasoning ? reasoningThinkingLevelMap(reasoning.levels) : undefined,
-        input: ['text', 'image'],
-        cost: { input: 0, output: 0 },
-        contextWindow: 128000,
-        maxTokens: 16384,
-      } as any,
-    ],
-  });
+  runtime.registerProvider(provider, registration);
 
-  const model = runtime.getModel('openai', modelName);
+  const model = runtime.getModel(provider, modelName);
   if (!model) {
-    throw new Error(`Failed to initialize model ${modelName} with provider openai`);
+    throw new Error(`Failed to initialize model ${modelName} with provider ${provider}`);
   }
 
   const projectSkills = getProjectSkills();
@@ -662,13 +728,13 @@ export async function runPiSupportAgent(options: AgentRunOptions): Promise<Agent
   // Customer input this run has put in the model context, verbatim.
   const customerInputs: Array<{ label: string; text: string }> = [{ label: 'Customer message (start of run)', text: options.customerMessage }];
   const runAttachments = [...(options.attachments ?? [])];
-  const modelFiles = new ModelFileInputs();
+  const modelFiles = new ModelFileInputs(provider);
   const investigationTools = options.tools.map(tool => investigation.wrap(modelFiles.wrap(withRunDiscoveryCache(tool))));
   const loader = new DefaultResourceLoader({
     cwd: process.cwd(),
     agentDir: getAgentDir(),
     noContextFiles: true,
-    extensionFactories: [modelFiles.extension, createCompactionExtension(() => {
+    extensionFactories: [modelFiles.extension, ...(provider === 'anthropic' ? [anthropicRequestExtension(options)] : []), createCompactionExtension(() => {
       const snapshot = investigation.snapshot();
       return {
         customerInputs, conversationContext: options.conversationContext, attachments: runAttachments,

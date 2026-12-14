@@ -543,6 +543,7 @@ export const previewAdminApi: AdminApiClient = {
       has_key: true,
       reasoning_levels: ['low', 'medium', 'high', 'xhigh'],
       reasoning_effort: 'medium',
+      refusal_fallback: false,
     }
   },
   async saveModelSettings(data) {
@@ -557,7 +558,10 @@ export const previewAdminApi: AdminApiClient = {
       sample_text: 'pong',
     }
   },
-  async detectReasoningLevels() {
+  async detectReasoningLevels(data) {
+    if (data.provider === 'anthropic') {
+      return { ok: true, levels: ['low', 'medium', 'high', 'xhigh', 'max'], refusal_fallback: true, message: '检测到 5 档思考程度' }
+    }
     return { ok: true, levels: ['low', 'medium', 'high', 'xhigh'], message: '检测到 4 档思考程度' }
   },
   async getMcpMesh() {

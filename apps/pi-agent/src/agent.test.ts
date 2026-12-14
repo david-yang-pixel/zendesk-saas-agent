@@ -7,6 +7,10 @@ import {
   getTerminalAssistantError,
   reasoningThinkingLevelMap,
   supportsExplicitReasoningEffort,
+  modelProviderRegistration,
+  anthropicRequestExtension,
+  ANTHROPIC_FALLBACK_BETA,
+  ANTHROPIC_THINKING_BINDING_BETA,
   DIFY_SUPPORT_SYSTEM_PROMPT,
   isBusinessRead,
   getDiscoveryOnlySources,
@@ -57,6 +61,59 @@ describe('model provider compatibility', () => {
     expect(reasoningThinkingLevelMap(['off', 'low', 'xhigh'])).toEqual({
       off: 'none', minimal: null, low: 'low', medium: null, high: null, xhigh: 'xhigh', max: null,
     });
+  });
+
+  it('registers the OpenAI Responses API by default, with /v1 on the base URL', () => {
+    const registration = modelProviderRegistration({
+      modelBaseUrl: 'https://api.example.test/', modelName: 'gpt-6-sol', apiKey: 'secret',
+      reasoning: { levels: ['low', 'high'], effort: 'high' },
+    });
+    expect(registration.baseUrl).toBe('https://api.example.test/v1');
+    expect(registration.models[0]).toMatchObject({ id: 'gpt-6-sol', api: 'openai-responses', reasoning: true, maxTokens: 16384 });
+    expect(registration.models[0].compat).toBeUndefined();
+    expect(registration.models[0].headers).toBeUndefined();
+  });
+
+  it('registers the Anthropic Messages API with adaptive thinking and the detected efforts', () => {
+    const registration = modelProviderRegistration({
+      modelProvider: 'anthropic', modelBaseUrl: 'https://api.anthropic.com/v1/', modelName: 'claude-sonnet-5-5', apiKey: 'sk-ant-secret',
+      reasoning: { levels: ['low', 'medium', 'high', 'xhigh', 'max'], effort: 'high' }, refusalFallback: true,
+    });
+    // The SDK adds /v1/messages itself.
+    expect(registration.baseUrl).toBe('https://api.anthropic.com');
+    expect(registration.models[0]).toMatchObject({
+      id: 'claude-sonnet-5-5', api: 'anthropic-messages', reasoning: true,
+      compat: { forceAdaptiveThinking: true },
+      headers: { 'anthropic-beta': `${ANTHROPIC_THINKING_BINDING_BETA},${ANTHROPIC_FALLBACK_BETA}` },
+    });
+    expect(registration.models[0].thinkingLevelMap).toMatchObject({ off: null, minimal: null, high: 'high', max: 'max' });
+  });
+
+  it('sends no thinking settings to an Anthropic model without adaptive thinking', () => {
+    const registration = modelProviderRegistration({
+      modelProvider: 'anthropic', modelBaseUrl: 'https://api.anthropic.com', modelName: 'claude-haiku-4-5', apiKey: 'sk-ant-secret',
+      reasoning: { levels: [] },
+    });
+    expect(registration.models[0]).toMatchObject({ api: 'anthropic-messages', reasoning: false });
+    expect(registration.models[0].headers).toBeUndefined();
+  });
+
+  it('drops invalidated thinking instead of failing, and opts into the refusal fallback when the model has one', () => {
+    const handlers: Array<(event: any) => any> = [];
+    const register = (refusalFallback: boolean) => {
+      handlers.length = 0;
+      anthropicRequestExtension({ refusalFallback })({ on: (_event: string, handler: any) => handlers.push(handler) } as any);
+      return handlers[0];
+    };
+    const adaptive = { model: 'claude-sonnet-5-5', thinking: { type: 'adaptive', display: 'summarized' }, output_config: { effort: 'high' } };
+    expect(register(true)({ payload: adaptive })).toEqual({
+      ...adaptive, fallbacks: 'default',
+      thinking: { type: 'adaptive', display: 'summarized', block_binding: { prefix_mismatch_behavior: 'drop_block' } },
+    });
+    expect(adaptive.thinking).not.toHaveProperty('block_binding');
+    // block_binding is valid only with adaptive thinking; nothing to change without a fallback.
+    expect(register(false)({ payload: { model: 'claude-opus-4-8', thinking: { type: 'disabled' } } })).toBeUndefined();
+    expect(register(false)({ payload: { model: 'claude-haiku-4-5' } })).toBeUndefined();
   });
 
   it('surfaces the terminal provider error instead of reporting an empty answer', () => {

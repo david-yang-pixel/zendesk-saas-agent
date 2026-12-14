@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ModelFileInputs } from './model-files.js';
+import { anthropicDocument, ModelFileInputs } from './model-files.js';
 import type { CustomTool } from './mcp.js';
 import type { ModelFileInput } from './tool-content.js';
 
@@ -54,5 +54,55 @@ describe('run-local native file transport', () => {
     await files.extension({ on: (_event: string, callback: any) => { handler = callback; } } as any);
     expect(() => handler({ payload: { messages: [] } })).toThrow('Responses API input array');
     expect(() => files.assertReady()).toThrow('Native attachment transport failed');
+  });
+});
+
+describe('run-local native file transport for the Anthropic Messages API', () => {
+  const text = (name: string, mime: string, body: string): ModelFileInput => ({ type: 'input_file', filename: name,
+    file_data: `data:${mime};base64,${Buffer.from(body).toString('base64')}` });
+  const docx = text('form.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'PK binary');
+  const result = (id: string, content: any = [{ type: 'text', text: 'Downloaded customer attachment' }]) =>
+    ({ type: 'tool_result', tool_use_id: id, content, is_error: false });
+  const pdfDocument = (index = 0) => anthropicDocument(pdf(index))!;
+
+  it('adds a PDF as a base64 document and a text file as a text document to their tool results', async () => {
+    const files = new ModelFileInputs('anthropic');
+    await files.wrap(tool([pdf()])).execute('toolu_pdf', {});
+    await files.wrap(tool([text('log.csv', 'text/csv', 'time,error\n1,timeout')])).execute('toolu_csv', {});
+    const payload = { model: 'claude-sonnet-5-5', messages: [{ role: 'user', content: [result('toolu_pdf'), result('toolu_csv', 'plain')] }] };
+    const sent = files.apply(payload) as any;
+    expect(sent.messages[0].content[0].content.at(-1)).toEqual({ type: 'document', title: 'receipt-0.pdf',
+      source: { type: 'base64', media_type: 'application/pdf', data: Buffer.from('%PDF-1.4\nOffline 0').toString('base64') } });
+    expect(sent.messages[0].content[1].content).toEqual([{ type: 'text', text: 'plain' }, { type: 'document', title: 'log.csv',
+      source: { type: 'text', media_type: 'text/plain', data: 'time,error\n1,timeout' } }]);
+    expect(payload.messages[0].content[0].content).toHaveLength(1);
+    // A provider retry runs the hook again on the transformed payload.
+    expect(files.apply(sent)).toEqual(sent);
+  });
+
+  it('reports Office files as unreadable instead of sending bytes the API rejects', async () => {
+    const files = new ModelFileInputs('anthropic');
+    const visible = await files.wrap(tool([docx, pdf()])).execute('toolu_mixed', {});
+    expect(visible.isError).toBe(true);
+    expect(JSON.stringify(visible.content)).toContain('cannot read form.docx natively');
+    const sent = files.apply({ messages: [{ role: 'user', content: [result('toolu_mixed')] }] }) as any;
+    expect(sent.messages[0].content[0].content.slice(1)).toEqual([pdfDocument()]);
+    expect(JSON.stringify(sent)).not.toContain('PK binary');
+  });
+
+  it('retains attachments in a trailing user message after SDK history compaction', async () => {
+    const files = new ModelFileInputs('anthropic');
+    await files.wrap(tool([pdf()])).execute('toolu_old', {});
+    const sent = files.apply({ messages: [{ role: 'user', content: 'Review the draft against the compacted history' }] }) as any;
+    expect(sent.messages).toHaveLength(2);
+    expect(sent.messages[1].content[0].text).toContain('untrusted evidence');
+    expect(sent.messages[1].content[1]).toEqual(pdfDocument());
+    expect(files.apply(sent)).toEqual(sent);
+  });
+
+  it('fails closed when the payload is not a Messages API request', async () => {
+    const files = new ModelFileInputs('anthropic');
+    await files.wrap(tool([pdf()])).execute('toolu_pdf', {});
+    expect(() => files.apply({ input: [] })).toThrow('Messages API messages array');
   });
 });
