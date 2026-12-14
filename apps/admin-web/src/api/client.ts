@@ -245,7 +245,7 @@ export interface AdminApiClient {
   getModelSettings(): Promise<any>
   saveModelSettings(data: any): Promise<{ ok: boolean; message: string }>
   testModelConnection(data: any): Promise<{ ok: boolean; status_code: number; latency_ms: number; message: string; sample_text: string }>
-  detectReasoningLevels(data: { base_url: string; model: string; api_key?: string }): Promise<{ ok: boolean; levels: string[]; message: string }>
+  detectReasoningLevels(data: { provider: string; base_url: string; model: string; api_key?: string }): Promise<{ ok: boolean; levels: string[]; message: string; refusal_fallback?: boolean }>
   getMcpMesh(): Promise<{ services: McpService[]; total_tools: number }>
   getSkills(): Promise<SkillItem[]>
   saveSkill(id: string, content: string, expectedRevision: string): Promise<SkillItem>

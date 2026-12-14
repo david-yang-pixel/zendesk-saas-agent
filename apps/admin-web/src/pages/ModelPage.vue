@@ -21,8 +21,15 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
+// The agent speaks one of two protocols; each has its own official address.
+type Provider = 'openai' | 'anthropic'
+const DEFAULT_BASE_URL: Record<Provider, string> = {
+  openai: 'https://api.openai.com/v1',
+  anthropic: 'https://api.anthropic.com',
+}
+
 // ---- form state ----
-const provider = ref('openai')
+const provider = ref<Provider>('openai')
 const baseUrl = ref('')
 const model = ref('')
 const apiKey = ref('')
@@ -32,26 +39,36 @@ const showKey = ref(false)
 const reasoningEffort = ref('')
 
 // What the server last had. The save button and the unsaved guard compare against it.
-const saved = ref<{ provider: string; baseUrl: string; model: string; effort: string; levels: string[] | null }>({
+const saved = ref<{
+  provider: Provider
+  baseUrl: string
+  model: string
+  effort: string
+  levels: string[] | null
+  refusalFallback: boolean
+}>({
   provider: 'openai',
   baseUrl: '',
   model: '',
   effort: '',
   levels: null,
+  refusalFallback: false,
 })
 const loaded = ref(false)
 const loadError = ref('')
 const saveError = ref('')
 const saving = ref(false)
 
-// ---- reasoning levels: only valid for the address + model they were detected for ----
+// ---- reasoning levels: only valid for the API type + address + model they were detected for ----
 const reasoningLevels = ref<string[] | null>(null)
+// Anthropic only, detected with the levels: the model has a recommended fallback.
+const refusalFallback = ref(false)
 const levelsDetectedFor = ref('')
 const levelsError = ref<{ key: string; message: string } | null>(null)
 const detecting = ref(false)
 let detectToken = 0
 
-const modelKey = computed(() => `${baseUrl.value.trim().replace(/\/+$/, '')}|${model.value.trim()}`)
+const modelKey = computed(() => `${provider.value}|${baseUrl.value.trim().replace(/\/+$/, '')}|${model.value.trim()}`)
 const detectedLevels = computed(() => (levelsDetectedFor.value === modelKey.value ? reasoningLevels.value : null))
 const detectError = computed(() => (levelsError.value?.key === modelKey.value ? levelsError.value.message : ''))
 
@@ -65,13 +82,44 @@ const effortHint = computed(() => {
   return { text: fill(t('model.effort.chosen'), { count: levels.length }), warn: false }
 })
 
+const detectedFallback = computed(() => provider.value === 'anthropic' && detectedLevels.value !== null && refusalFallback.value)
+
+const providerOptions = computed(() =>
+  (['openai', 'anthropic'] as const).map((value) => ({ value, label: t(`model.provider.${value}`) })),
+)
+
+// Switching the API type swaps an empty or official address for the new type's official one.
+function chooseProvider(value: string) {
+  const next: Provider = value === 'anthropic' ? 'anthropic' : 'openai'
+  if (next === provider.value) return
+  const current = baseUrl.value.trim().replace(/\/+$/, '')
+  if (!current || current === DEFAULT_BASE_URL[provider.value]) baseUrl.value = DEFAULT_BASE_URL[next]
+  provider.value = next
+}
+
+function originOf(url: string): string {
+  try {
+    return new URL(url.trim()).origin.toLowerCase()
+  } catch {
+    return url.trim().toLowerCase()
+  }
+}
+
+// The server keeps a saved key only for the API type and host it was saved for.
+const keyReusable = computed(
+  () => hasKey.value && provider.value === saved.value.provider && originOf(baseUrl.value) === originOf(saved.value.baseUrl),
+)
+
 const effortOptions = computed(() =>
   (detectedLevels.value ?? []).map((value) => ({ value, label: t(`model.effort.level.${value}`, value) })),
 )
 
 const keyPlaceholder = computed(() => {
-  if (!hasKey.value) return t('model.key.placeholder')
-  return apiKeyMasked.value ? fill(t('model.key.saved'), { masked: apiKeyMasked.value }) : t('model.key.saved_plain')
+  if (keyReusable.value) {
+    return apiKeyMasked.value ? fill(t('model.key.saved'), { masked: apiKeyMasked.value }) : t('model.key.saved_plain')
+  }
+  if (hasKey.value) return t('model.key.required')
+  return t(provider.value === 'anthropic' ? 'model.key.placeholder_anthropic' : 'model.key.placeholder')
 })
 
 const dirty = computed(() => {
@@ -83,7 +131,8 @@ const dirty = computed(() => {
     baseUrl.value !== base.baseUrl ||
     model.value !== base.model ||
     reasoningEffort.value !== base.effort ||
-    JSON.stringify(detectedLevels.value) !== JSON.stringify(base.levels)
+    JSON.stringify(detectedLevels.value) !== JSON.stringify(base.levels) ||
+    detectedFallback.value !== base.refusalFallback
   )
 })
 
@@ -105,8 +154,8 @@ const testResult = ref<{
 } | null>(null)
 let testToken = 0
 
-// A result belongs to the address, model and key it was run with.
-watch([baseUrl, model, apiKey], () => {
+// A result belongs to the API type, address, model and key it was run with.
+watch([provider, baseUrl, model, apiKey], () => {
   testToken += 1
   testResult.value = null
 })
@@ -123,13 +172,14 @@ async function loadSettings() {
   loadError.value = ''
   try {
     const data = await api.getModelSettings()
-    provider.value = data.provider || 'openai'
+    provider.value = data.provider === 'anthropic' ? 'anthropic' : 'openai'
     baseUrl.value = data.base_url || ''
     model.value = data.model || ''
     apiKeyMasked.value = data.api_key_masked || ''
     hasKey.value = Boolean(data.has_key)
     reasoningLevels.value = Array.isArray(data.reasoning_levels) ? data.reasoning_levels : null
     reasoningEffort.value = data.reasoning_effort || ''
+    refusalFallback.value = data.refusal_fallback === true
     levelsDetectedFor.value = reasoningLevels.value ? modelKey.value : ''
     levelsError.value = null
     saved.value = {
@@ -138,6 +188,7 @@ async function loadSettings() {
       model: model.value,
       effort: reasoningEffort.value,
       levels: reasoningLevels.value ? [...reasoningLevels.value] : null,
+      refusalFallback: detectedFallback.value,
     }
     loaded.value = true
   } catch (err) {
@@ -151,6 +202,7 @@ async function testConnection() {
   testResult.value = null
   try {
     const res = await api.testModelConnection({
+      provider: provider.value,
       base_url: baseUrl.value,
       model: model.value,
       api_key: apiKey.value || undefined,
@@ -179,6 +231,7 @@ async function detectReasoningLevels() {
   levelsError.value = null
   try {
     const res = await api.detectReasoningLevels({
+      provider: provider.value,
       base_url: baseUrl.value,
       model: model.value,
       api_key: apiKey.value || undefined,
@@ -189,6 +242,7 @@ async function detectReasoningLevels() {
       return
     }
     reasoningLevels.value = res.levels
+    refusalFallback.value = res.refusal_fallback === true
     levelsDetectedFor.value = detectedFor
     if (!res.levels.includes(reasoningEffort.value)) reasoningEffort.value = ''
   } catch (err) {
@@ -209,6 +263,10 @@ async function saveSettings() {
     saveError.value = t('model.effort.choose')
     return
   }
+  if (hasKey.value && !keyReusable.value && !apiKey.value.trim()) {
+    saveError.value = t('model.key.required')
+    return
+  }
   saving.value = true
   saveError.value = ''
   try {
@@ -220,6 +278,7 @@ async function saveSettings() {
       reasoning_levels: levels,
       reasoning_effort: effort,
     }
+    if (provider.value === 'anthropic') payload.refusal_fallback = detectedFallback.value
     if (apiKey.value.trim()) payload.api_key = apiKey.value.trim()
     await api.saveModelSettings(payload)
     // Saved now; whatever the re-read below does, the form matches the server.
@@ -229,6 +288,7 @@ async function saveSettings() {
       model: model.value,
       effort: effort ?? '',
       levels: [...levels],
+      refusalFallback: detectedFallback.value,
     }
     apiKey.value = ''
     toast.show(t('model.saved'))
@@ -267,16 +327,20 @@ onMounted(loadSettings)
 
       <div v-if="loaded" class="form">
         <h2>{{ t('model.service.title') }}</h2>
-        <!-- The agent always talks to the Responses API and never reads `provider`, so this is
-             a statement, not a choice. The loaded value is still sent back unchanged on save. -->
         <div class="field" data-field="provider">
           <label id="model-provider-label">{{ t('model.provider.label') }}</label>
-          <div class="fi fi-static" aria-labelledby="model-provider-label">{{ t('model.provider.value') }}</div>
+          <SegmentedControl
+            :model-value="provider"
+            :options="providerOptions"
+            aria-labelledby="model-provider-label"
+            @update:model-value="chooseProvider"
+          />
+          <p v-if="provider === 'anthropic'" class="note model-provider-note">{{ t('model.provider.anthropic_note') }}</p>
         </div>
         <div class="field">
           <label for="model-base-url">{{ t('model.base_url.label') }}</label>
           <div class="fi">
-            <input id="model-base-url" v-model="baseUrl" type="text" autocomplete="off" spellcheck="false" placeholder="https://api.openai.com/v1" />
+            <input id="model-base-url" v-model="baseUrl" type="text" autocomplete="off" spellcheck="false" :placeholder="DEFAULT_BASE_URL[provider]" />
           </div>
         </div>
         <div class="field">
@@ -325,8 +389,11 @@ onMounted(loadSettings)
 
         <h2>{{ t('model.effort.title') }}</h2>
         <p class="help">{{ t('model.effort.help') }}</p>
-        <SegmentedControl v-if="effortOptions.length" v-model="reasoningEffort" :options="effortOptions" />
+        <div data-field="effort">
+          <SegmentedControl v-if="effortOptions.length" v-model="reasoningEffort" :options="effortOptions" />
+        </div>
         <p :class="['note', 'model-hint', { warn: effortHint.warn }]" data-test="effort-hint">{{ effortHint.text }}</p>
+        <p v-if="detectedFallback" class="note model-hint" data-test="fallback-note">{{ t('model.effort.fallback') }}</p>
         <div class="field-row">
           <button
             type="button"
@@ -347,7 +414,7 @@ onMounted(loadSettings)
 .model-page { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .model-scroll { flex: 1; min-height: 0; overflow-y: auto; }
 .model-notices { width: 620px; max-width: 100%; padding: 16px 28px 0; display: flex; flex-direction: column; gap: 8px; }
-.fi-static { color: var(--text-2); }
+.model-provider-note { margin: 6px 0 0; }
 .fi .app-icon { color: var(--muted); }
 .fi-r { cursor: pointer; }
 .model-test { flex-wrap: wrap; margin-bottom: 8px; }

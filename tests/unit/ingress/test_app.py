@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Protocol, cast
 
-import httpx
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 
@@ -23,9 +23,9 @@ from casework_ingress.processing_rules import ProcessingRuleConfig
 class _TypedTestClient(Protocol):
     """Typed subset of TestClient (its transitive httpx stubs are incomplete)."""
 
-    def get(self, url: str) -> httpx.Response: ...
+    def get(self, url: str) -> httpx2.Response: ...
 
-    def post(self, url: str, *, json: object) -> httpx.Response: ...
+    def post(self, url: str, *, json: object) -> httpx2.Response: ...
 
 
 class _Admission:
@@ -371,7 +371,7 @@ def _classic_client(secret: str) -> tuple[TestClient, _Admission]:
 
 def _classic_post(
     client: TestClient, *, secret: str | None, timestamp: int = 1_800_000_000
-) -> httpx.Response:
+) -> httpx2.Response:
     import base64
     import hashlib
     import hmac

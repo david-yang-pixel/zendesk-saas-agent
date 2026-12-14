@@ -103,7 +103,19 @@ Per job:
    `system_settings.model_config`, saved on the Admin 模型配置 page. There is
    no built-in default: if any of them is missing the job fails with an alert
    instead of running a different model.
-   A model HTTP 402 pauses claims for the active endpoint for five minutes. The
+   The page's interface type sets the protocol: an OpenAI-compatible endpoint
+   through the Responses API (the default, and what any other saved
+   `provider` value means), or Anthropic through the Messages API. Reasoning
+   levels are detected per model: on the Responses API by probing each
+   `reasoning.effort`, on Anthropic from the Models API capabilities. Anthropic
+   requests use adaptive thinking with the chosen effort, drop thinking blocks
+   that context compaction invalidated instead of failing, and, when the model
+   publishes fallback models, retry a policy decline on Anthropic's
+   recommended one. Anthropic receives PDF and text attachments as documents;
+   it cannot read Word, PowerPoint or Excel files natively, so the tool result
+   reports them as an evidence gap. A saved API key is reused only for the
+   interface type and host it was saved for.
+   A model HTTP 402, or Anthropic's low-credit 400, pauses claims for the active endpoint for five minutes. The
    worker retains pending work and issues one alert per cooldown window. Each
    resumed job reloads its conversation and checks for a human response.
    Alerts include consecutive quota windows and the age of the oldest queued

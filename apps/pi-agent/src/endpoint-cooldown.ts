@@ -48,11 +48,14 @@ export function isModelQuotaError(error: unknown): boolean {
     ? error as { status?: unknown; statusCode?: unknown; response?: { status?: unknown }; message?: unknown }
     : undefined;
   const status = details?.status ?? details?.statusCode ?? details?.response?.status;
-  if (status !== undefined) return status === 402 || status === '402';
   const message = details?.message ?? error;
-  if (typeof message !== 'string') return false;
-  const providerMessage = message.trim().replace(/^Pi Agent model request failed for ticket #\d+:\s*/i, '');
-  return /^(?:(?:HTTP\s+)?402(?:\s|:|$)|OpenAI API error\s*\(402\)(?:\s|:|$))/i.test(providerMessage);
+  const providerMessage = typeof message === 'string'
+    ? message.trim().replace(/^Pi Agent model request failed for ticket #\d+:\s*/i, '') : '';
+  // Anthropic reports an exhausted prepaid balance as a 400 invalid_request_error.
+  const anthropicCredit = /credit balance is too low/i.test(providerMessage);
+  if (status !== undefined) return status === 402 || status === '402' || ((status === 400 || status === '400') && anthropicCredit);
+  return /^(?:(?:HTTP\s+)?402(?:\s|:|$)|OpenAI API error\s*\(402\)(?:\s|:|$))/i.test(providerMessage)
+    || (/^400\s/.test(providerMessage) && anthropicCredit);
 }
 
 async function readWindow(client: Client, endpointKey: string): Promise<CooldownWindow | undefined> {

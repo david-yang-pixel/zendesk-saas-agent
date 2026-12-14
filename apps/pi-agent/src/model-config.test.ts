@@ -5,7 +5,21 @@ describe('parseModelConfig', () => {
   it('reads the model saved on the Admin page', () => {
     expect(parseModelConfig({
       provider: 'openai', base_url: ' https://api.example.test/v1 ', model: 'gpt-6-sol', api_key: 'secret',
-    })).toEqual({ baseUrl: 'https://api.example.test/v1', model: 'gpt-6-sol', apiKey: 'secret' });
+    })).toEqual({ provider: 'openai', baseUrl: 'https://api.example.test/v1', model: 'gpt-6-sol', apiKey: 'secret' });
+  });
+
+  it('reads the Anthropic interface type and its refusal fallback', () => {
+    const base = { base_url: 'https://api.anthropic.com', model: 'claude-sonnet-5-5', api_key: 'sk-ant-secret' };
+    expect(parseModelConfig({ ...base, provider: 'anthropic', refusal_fallback: true }))
+      .toEqual({ provider: 'anthropic', baseUrl: base.base_url, model: base.model, apiKey: base.api_key, refusalFallback: true });
+    expect(parseModelConfig({ ...base, provider: 'anthropic', refusal_fallback: false }).refusalFallback).toBeUndefined();
+    // The fallback is an Anthropic request field; it never applies to the Responses API.
+    expect(parseModelConfig({ ...base, provider: 'openai', refusal_fallback: true }).refusalFallback).toBeUndefined();
+  });
+
+  it.each([undefined, '', 'azure', 'custom', 'Anthropic '])('keeps the Responses API for any other saved provider: %j', provider => {
+    const base = { base_url: 'https://api.example.test/v1', model: 'gpt-6-sol', api_key: 'secret' };
+    expect(parseModelConfig({ ...base, provider }).provider).toBe('openai');
   });
 
   it('reads the reasoning level detected and chosen on the Admin page', () => {
