@@ -2,7 +2,7 @@
 
 Read only when a ticket's answer depends on customer-specific persisted state. This is a route map, not a current schema or proof that a value is effective in the UI/runtime. Select only the rows relevant to the customer's question.
 
-Use `custom_mcp / dify-db` and the live read-only descriptors. Choose `database` explicitly (`prod`, `billing`, `plugin`, or `knowledgefs`) for each query. Resolve joins across databases as separate reads using matched identifiers. `db_gateway_schema` takes `database` and a `tables` array and returns columns and indexes. Use it before querying unfamiliar records.
+Use `dify_db` and the live read-only descriptors. Choose `database` explicitly (`prod`, `billing`, `plugin`, or `knowledgefs`) for each query. Resolve joins across databases as separate reads using matched identifiers. `db_gateway_schema` takes `database` and a `tables` array and returns columns and indexes. Use it before querying unfamiliar records.
 
 For `db_gateway_query`, send bounded `SELECT`/`WITH` SQL and omit `ticket_id`. Before executing a large-table query pass `explain: true` with the same SQL to inspect its index use. Scope workflow runs by tenant, app and a narrow time window, then look up nodes by `workflow_run_id`. After a timeout inspect the returned indexes and revise the plan. Use gateway `limit` and `offset` arguments with a deterministic SQL `ORDER BY` for paging. Continue while `has_more` using `next_offset`. A null `total_rows` means the count is unknown. Use `count_total: true` only if needed.
 

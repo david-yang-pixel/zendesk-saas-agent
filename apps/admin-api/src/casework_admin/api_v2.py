@@ -294,7 +294,7 @@ class _McpProbeError(ValueError):
     """A safe, user-visible MCP probe failure without upstream body content."""
 
 
-def _mcp_tools_from_response(body: str) -> list[dict[str, Any]]:
+def _mcp_result_from_response(body: str) -> dict[str, Any]:
     """Read the final JSON-RPC result from JSON or streamable HTTP SSE."""
     stripped = body.strip()
     if stripped.startswith("{"):
@@ -322,7 +322,13 @@ def _mcp_tools_from_response(body: str) -> list[dict[str, Any]]:
     if message.get("error") is not None:
         raise _McpProbeError("MCP protocol error")
     result = message.get("result")
-    tools = result.get("tools") if isinstance(result, dict) else None
+    if not isinstance(result, dict) or result.get("isError"):
+        raise _McpProbeError("Invalid MCP result")
+    return result
+
+
+def _mcp_tools_from_response(body: str) -> list[dict[str, Any]]:
+    tools = _mcp_result_from_response(body).get("tools")
     if not isinstance(tools, list) or any(
         not isinstance(tool, dict) or not isinstance(tool.get("name"), str)
         for tool in tools
@@ -474,29 +480,41 @@ async def _fetch_zendesk_ticket_meta(ticket_id: int) -> dict[str, str]:
                     "CASEWORK_OPENCONNECTOR_MCP_URL",
                     "https://open-connector.yyg066340.workers.dev/mcp",
                 ),
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "MCP-Protocol-Version": _MCP_PROTOCOL_VERSION,
+                    "MCP-Method": "tools/call",
+                    "MCP-Name": "execute_action",
+                },
                 json={
                     "jsonrpc": "2.0",
                     "id": f"ticket-{ticket_id}",
                     "method": "tools/call",
                     "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": _MCP_PROTOCOL_VERSION,
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        },
                         "name": "execute_action",
                         "arguments": {
-                            "actionId": "custom_mcp.call_tool",
-                            "connectionName": "zendesk",
-                            "input": {
-                                "toolName": "get_ticket",
-                                "arguments": {"ticket_id": ticket_id},
-                            },
+                            "actionId": "zendesk_mcp.get_ticket",
+                            "connectionName": "default",
+                            "input": {"ticket_id": ticket_id},
                         },
                     },
                 },
             )
             if res.status_code == 200:
-                content_list = res.json().get("result", {}).get("content", [])
-                if content_list and content_list[0].get("text"):
-                    raw_json = json.loads(content_list[0]["text"])
-                    ticket_data = raw_json.get("data", {}).get("ticket", {})
+                result = _mcp_result_from_response(res.text)
+                payload = result.get("structuredContent")
+                if payload is None:
+                    payload = json.loads(result["content"][0]["text"])
+                if payload.get("ok") is True and "success" in payload.get("data", {}):
+                    payload = payload["data"]
+                ticket_data = payload.get("data", {}).get("ticket")
+                if payload.get("ok") is not False and payload.get("success") is not False and ticket_data:
                     subject = ticket_data.get("subject") or ""
                     desc = ticket_data.get("description") or ""
                     meta = {

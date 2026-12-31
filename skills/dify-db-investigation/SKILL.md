@@ -7,7 +7,7 @@ description: Use the read-only Dify database route to verify customer-specific w
 
 ## Database boundaries
 
-- Use the live read-only schema and query tools through OpenConnector `custom_mcp/dify-db`. Choose `prod`, `billing`, `plugin` or `knowledgefs` per call.
+- Use the live read-only schema and query tools through OpenConnector `dify_db`. Choose `prod`, `billing`, `plugin` or `knowledgefs` per call.
 - Inspect unfamiliar tables with `db_gateway_schema` (`database`, `tables`). For large tables inspect indexes and use `explain: true` before execution. Keep SQL tenant-scoped. Pass `limit` and `offset` as tool arguments and follow `next_offset` with stable ordering. Omit `ticket_id`. See [Database routing](../dify-saas-support/references/database-routing.md) for query scope and KnowledgeFS data handling.
 - Preserve the database name, identifiers, UTC time window, query purpose, and returned evidence in the internal trace. Do not expose SQL or private values to the customer.
 

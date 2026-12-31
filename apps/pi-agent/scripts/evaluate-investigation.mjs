@@ -74,19 +74,19 @@ try {
   const reviews = calls.filter(call => call.toolName === 'investigation_check');
   const finalProgress = reviews.length ? normalizeToolResult(reviews.at(-1).result).data : {};
   const actions = business.map(call => ({
-    source: call.arguments?.connectionName, action: call.arguments?.input?.toolName || call.arguments?.actionId,
+    source: call.arguments?.actionId?.split('.')[0], action: call.arguments?.actionId?.split('.').slice(1).join('.'),
     status: call.outcome?.status,
   }));
-  const sourceRead = (source, pattern) => actions.some(call => (call.source === source || call.action?.startsWith(`${source}.`)) && pattern.test(call.action || '') && call.status === 'succeeded');
+  const sourceRead = (source, pattern) => actions.some(call => call.source === source && pattern.test(call.action || '') && call.status === 'succeeded');
   const acceptance = {
     englishDraft: Boolean(result.customerReply.trim()) && !/[\u3400-\u9fff]/u.test(result.customerReply),
     operatorAnswer: Boolean(result.operatorAnswer?.trim()),
     noPublicReply: result.reply === '',
     planned: reviews.length > 0,
     reviewed: Array.isArray(finalProgress.gaps) && finalProgress.gaps.length === 0,
-    officialBody: sourceRead('dify-docs', /official_(docs|site)_read/),
-    accountRecord: sourceRead('dify-db', /db_gateway_query$/),
-    engineeringBody: sourceRead('linear', /get_linear_issue/) || sourceRead('github-mcp', /^github_get_(issue|pr)$/),
+    officialBody: sourceRead('dify_docs', /official_(docs|site)_read/),
+    accountRecord: sourceRead('dify_db', /db_gateway_query$/),
+    engineeringBody: sourceRead('linear', /get_linear_issue/) || sourceRead('github_mcp', /^github_get_(issue|pr)$/),
   };
   // Education entitlement requires both current policy and workspace evidence.
   const passed = acceptance.englishDraft && acceptance.operatorAnswer && acceptance.noPublicReply && acceptance.planned && acceptance.reviewed &&

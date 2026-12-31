@@ -87,9 +87,8 @@ async function execute(name: string, id: string, args: any) {
 }
 const update = (id: string, checks: any[]) => execute('investigation_check', id, { checks });
 const check = (id: string, source: string, kind = 'document') => ({ id, question: 'What does the current policy grant?', source, kind, status: 'pending' });
-const read = (id: string, source: string, tool: string) => execute('execute_action', id, source.startsWith('dify-')
-  ? { connectionName: source, actionId: 'custom_mcp.call_tool', input: { toolName: tool, arguments: {} } }
-  : { connectionName: 'default', actionId: source + '.' + tool, input: {} });
+const read = (id: string, source: string, tool: string) => execute('execute_action', id,
+  { connectionName: 'default', actionId: source + '.' + tool, input: {} });
 const options = { ticketId: 3726, customerMessage: 'Check the education offer and credit refresh.', tools: [external], apiKey: 'test-key', modelBaseUrl: 'https://example.test/v1', modelName: 'test-model', publicReplyAllowed: false };
 beforeEach(() => {
   mocked.messages = []; mocked.prompts = []; mocked.tools = []; mocked.results.clear();
@@ -139,15 +138,15 @@ describe('Pi Agent evidence continuation and delivery', () => {
   });
   it('continues an empty search and never-discovered official source despite completed DB reads', async () => {
     mocked.initial = async () => {
-      await update('plan', [check('policy', 'feishu'), check('public', 'dify-docs'), check('account', 'dify-db', 'record')]);
-      await read('db', 'dify-db', 'db_gateway_query');
+      await update('plan', [check('policy', 'feishu'), check('public', 'dify_docs'), check('account', 'dify_db', 'record')]);
+      await read('db', 'dify_db', 'db_gateway_query');
       await update('account-review', [{ id: 'account', status: 'verified', callIds: ['db'], explanation: 'Matching account state checked.' }]);
       mocked.results.set('empty', { ok: true, data: { results: [], total: 0 } });
       await read('empty', 'feishu', 'search_documents');
     };
     mocked.recovery = async () => {
       await read('policy-body', 'feishu', 'get_document_content');
-      await read('official-body', 'dify-docs', 'official_docs_read');
+      await read('official-body', 'dify_docs', 'official_docs_read');
       await update('review', [
         { id: 'policy', status: 'verified', callIds: ['policy-body'], explanation: 'Applicable current policy.' },
         { id: 'public', status: 'verified', callIds: ['official-body'], explanation: 'Public guidance agrees for this plan.' },
@@ -156,7 +155,7 @@ describe('Pi Agent evidence continuation and delivery', () => {
     const result = await runPiSupportAgent(options);
     expect(mocked.prompts).toHaveLength(3);
     expect(mocked.prompts[1]).toContain('search_empty');
-    expect(mocked.prompts[1]).toContain('public (dify-docs, document): not_queried');
+    expect(mocked.prompts[1]).toContain('public (dify_docs, document): not_queried');
     expect(result.internalNote).not.toContain('Remaining investigation gaps');
     expect(result.customerReply).toBe('Hello, here is what we verified.');
     const draftBody = buildInternalDraftBody('job-3726', result.customerReply);
@@ -166,9 +165,9 @@ describe('Pi Agent evidence continuation and delivery', () => {
   it('keeps actual failures in the trace and still returns a useful draft', async () => {
     mocked.reviewText = '=== INTERNAL NOTE ===\nBilling read failed; no subscription state verified.\n=== OPERATOR ANSWER ===\n账单查询失败，订阅状态未核实。\n=== CUSTOMER REPLY ===\nI could not verify the billing records for this workspace. A billing engineer needs to check the subscription; no further customer details are missing.';
     mocked.initial = async () => {
-      await update('plan', [check('account', 'dify-db', 'record')]);
+      await update('plan', [check('account', 'dify_db', 'record')]);
       mocked.results.set('bad-sql', { isError: true, content: [{ type: 'text', text: 'Tool error: malformed SQL' }] });
-      await read('bad-sql', 'dify-db', 'db_gateway_query');
+      await read('bad-sql', 'dify_db', 'db_gateway_query');
       await update('review', [{ id: 'account', status: 'unresolved', callIds: ['bad-sql'], explanation: 'Query failed; account evidence remains unavailable.' }]);
     };
     const result = await runPiSupportAgent(options);
@@ -332,8 +331,8 @@ describe('Pi Agent evidence continuation and delivery', () => {
   });
   it.each([['policy-body', true], ['unrelated-id', false]] as const)('checks the claim evidence ID %s before delivery', async (id, valid) => {
     mocked.initial = async () => {
-      await update('plan', [check('policy', 'dify-docs')]);
-      await read('policy-body', 'dify-docs', 'official_docs_read');
+      await update('plan', [check('policy', 'dify_docs')]);
+      await read('policy-body', 'dify_docs', 'official_docs_read');
       await update('review', [{ id: 'policy', status: 'verified', callIds: ['policy-body'], explanation: 'Read the applicable policy.' }]);
     };
     mocked.reviewDecision.claimMode = 'verified';
@@ -349,8 +348,8 @@ describe('Pi Agent evidence continuation and delivery', () => {
   });
   it('asks once to correct claim evidence the run did not review, then delivers the corrected review', async () => {
     mocked.initial = async () => {
-      await update('plan', [check('policy', 'dify-docs')]);
-      await read('policy-body', 'dify-docs', 'official_docs_read');
+      await update('plan', [check('policy', 'dify_docs')]);
+      await read('policy-body', 'dify_docs', 'official_docs_read');
       await update('review', [{ id: 'policy', status: 'verified', callIds: ['policy-body'], explanation: 'Read the applicable policy.' }]);
     };
     const verified = { ...mocked.reviewDecision, claimMode: 'verified' };
@@ -413,7 +412,7 @@ describe('Pi Agent evidence continuation and delivery', () => {
     mocked.initial = async () => {
       mocked.results.set('receipt', { content: [{ type: 'text', text: 'Receipt downloaded' }],
         modelFiles: [{ type: 'input_file', filename: 'receipt.pdf', file_data: fileData }] });
-      await read('receipt', 'zendesk', 'download_attachment');
+      await read('receipt', 'zendesk_mcp', 'download_attachment');
       try { mocked.fileHook?.({ payload: { messages: [] } }); } catch { /* SDK reports extension errors and continues. */ }
     };
     let captured: AgentTracePayload | undefined;

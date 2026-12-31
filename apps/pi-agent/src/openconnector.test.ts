@@ -69,6 +69,17 @@ describe('OpenConnector hard read-only boundary', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['dify_db.db_gateway_query', { sql: "SELECT 'unterminated" }, /unterminated/],
+    ['zendesk_mcp.get_ticket_conversation_log', { conversation_after: 'ocmcp1.wrapped' }, /pagination.cursor/],
+  ] as const)('preserves input checks on %s', async (actionId, input, expected) => {
+    const fetchMock = vi.fn(async () => mcpResponse({ ok: true, data: { capability: { operationType: 'read' } } }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(callOpenConnectorTool(createOpenConnectorServiceConfig('https://example.test', 'test'),
+      'execute_action', { actionId, connectionName: 'default', input })).rejects.toThrow(expected);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('accepts Pi-qualified Custom MCP read names only after canonical read-policy verification', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(mcpResponse({ ok: true, data: {
@@ -164,9 +175,10 @@ describe('OpenConnector hard read-only boundary', () => {
   });
 
   it.each([
+    ['binance_mcp', 'default'], ['zendesk_kg_mcp', 'default'], ['helm_watchdog', 'default'], ['flux_mcp', 'default'],
     ['ssh', 'default'], ['supabase', 'default'], ['vercel', 'default'], ['docker_hub', 'default'],
     ['cloudflare_dns', 'default'], ['cloudflare_r2', 'default'], ['cloudflare_worker', 'default'],
-    ['cloudflare_mcp', 'personal'], ['feishu', 'default'], ['custom_mcp', 'Flux'],
+    ['feishu_custom_bot', 'default'], ['cloudflare_mcp', 'personal'], ['feishu', 'default'], ['custom_mcp', 'Flux'],
     ['custom_mcp', 'zendesk-kg-mcp'], ['custom_mcp', 'helm-watchdog'], ['custom_mcp', 'binance-mcp'],
   ])('excludes %s/%s from the directory and rejects direct calls before contacting it', async (service, connectionName) => {
     const fetchMock = directoryFetch(() => ({ connections: [{ service, connectionName }] }));

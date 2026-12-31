@@ -32,8 +32,9 @@ const connectionResult = await connectionsTool.execute('smoke-connections', {});
 if (connectionResult.isError) throw new Error('Pi Agent cannot list OpenConnector connections');
 const connections = payloadOf(connectionResult).data;
 if (!Array.isArray(connections) || connections.some(item =>
-  item.service === 'gmail' || item.connectionName?.toLowerCase().includes('gmail'))) {
-  throw new Error('OpenConnector returned an invalid or Gmail-visible connection list');
+  ['gmail', 'feishu_custom_bot', 'binance_mcp', 'flux_mcp', 'helm_watchdog', 'zendesk_kg_mcp'].includes(item.service) ||
+  item.connectionName?.toLowerCase().includes('gmail'))) {
+  throw new Error('OpenConnector returned an invalid or excluded connection');
 }
 
 let directoryFailures = 0;
@@ -53,42 +54,43 @@ for (const { service, connectionName } of connections) {
 }
 
 let executionFailures = 0;
-async function executeRead(service, connectionName, actionId, input, toolName) {
+async function executeRead(service, connectionName, actionId, input) {
   const started = Date.now();
   try {
     const result = await executeTool.execute('smoke-read', {
-      actionId, connectionName,
-      input: toolName ? { toolName, arguments: input } : input,
+      actionId, connectionName, input,
     }, AbortSignal.timeout(150_000));
-    const status = normalizeToolResult(result, result.isError === true).status;
+    const { status, data } = normalizeToolResult(result, result.isError === true);
     console.log(JSON.stringify({ phase: 'execute', service, connectionName,
-      tool: toolName || actionId, status, elapsedMs: Date.now() - started }));
+      tool: actionId, status, elapsedMs: Date.now() - started }));
     if (status !== 'succeeded') executionFailures++;
-    return status === 'succeeded' ? payloadOf(result).data : undefined;
+    return status === 'succeeded' ? data : undefined;
   } catch (error) {
     executionFailures++;
     console.log(JSON.stringify({ phase: 'execute', service, connectionName,
-      tool: toolName || actionId, status: 'failed', errorName: error?.name || 'Error' }));
+      tool: actionId, status: 'failed', errorName: error?.name || 'Error' }));
     return undefined;
   }
 }
-const custom = (connectionName, toolName, input) =>
-  executeRead('custom_mcp', connectionName, 'custom_mcp.call_tool', input, toolName);
+const read = (actionId, input) => executeRead(actionId.split('.')[0], 'default', actionId, input);
 
-await custom('dify-db', 'db_gateway_query', { database: 'prod', sql: 'SELECT 1 AS healthcheck' });
-await custom('dify-db', 'db_gateway_query', { database: 'billing', sql: 'SELECT 1 AS healthcheck' });
-await custom('dify-docs', 'official_docs_search', { source: 'official_docs_community', edition: 'cloud', query: 'education credits', limit: 1 });
-await custom('dify-signoz', 'signoz_list_services', { limit: 1 });
-await custom('dify-source', 'repo_status', {});
+await read('dify_db.db_gateway_query', { database: 'prod', sql: 'SELECT 1 AS healthcheck' });
+await read('dify_db.db_gateway_query', { database: 'billing', sql: 'SELECT 1 AS healthcheck' });
+await read('dify_docs.official_docs_search', { source: 'official_docs_community', edition: 'cloud', query: 'education credits', limit: 1 });
+await read('dify_signoz.signoz_list_services', { limit: 1 });
+await read('dify_source.repo_status', {});
 const repo = 'langgenius/dify';
-await custom('github-mcp', 'github_code_search', { query: `repo:${repo} Workflow`, limit: 1 });
-const prs = await custom('github-mcp', 'github_search_prs', { repo, query: 'fix', limit: 1 });
-if (prs?.items?.[0]?.number) await custom('github-mcp', 'github_get_pr', { repo, pr_number: prs.items[0].number });
-else { executionFailures++; console.log(JSON.stringify({ phase: 'execute', service: 'custom_mcp', connectionName: 'github-mcp', tool: 'github_get_pr', status: 'not-tested-no-search-result' })); }
-const issues = await custom('github-mcp', 'github_search_issues', { repo, query: 'bug', limit: 1 });
-if (issues?.items?.[0]?.number) await custom('github-mcp', 'github_get_issue', { repo, issue_number: issues.items[0].number });
-else { executionFailures++; console.log(JSON.stringify({ phase: 'execute', service: 'custom_mcp', connectionName: 'github-mcp', tool: 'github_get_issue', status: 'not-tested-no-search-result' })); }
-await custom('zendesk', 'get_ticket', { ticket_id: ticketId, include_comments: false, include_conversation_log: false });
+await read('github_mcp.github_code_search', { query: `repo:${repo} Workflow`, limit: 1 });
+const prs = await read('github_mcp.github_search_prs', { repo, query: 'fix', limit: 1 });
+if (prs?.items?.[0]?.number) await read('github_mcp.github_get_pr', { repo, pr_number: prs.items[0].number });
+else { executionFailures++; console.log(JSON.stringify({ phase: 'execute', service: 'github_mcp', connectionName: 'default', tool: 'github_get_pr', status: 'not-tested-no-search-result' })); }
+const issues = await read('github_mcp.github_search_issues', { repo, query: 'bug', limit: 1 });
+if (issues?.items?.[0]?.number) await read('github_mcp.github_get_issue', { repo, issue_number: issues.items[0].number });
+else { executionFailures++; console.log(JSON.stringify({ phase: 'execute', service: 'github_mcp', connectionName: 'default', tool: 'github_get_issue', status: 'not-tested-no-search-result' })); }
+const metadata = await read('zendesk_mcp.get_ticket', { ticket_id: ticketId, force_refresh: true });
+if (metadata && Number(metadata.ticket?.id) !== ticketId) executionFailures++;
+const conversation = await read('zendesk_mcp.get_ticket_conversation_log', { ticket_id: ticketId, conversation_page_size: 1 });
+if (conversation && (!Array.isArray(conversation.events) || typeof conversation.meta?.has_more !== 'boolean')) executionFailures++;
 await executeRead('feishu', 'dify', 'feishu.search_documents', { query: 'education credits', pageSize: 1 });
 await executeRead('linear', 'default', 'linear.list_linear_teams', {});
 await executeRead('notion', 'default', 'notion.search', { query: 'Dify', pageSize: 1 });

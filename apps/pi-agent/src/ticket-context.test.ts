@@ -1,14 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { customerEventCursors, getTicketDetails } from './ticket-context.js';
 import { loadConversation } from './conversation.js';
-import { callOpenConnectorCustomMcpTool } from './openconnector.js';
+import { callZendeskRead } from './openconnector.js';
 vi.mock('./conversation.js', () => ({ loadConversation: vi.fn() }));
 vi.mock('./openconnector.js', async original => ({
-  ...await original<object>(), callOpenConnectorCustomMcpTool: vi.fn(),
+  ...await original<object>(), callZendeskRead: vi.fn(),
 }));
 const config = { name: 'test', endpoint: 'https://example.test', apiKey: 'test' };
 beforeEach(() => {
-  vi.mocked(callOpenConnectorCustomMcpTool).mockResolvedValue({ structuredContent: { data: { ticket: { subject: 'Old subject' } } } });
+  vi.mocked(callZendeskRead).mockResolvedValue({ data: { ticket: { subject: 'Old subject' } } });
 });
 it('does not treat the triggering internal mention as an answer', async () => {
   vi.mocked(loadConversation).mockResolvedValue([
@@ -215,9 +215,9 @@ it('preserves pending coverage when a legacy support reply has no stable author 
 });
 
 it('starts reading the conversation while ticket metadata is still loading', async () => {
-  let releaseMetadata!: (value: unknown) => void;
+  let releaseMetadata!: (value: Record<string, any>) => void;
   vi.mocked(loadConversation).mockClear();
-  vi.mocked(callOpenConnectorCustomMcpTool).mockReturnValue(new Promise(resolve => { releaseMetadata = resolve; }));
+  vi.mocked(callZendeskRead).mockReturnValue(new Promise(resolve => { releaseMetadata = resolve; }));
   vi.mocked(loadConversation).mockResolvedValue([
     { id: '1', author: { type: 'end-user' }, content: { text: 'Why did my run fail?' } },
   ]);
@@ -226,14 +226,14 @@ it('starts reading the conversation while ticket metadata is still loading', asy
   await new Promise(resolve => setImmediate(resolve));
   expect(loadConversation).toHaveBeenCalledWith(3726, config, undefined);
 
-  releaseMetadata({ structuredContent: { data: { ticket: { subject: 'Run failure', requester: { email: 'customer@example.test' } } } } });
+  releaseMetadata({ data: { ticket: { subject: 'Run failure', requester: { email: 'customer@example.test' } } } });
   const result = await pending;
   expect(result.email).toBe('customer@example.test');
   expect(result.message).toBe('Why did my run fail?');
 });
 
 it('keeps the conversation when ticket metadata cannot be read', async () => {
-  vi.mocked(callOpenConnectorCustomMcpTool).mockRejectedValue(new Error('metadata unavailable'));
+  vi.mocked(callZendeskRead).mockRejectedValue(new Error('metadata unavailable'));
   vi.mocked(loadConversation).mockResolvedValue([
     { id: '1', author: { type: 'end-user' }, content: { text: 'Why did my run fail?' } },
   ]);

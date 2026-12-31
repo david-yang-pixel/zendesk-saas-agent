@@ -9,6 +9,14 @@ describe('canonical tool outcomes', () => {
   it.each([payload, mcp, { details: mcp, content: [] }, { content: [{ type: 'text', text: JSON.stringify(mcp) }] }])('normalizes every live/history envelope', value => {
     expect(normalizeToolResult(value)).toEqual({ status: 'succeeded', data: { ticket: { id: 3726 } }, error: undefined });
   });
+  it('checks nested MCP status and exposes provider records for evidence checks', () => {
+    expect(normalizeToolResult({ ok: true, data: payload }).data).toEqual(payload.data);
+    expect(normalizeToolResult({ ok: true, data: { success: false, message: 'unavailable' } }))
+      .toMatchObject({ status: 'failed', error: 'unavailable' });
+    const content = [{ type: 'text', text: JSON.stringify({ success: true, row_count: 0 }) }];
+    expect(normalizeToolResult({ ok: true, data: { content, isError: false } }).data.row_count).toBe(0);
+    expect(normalizeToolResult({ ok: true, data: { content, isError: true } }).status).toBe('failed');
+  });
   it('does not mistake outer isError=false for business success', () => {
     const value = { isError: false, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: { code: 'invalid_input', message: 'bad cursor' } }) }] };
     expect(normalizeToolResult(value)).toMatchObject({ status: 'failed', error: 'bad cursor' });

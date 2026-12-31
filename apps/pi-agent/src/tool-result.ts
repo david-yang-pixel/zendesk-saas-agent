@@ -27,6 +27,11 @@ export function normalizeToolResult(value: any, isError = false): ToolOutcome {
     }
     if (value.details != null) { value = value.details; continue; }
     if (value.structuredContent != null) { value = value.structuredContent; continue; }
+    // Standalone MCP providers can return a second result inside OpenConnector's success envelope.
+    if (value.ok === true && (typeof value.data?.success === 'boolean' || typeof value.data?.isError === 'boolean')) {
+      value = value.data;
+      continue;
+    }
     if (Array.isArray(value.content)) {
       const text = value.content.filter((b: any) => b?.type === 'text').map((b: any) => b.text).join('\n');
       if (text) { value = text; continue; }

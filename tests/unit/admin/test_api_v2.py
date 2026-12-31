@@ -276,6 +276,31 @@ async def test_openconnector_credential_precedence(
     assert headers == expected_headers
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("structured", [True, False])
+async def test_ticket_meta_uses_standalone_zendesk_action(monkeypatch: pytest.MonkeyPatch, structured: bool) -> None:
+    monkeypatch.setenv("CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME", "test-key")
+    monkeypatch.setattr(api_v2, "_TICKET_META_CACHE", {})
+    original_client = httpx.AsyncClient
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        data = {"success": True, "data": {"ticket": {"subject": "Example", "requester_id": 7}}}
+        payload = {"ok": True, "data": data}
+        result = {"structuredContent": payload} if structured else {"content": [{"type": "text", "text": json.dumps(payload)}]}
+        return httpx.Response(200, json={"result": result})
+
+    monkeypatch.setattr(api_v2.httpx, "AsyncClient", lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs))
+    assert await api_v2._fetch_zendesk_ticket_meta(6246) == {"subject": "Example", "message": "Example", "email": "7"}
+    request, = requests
+    params = json.loads(request.content)["params"]
+    assert request.headers["MCP-Name"] == params["name"] == "execute_action"
+    assert params["arguments"] == {
+        "actionId": "zendesk_mcp.get_ticket", "connectionName": "default", "input": {"ticket_id": 6246},
+    }
+
+
 def test_mcp_mesh_reports_live_catalog_and_relay_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CASEWORK_OPENCONNECTOR_MCP_URL", "https://connector.example/mcp")
     monkeypatch.setenv("CASEWORK_CREDENTIAL_OPENCONNECTOR_RUNTIME", "test-key")
