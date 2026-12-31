@@ -1,6 +1,6 @@
 import type { McpServiceConfig } from './mcp.js';
 import type { AgentAttachment } from './agent.js';
-import { callOpenConnectorCustomMcpTool, parseOpenConnectorResult } from './openconnector.js';
+import { callZendeskRead } from './openconnector.js';
 import { detectHumanHandoffIntent } from './intent.js';
 import { loadConversation } from './conversation.js';
 import { publicDeliveryIdsInBody } from './relay.js';
@@ -247,10 +247,10 @@ export async function readZendeskTicketState(options: {
 }
 
 export async function readTicketMetadata(ticketId: number, openConnector: McpServiceConfig, signal?: AbortSignal) {
-  return callOpenConnectorCustomMcpTool(
-    openConnector, 'zendesk', 'get_ticket', { ticket_id: ticketId, force_refresh: true }, signal,
+  return callZendeskRead(
+    openConnector, 'get_ticket', { ticket_id: ticketId, force_refresh: true }, signal,
   ).then(rawTicket => {
-    const ticket = parseOpenConnectorResult(rawTicket)?.data?.ticket;
+    const ticket = rawTicket.data?.ticket;
     const ticketState = parseTicketState(ticket);
     return { email: ticket?.requester?.email || ticket?.email || '', subject: ticket?.subject || '',
       updatedAt: typeof ticket?.updated_at === 'string' ? ticket.updated_at : undefined, ticketState };

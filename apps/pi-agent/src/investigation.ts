@@ -232,7 +232,7 @@ export class InvestigationTracker {
       parameters: { type: 'object', properties: { checks: { type: 'array', maxItems: 12, items: {
         type: 'object', properties: {
           id: { type: 'string' }, question: { type: 'string' },
-          source: { type: 'string', description: 'Custom MCP connection name (dify-docs, dify-db, github-mcp), default provider (linear, notion), or provider/connectionName such as feishu/dify.' },
+          source: { type: 'string', description: 'Service for a default connection (dify_docs, dify_db, github_mcp, linear, notion), or provider/connectionName such as feishu/dify.' },
           kind: { type: 'string', enum: ['record', 'document', 'discussion'] },
           status: { type: 'string', enum: ['pending', 'verified', 'unresolved', 'not_needed'] },
           callIds: { type: 'array', items: { type: 'string' }, maxItems: 20 },

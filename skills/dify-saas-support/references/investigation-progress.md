@@ -8,13 +8,13 @@ Plan only checks that can change the answer, alongside the first independent rea
 
 ```json
 {"checks":[
-  {"id":"policy","question":"What credit terms apply to education workspaces?","source":"dify-docs","kind":"document","status":"pending"},
-  {"id":"account","question":"Which workspace matches this customer, and is it on the education promotion?","source":"dify-db","kind":"record","status":"pending"},
-  {"id":"refresh","question":"What do its credit grants, usage, and monthly reload records show?","source":"dify-db","kind":"record","status":"pending"}
+  {"id":"policy","question":"What credit terms apply to education workspaces?","source":"dify_docs","kind":"document","status":"pending"},
+  {"id":"account","question":"Which workspace matches this customer, and is it on the education promotion?","source":"dify_db","kind":"record","status":"pending"},
+  {"id":"refresh","question":"What do its credit grants, usage, and monthly reload records show?","source":"dify_db","kind":"record","status":"pending"}
 ]}
 ```
 
-`source` is the Custom MCP connection name (e.g. `dify-docs`), the native provider for a default connection (`linear`, `notion`), or `provider/connectionName` such as `feishu/dify`. `kind` is `record`, `document` or `discussion`. Use a body read for document and discussion claims. IDs are short stable labels.
+`source` is the service for a default connection (`dify_docs`, `dify_db`, `linear`, `notion`), or `provider/connectionName` such as `feishu/dify`. `kind` is `record`, `document` or `discussion`. Use a body read for document and discussion claims. IDs are short stable labels.
 
 ## Execute and review
 

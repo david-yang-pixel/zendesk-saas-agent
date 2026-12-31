@@ -29,7 +29,7 @@ vi.mock('./openconnector.js', () => ({
     execute: async (_id: string, args: any) => { zendesk.reads.push(args?.connectionName); return zendesk.read(args); } }],
   withRunDiscoveryCache: (tool: unknown) => tool,
   inferOpenConnectorService: () => undefined,
-  callOpenConnectorCustomMcpTool: async (_service: unknown, _connection: string, operation: string) => {
+  callZendeskRead: async (_service: unknown, operation: string) => {
     if (operation === 'get_ticket') return { data: { ticket: { ...zendesk.ticket } } };
     if (operation === 'get_ticket_conversation_log') {
       zendesk.conversationReads++;
@@ -37,7 +37,6 @@ vi.mock('./openconnector.js', () => ({
     }
     throw new Error(`Unexpected read ${operation}`);
   },
-  parseOpenConnectorResult: (result: unknown) => result,
 }));
 
 import { finalOutput } from '../test-support/fake-pi-session.js';

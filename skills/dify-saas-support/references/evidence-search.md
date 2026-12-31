@@ -20,7 +20,7 @@ Record `unresolved` when visible material still cannot establish the current pol
 
 ## Official documents and website
 
-Use `custom_mcp / dify-docs`. Call `official_docs_search` with `source=official_docs_community` and `edition=cloud`, then use `official_docs_read` for the matching page. For website material use `official_site_list`, `official_site_search` and `official_site_read`. Follow `next_offset` to the applicable passage.
+Use `dify_docs`. Call `official_docs_search` with `source=official_docs_community` and `edition=cloud`, then use `official_docs_read` for the matching page. For website material use `official_site_list`, `official_site_search` and `official_site_read`. Follow `next_offset` to the applicable passage.
 
 Keep internal policy and public promises as separate planned checks. A successful DB query cannot satisfy either check; a document search title/snippet cannot satisfy a body read. Verify URL, SaaS versus Enterprise, language, update/effective date, and applicability. Cite the original `docs.dify.ai` or `dify.ai` URL in the customer draft when useful. Do not replace this route with Zendesk Help Center or third-party copies.
 

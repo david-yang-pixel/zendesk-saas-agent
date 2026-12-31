@@ -20,12 +20,11 @@ vi.mock('./openconnector.js', () => ({
   startReadToolDirectoryRefresh: (config: unknown) => { external.directoryRefreshes.push(config); return () => {}; },
   describeReadToolDirectory: async () => 'DIRECTORY-SNAPSHOT',
   discoverOpenConnectorTools: async () => [{ name: 'read' }],
-  callOpenConnectorCustomMcpTool: async (_service: unknown, _connection: string, operation: string) => {
+  callZendeskRead: async (_service: unknown, operation: string) => {
     if (operation === 'get_ticket') return { data: { ticket: { subject: 'Test ticket', status: 'open', assignee_id: null } } };
     if (operation === 'get_ticket_conversation_log') return { data: { events: [...external.events], meta: { has_more: false } } };
     throw new Error(`Unexpected test read operation ${operation}`);
   },
-  parseOpenConnectorResult: (result: unknown) => result,
 }));
 
 const testDatabase = process.env.TEST_DATABASE_URL?.replace(/^postgresql\+\w+:\/\//, 'postgresql://');

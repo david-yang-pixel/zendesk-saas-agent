@@ -42,6 +42,9 @@ export const OPENCONNECTOR_AGENT_TOOLS = [
 const OPENCONNECTOR_TOOL_SET = new Set<string>(OPENCONNECTOR_AGENT_TOOLS);
 const READ_TOOL_DIRECTORY_NAME = 'list_read_tools';
 const BLOCKED_SERVICES = new Set([
+  // Standalone providers for the excluded legacy MCP connections below.
+  'binance_mcp', 'zendesk_kg_mcp', 'helm_watchdog', 'flux_mcp',
+  'feishu_custom_bot', // Outbound messaging only.
   'gmail', 'ssh', 'supabase', 'vercel', 'docker_hub', 'cloudflare_dns', 'cloudflare_r2', 'cloudflare_worker',
 ]);
 const EXCLUDED_CUSTOM_CONNECTIONS = new Set(['binance-mcp', 'zendesk-kg-mcp', 'helm-watchdog', 'flux']);
@@ -636,10 +639,10 @@ export async function callOpenConnectorTool(
     const connectionName = requiredString(params.connectionName, 'connectionName');
     let input = asRecord(params.input) ?? {};
 
+    if (Object.hasOwn(input, 'confirmOperation')) {
+      throw new Error('OpenConnector confirmOperation is forbidden for Zendesk Agent investigations');
+    }
     if (actionId === 'custom_mcp.call_tool') {
-      if (Object.hasOwn(input, 'confirmOperation')) {
-        throw new Error('OpenConnector confirmOperation is forbidden for Zendesk Agent investigations');
-      }
       // Pi can echo the qualified MCP catalog name. OpenConnector expects the
       // bare remote name; still re-check that exact tool's live read policy.
       const rawToolName = input.toolName ?? input.tool ?? input.name;
@@ -668,6 +671,10 @@ export async function callOpenConnectorTool(
       }
     } else if (actionId !== 'custom_mcp.list_tools') {
       await assertNativeActionIsReadOnly(config, actionId, connectionName, signal);
+      if (actionId === 'dify_db.db_gateway_query') assertDbGatewaySqlHasClosedStrings(input.sql);
+      if (actionId === 'zendesk_mcp.get_ticket_conversation_log' || actionId === 'zendesk_mcp.get_ticket') {
+        validateCustomMcpPagination({ arguments: input, pagination: input.pagination });
+      }
     }
   }
 
@@ -840,7 +847,7 @@ export async function discoverOpenConnectorTools(config: McpServiceConfig): Prom
     return {
       ...tool,
       parameters: { ...tool.parameters, properties, required: [...new Set([...baseRequired, ...required])] },
-      description: tool.name !== 'execute_action' ? tool.description : `${tool.description}\nFor custom_mcp.call_tool, input format is strictly: { "toolName": "<remote_tool_name>", "arguments": { ... } } (never use "tool" or "name"). Continue an OpenConnector nextCursor via input.pagination={mode:"single",cursor:nextCursor,pageSize:25}. Never put an ocmcp1. cursor inside input.arguments. Keep the same tool and query. Native Zendesk after_cursor is a different cursor. Use get_ticket for metadata only, and get_ticket_conversation_log for conversation pages.`,
+      description: tool.name !== 'execute_action' ? tool.description : `${tool.description}\nUse the exact service.action and connectionName from the directory. Pass parameters directly in input. Continue an OpenConnector nextCursor via input.pagination={mode:"single",cursor:nextCursor,pageSize:25} with the same query. Use zendesk_mcp.get_ticket for metadata and zendesk_mcp.get_ticket_conversation_log for conversation pages. Only native after_cursor goes in input.conversation_after.`,
     };
   });
   if (!OPENCONNECTOR_AGENT_TOOLS.every(name => controls.some(tool => tool.name === name))) {
@@ -1166,8 +1173,8 @@ function createReadToolDirectoryTool(config: McpServiceConfig): CustomTool {
     parameters: {
       type: 'object',
       properties: {
-        service: { type: 'string', description: 'Optional provider service, for example feishu or custom_mcp.' },
-        connectionName: { type: 'string', description: 'Optional connection name, for example dify-docs.' },
+        service: { type: 'string', description: 'Optional provider service, for example feishu or dify_docs.' },
+        connectionName: { type: 'string', description: 'Optional connection name, for example default or dify.' },
         query: { type: 'string', description: 'Optional space-separated capability terms. Matches any term in action/tool name or description, e.g. "search wiki message document". Use focused discovery rather than paging through unrelated actions.' },
         offset: { type: 'integer', minimum: 0, description: 'Offset from the previous page.' },
       },
@@ -1212,23 +1219,21 @@ function createReadToolDirectoryTool(config: McpServiceConfig): CustomTool {
   };
 }
 
-export async function callOpenConnectorCustomMcpTool(
+export async function callZendeskRead(
   config: McpServiceConfig,
-  connectionName: string,
-  toolName: string,
-  args: Record<string, any>,
+  operation: 'get_ticket' | 'get_ticket_conversation_log',
+  input: Record<string, any>,
   signal?: AbortSignal,
-): Promise<any> {
-  return callOpenConnectorTool(
-    config,
-    'execute_action',
-    {
-      actionId: 'custom_mcp.call_tool',
-      connectionName,
-      input: { toolName, arguments: args },
-    },
-    signal,
-  );
+): Promise<Record<string, any>> {
+  const result = await callOpenConnectorTool(config, 'execute_action', {
+    actionId: `zendesk_mcp.${operation}`, connectionName: 'default', input,
+  }, signal);
+  const payload = parseOpenConnectorResult(result);
+  // The connector wraps the Zendesk MCP response in its own { ok, data } envelope.
+  if (payload.ok === true && typeof payload.data?.success === 'boolean') {
+    return parseOpenConnectorResult({ structuredContent: payload.data });
+  }
+  return payload;
 }
 
 export function inferOpenConnectorService(toolName: string, args?: unknown): string | undefined {

@@ -4,7 +4,7 @@ Adapted from the local dify-support engineering-evidence and diagnostic-learning
 
 ## Bugs and fixes
 
-Use `linear / default` for matching issues, comments and relationships, `feishu / dify` for original discussions and follow-ups, and `custom_mcp / github-mcp` for PRs, commits and releases. Read relevant bodies and match the reported component and version.
+Use `linear / default` for matching issues, comments and relationships, `feishu / dify` for original discussions and follow-ups, and `github_mcp` for PRs, commits and releases. Read relevant bodies and match the reported component and version.
 
 Plan the actual claims, for example “is this the same defect?” and “has this fix reached the affected customer path?” Verify the component, product mode, version, reproduction, latest updates, linked issue/PR and rollout separately. A similar error string can have another cause.
 
